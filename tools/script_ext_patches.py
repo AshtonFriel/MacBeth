@@ -53,12 +53,30 @@ SCRIPT_EXT_PROFILES = {
         'L_6823b0:': (b'((V)0x1190924ULL)', _off(0x14), 1),
         'L_87a906:': (b'((V)0x1190922ULL)', _off(0x12), 1),
         'L_87a946:': (b'((V)0x1190924ULL)', _off(0x14), 1),
+        'L_5e1035:': (
+            b'{RT_BRANCH(0x5e1035u);goto L_5e0f5c;}',
+            b'{host_script_apply_goto_main(ebp);RT_BRANCH(0x5e1035u);goto L_5e0f5c;}',
+            1,
+        ),
+        'L_5e134c:': (
+            b'{RT_BRANCH(0x5e134cu);goto L_5e127b;}',
+            b'{host_script_apply_goto(ebp);RT_BRANCH(0x5e134cu);goto L_5e127b;}',
+            1,
+        ),
+        'L_848c72:': (
+            b'X87CHK(0x848c72u,2);{X87_PRE;SAVE_REGS;g_848ca0(c);LOAD_REGS;X87_POST;}',
+            b'X87CHK(0x848c72u,2);{X87_PRE;SAVE_REGS;g_848ca0(c);LOAD_REGS;X87_POST;}host_script_on_game_loaded();',
+            1,
+        ),
     },
 }
 
 _EXTERN_DECL = (
     b'#include "rt.h"\n'
     b'extern uint32_t host_script_cmd_base, host_script_cmd_max_opcode, host_script_cmd_count;\n'
+    b'extern void host_script_apply_goto(uint32_t runner_ebp);\n'
+    b'extern void host_script_apply_goto_main(uint32_t runner_ebp);\n'
+    b'extern void host_script_on_game_loaded(void);\n'
 )
 
 

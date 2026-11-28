@@ -254,7 +254,7 @@ On MacBooks with a camera housing (notch), the app opts out of macOS's compatibi
 * **Upscaler / Anti-Aliasing / Render Scale:** `MetalFX Spatial` or `Bilinear`; `Off`, `SMAA`, or `FXAA`; `50–100 %` internal render scale.
 * **Field of View:** Presets `Original (75° / 55°)`, `Expanded (90° / 60°)`, `Wide (100° / 65°)`, `Custom`, or `Keep FALLOUT.INI`, synchronized with **World FOV** (`75°–105°`, `fDefaultWorldFOV`) and **1st-Person FOV** (`55°–75°`, `fDefault1stPersonFOV`).
 * **Window / Mouse:** Display Mode (`Fullscreen`, opt-in `Borderless Fullscreen`, or `Windowed`) and Disable macOS mouse acceleration toggle (on by default).
-* **NVSE mode (experimental, Fallout: New Vegas only):** Off by default. Enables a built-in native script-extender subset (no x86 DLL loader) for pure-script mods; currently only **Sprint Mod** is confirmed working and supported. Can also be toggled via `FNV_SCRIPT_EXT=1` / `0`.
+* **NVSE mode (experimental, Fallout: New Vegas only):** Off by default. Enables a built-in native script-extender subset (no x86 DLL loader) for pure-script mods; **Sprint Mod** is confirmed working and native clean-room **MCM 1.5 (The Mod Configuration Menu)** support is included (does not require `MCM.dll`). Can also be toggled via `FNV_SCRIPT_EXT=1` / `0`.
 * **Environment overrides:** `FNV_PRESET=keep|low|medium|high|ultra`, `FNV_RENDER_SCALE=50..100`, `FNV_UPSCALER=metalfx|bilinear`, `FNV_AA=off|smaa|fxaa`, `FNV_FOV=75..105`, `FNV_1ST_PERSON_FOV=55..75`, `FNV_MOUSE_ACCEL=0|1`, `FNV_SCRIPT_EXT=0|1`, `FNV_WINDOWED=1`, `FNV_BORDERLESS=1`, `FNV_NOVSYNC=1`, `FNV_OUTPUT_WIDTH`/`FNV_OUTPUT_HEIGHT`, `FNV_SKIP_LAUNCHER=1`, `FNV_STEAM_NO_OVERLAY=1`, `FNV_STEAM_DISABLE=1`, `FNV_USER_DIR`, `FNV_ROOT`.
 
 ### Skyrim (`OptionsSkyrim.m`)
@@ -340,3 +340,9 @@ python3 tests/movie_draw_test.py
 * **[Fallout-NV-MacOS](https://github.com/thetheoryofR/Fallout-NV-MacOS)** (by **thetheoryofR**) — Original x86→C/ARM64 static recompiler, D3D9→Metal renderer, Win32/COM host, and Unicorn fallback (MIT license in `upstream/LICENSE`).
 * **[FNV-iOS-Shim](https://github.com/arjuk95-dot/FNV-iOS-Shim)** (by **arjuk95-dot**) — Native audio mixer (`AVAudioEngine`), Ogg/Vorbis bridge, `AVFoundation` video, DirectShow pull-source, and heap/texture/sync fixes.
 * **[macIV](https://github.com/tanmayisdumb/macIV)** — App bundle packaging and `quick-install.sh` UX inspiration.
+
+---
+
+## License
+
+This repository is licensed under the **GNU General Public License v3.0** (see [LICENSE](LICENSE)). Original upstream recompiler/host files under `upstream/` retain their MIT license (see [upstream/LICENSE](upstream/LICENSE)).

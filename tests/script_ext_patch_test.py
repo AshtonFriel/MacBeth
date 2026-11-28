@@ -14,9 +14,9 @@ assert script_ext_patches.is_supported(STEAM_SHA.upper())
 assert not script_ext_patches.is_supported('0' * 64)
 
 expected = script_ext_patches.expected_labels(STEAM_SHA)
-assert len(expected) == 40
+assert len(expected) == 43
 
-# Build a synthetic TU containing all 40 expected labels with their exact occurrence counts,
+# Build a synthetic TU containing all 43 expected labels with their exact occurrence counts,
 # plus an untouched bystander label containing 0x1280ULL to prove patching is strictly scoped.
 profile = script_ext_patches.SCRIPT_EXT_PROFILES[STEAM_SHA]
 chunks = [
@@ -35,6 +35,12 @@ synthetic = ''.join(chunks).encode()
 patched, matched = script_ext_patches.patch_tu(synthetic, STEAM_SHA)
 assert matched == expected, f'Mismatch: {expected ^ matched}'
 assert b'extern uint32_t host_script_cmd_base, host_script_cmd_max_opcode, host_script_cmd_count;' in patched
+assert b'extern void host_script_apply_goto(uint32_t runner_ebp);' in patched
+assert b'extern void host_script_apply_goto_main(uint32_t runner_ebp);' in patched
+assert b'extern void host_script_on_game_loaded(void);' in patched
+assert b'{host_script_apply_goto_main(ebp);RT_BRANCH(0x5e1035u);goto L_5e0f5c;}' in patched
+assert b'{host_script_apply_goto(ebp);RT_BRANCH(0x5e134cu);goto L_5e127b;}' in patched
+assert b'X87CHK(0x848c72u,2);{X87_PRE;SAVE_REGS;g_848ca0(c);LOAD_REGS;X87_POST;}host_script_on_game_loaded();' in patched
 assert b'L_999999: /* test */\n' not in patched
 # Bystander label must keep its original 0x1280 literal.
 bystander_block = patched.split(b'L_999999:', 1)[1].split(b'\nL_', 1)[0]
@@ -54,4 +60,4 @@ except ValueError:
 else:
     raise AssertionError('Expected ValueError for mismatched occurrence count')
 
-print('PASS: all 40 ScriptCommands relocation specs verified with strict scoping and fail-closed checks')
+print('PASS: all 43 ScriptCommands & hook relocation specs verified with strict scoping and fail-closed checks')

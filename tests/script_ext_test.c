@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include "FNVGuestMemory.h"
 #include "host.h"
 #include "input.h"
@@ -13,6 +14,22 @@ extern void script_ext_set_fnv_extras(uint32_t input_globals_ptr,
                                       uint32_t ini_get_fn,
                                       uint32_t ini_pref_get_fn,
                                       uint32_t setting_lookup_fn);
+extern void script_ext_set_mcm_extras(uint32_t data_handler_ptr,
+                                      uint32_t menu_table_ptr,
+                                      uint32_t menu_table_count_ptr,
+                                      uint32_t tile_trait_id_fn,
+                                      uint32_t tile_get_value_fn,
+                                      uint32_t tile_set_float_fn,
+                                      uint32_t tile_set_string_fn,
+                                      uint32_t get_fullname_fn,
+                                      uint32_t get_container_fn,
+                                      uint32_t get_container_changes_fn,
+                                      uint32_t rtdynamic_cast_fn,
+                                      uint32_t rtti_tesform,
+                                      uint32_t rtti_tesvalueform);
+extern void host_script_apply_goto(uint32_t runner_ebp);
+extern void host_script_apply_goto_main(uint32_t runner_ebp);
+extern void host_script_on_game_loaded(void);
 extern void input_dinput_keyboard_state(uint8_t out[256]);
 extern void input_dinput_mouse_state(int32_t *dx, int32_t *dy, int32_t *dz, uint8_t b[8]);
 
@@ -34,22 +51,35 @@ enum {
     FN_ADD_CDECL = 0x00410000u,
     FN_THIS_SUB = 0x00410010u,
     FN_INI_GET = 0x0044f560u,
+    FN_GET_FULLNAME = 0x00482720u,
     FN_LOOKUP_FORM = 0x004839c0u,
+    FN_GET_CONTAINER_CHANGES = 0x004bf220u,
     FN_INI_PREF_GET = 0x004de490u,
+    FN_GET_CONTAINER = 0x0055d310u,
     FN_EXTRACT = 0x005accb0u,
     FN_PARSE = 0x005b1ba0u,
     FN_SETTING_LOOKUP = 0x005e02b0u,
     FN_CONSOLE_PRINT = 0x00703c00u,
+    FN_TILE_GET_VALUE = 0x00a00f30u,
+    FN_TILE_SET_FLOAT = 0x00a012d0u,
+    FN_TILE_SET_STRING = 0x00a01350u,
+    FN_TILE_TRAIT_ID = 0x00a01860u,
+    FN_RTDYNAMIC_CAST = 0x00ec43fbu,
 };
 
 static char last_console_msg[512];
 static uint32_t expected_param_info;
 static uint32_t expected_this_obj;
+static uint32_t expected_script_obj = 0x30040000u;
 static uint32_t fake_extract_mode;
 static uint32_t fake_extract_u0;
 static uint32_t fake_extract_u1;
 static uint32_t fake_extract_u2;
+static uint32_t fake_extract_u3;
+static uint32_t fake_extract_u4;
+static float fake_extract_f0;
 static const char *fake_extract_str;
+static const char *fake_extract_str2;
 static float fake_extract_floats[9];
 static int fake_extract_nfloats;
 
@@ -85,7 +115,7 @@ static void g_extract(CPU *c) {
     assert(G32(sp + 4u + 8u) == 0x30031000u);
     assert(G32(sp + 4u + 12u) == expected_this_obj);
     assert(G32(sp + 4u + 16u) == 0x30035000u);
-    assert(G32(sp + 4u + 20u) == 0x30040000u);
+    assert(G32(sp + 4u + 20u) == expected_script_obj);
     assert(G32(sp + 4u + 24u) == 0x30045000u);
     if (fake_extract_mode == 1) {
         P32(G32(sp + 4u + 28u), fake_extract_u0);
@@ -103,6 +133,68 @@ static void g_extract(CPU *c) {
         P32(G32(sp + 4u + 28u), fake_extract_u0);
         P32(G32(sp + 4u + 32u), fake_extract_u1);
         P32(G32(sp + 4u + 36u), fake_extract_u2);
+    } else if (fake_extract_mode == 5) {
+        // (int u0, int u1, str s0) for GetMCMFloat
+        P32(G32(sp + 4u + 28u), fake_extract_u0);
+        P32(G32(sp + 4u + 32u), fake_extract_u1);
+        snprintf((char *)MEM + G32(sp + 4u + 36u), 512, "%s", fake_extract_str ? fake_extract_str : "");
+    } else if (fake_extract_mode == 6) {
+        // (int u0, int u1, str s0, float f0) for SetMCMFloat
+        P32(G32(sp + 4u + 28u), fake_extract_u0);
+        P32(G32(sp + 4u + 32u), fake_extract_u1);
+        snprintf((char *)MEM + G32(sp + 4u + 36u), 512, "%s", fake_extract_str ? fake_extract_str : "");
+        memcpy(MEM + G32(sp + 4u + 40u), &fake_extract_f0, 4);
+    } else if (fake_extract_mode == 7) {
+        // (int u0, int u1, int u2, str s0, float f0) for SetMCMFloatMass
+        P32(G32(sp + 4u + 28u), fake_extract_u0);
+        P32(G32(sp + 4u + 32u), fake_extract_u1);
+        P32(G32(sp + 4u + 36u), fake_extract_u2);
+        snprintf((char *)MEM + G32(sp + 4u + 40u), 512, "%s", fake_extract_str ? fake_extract_str : "");
+        memcpy(MEM + G32(sp + 4u + 44u), &fake_extract_f0, 4);
+    } else if (fake_extract_mode == 8) {
+        // (int u0, int u1, str trait, str fmt, floats...) for SetMCMString
+        P32(G32(sp + 4u + 28u), fake_extract_u0);
+        P32(G32(sp + 4u + 32u), fake_extract_u1);
+        snprintf((char *)MEM + G32(sp + 4u + 36u), 512, "%s", fake_extract_str ? fake_extract_str : "");
+        snprintf((char *)MEM + G32(sp + 4u + 40u), 512, "%s", fake_extract_str2 ? fake_extract_str2 : "");
+        for (int i = 0; i < fake_extract_nfloats && i < 9; i++) {
+            uint32_t f_out = G32(sp + 4u + 44u + 4u * (uint32_t)i);
+            memcpy(MEM + f_out, &fake_extract_floats[i], 4);
+        }
+    } else if (fake_extract_mode == 9) {
+        // (int u0, int u1, int u2, str trait, str fmt, floats...) for SetMCMStringMass
+        P32(G32(sp + 4u + 28u), fake_extract_u0);
+        P32(G32(sp + 4u + 32u), fake_extract_u1);
+        P32(G32(sp + 4u + 36u), fake_extract_u2);
+        snprintf((char *)MEM + G32(sp + 4u + 40u), 512, "%s", fake_extract_str ? fake_extract_str : "");
+        snprintf((char *)MEM + G32(sp + 4u + 44u), 512, "%s", fake_extract_str2 ? fake_extract_str2 : "");
+        for (int i = 0; i < fake_extract_nfloats && i < 9; i++) {
+            uint32_t f_out = G32(sp + 4u + 48u + 4u * (uint32_t)i);
+            memcpy(MEM + f_out, &fake_extract_floats[i], 4);
+        }
+    } else if (fake_extract_mode == 10) {
+        // (int u0..u3, form u4) for SetMCMModList
+        P32(G32(sp + 4u + 28u), fake_extract_u0);
+        P32(G32(sp + 4u + 32u), fake_extract_u1);
+        P32(G32(sp + 4u + 36u), fake_extract_u2);
+        P32(G32(sp + 4u + 40u), fake_extract_u3);
+        P32(G32(sp + 4u + 44u), fake_extract_u4);
+    } else if (fake_extract_mode == 11) {
+        // (float f0, float f1) stored in fake_extract_floats[0..1]
+        memcpy(MEM + G32(sp + 4u + 28u), &fake_extract_floats[0], 4);
+        memcpy(MEM + G32(sp + 4u + 32u), &fake_extract_floats[1], 4);
+    } else if (fake_extract_mode == 12) {
+        // (str s0, str s1) for SetUIString
+        snprintf((char *)MEM + G32(sp + 4u + 28u), 512, "%s", fake_extract_str ? fake_extract_str : "");
+        snprintf((char *)MEM + G32(sp + 4u + 32u), 512, "%s", fake_extract_str2 ? fake_extract_str2 : "");
+    } else if (fake_extract_mode == 13) {
+        // (str s0, str fmt, floats...) for SetUIStringEx
+        snprintf((char *)MEM + G32(sp + 4u + 28u), 512, "%s", fake_extract_str ? fake_extract_str : "");
+        snprintf((char *)MEM + G32(sp + 4u + 32u), 512, "%s", fake_extract_str2 ? fake_extract_str2 : "");
+        for (int i = 0; i < fake_extract_nfloats && i < 20; i++) {
+            uint32_t f_out = G32(sp + 4u + 36u + 4u * (uint32_t)i);
+            memcpy(MEM + f_out, &fake_extract_floats[i], 4);
+        }
     }
     SETREG(c, R_EAX, 1u);
 }
@@ -119,6 +211,125 @@ static void g_console_print(CPU *c) {
 static void g_lookup_form(CPU *c) {
     uint32_t fid = G32(REG(c, R_ESP) + 4u);
     SETREG(c, R_EAX, fid == 0x02001234u ? 0x31001000u : 0u);
+}
+
+static void g_get_fullname(CPU *c) {
+    uint32_t form = G32(REG(c, R_ESP) + 4u);
+    uint32_t res = 0u;
+    if (form) res = G32(form + 0x24u); // test convention: store full name ptr at +0x24
+    SETREG(c, R_EAX, res);
+}
+
+static void g_get_container(CPU *c) {
+    uint32_t obj = REG(c, R_ECX);
+    SETREG(c, R_EAX, obj ? G32(obj + 0x40u) : 0u); // test convention: base TESContainer* at +0x40
+}
+
+static void g_get_container_changes(CPU *c) {
+    uint32_t obj = G32(REG(c, R_ESP) + 4u);
+    SETREG(c, R_EAX, obj ? G32(obj + 0x44u) : 0u); // test convention: ExtraContainerChanges::Data* at +0x44
+}
+
+static void g_rtdynamic_cast(CPU *c) {
+    uint32_t sp = REG(c, R_ESP);
+    uint32_t ptr = G32(sp + 4u);
+    uint32_t dst_rtti = G32(sp + 16u);
+    if (ptr && dst_rtti == 0x01186b6cu) {
+        SETREG(c, R_EAX, G32(ptr + 0x30u)); // test convention: TESValueForm subobject ptr at +0x30
+    } else {
+        SETREG(c, R_EAX, 0u);
+    }
+}
+
+// Fake Tile::Value table for synthetic UI tests
+enum { MAX_FAKE_UI_VALS = 128 };
+typedef struct {
+    uint32_t tile;
+    uint32_t tid;
+    float fval;
+    uint32_t str_addr;
+    uint32_t val_obj;
+} FakeTileVal;
+static FakeTileVal g_fake_ui_vals[MAX_FAKE_UI_VALS];
+static int g_fake_ui_val_count;
+static uint32_t g_fake_ui_alloc = 0x35200000u;
+
+static const char *const k_trait_names[] = {
+    "_MCM", "_offset", "width", "visible", "_enable", "_modIndex", "_modIndex2", "string", "_suffixText", "_meter", "_buttonB", "childcount_ignored"
+};
+
+static void g_tile_trait_id(CPU *c) {
+    const char *name = GSTR(G32(REG(c, R_ESP) + 4u));
+    if (name && strcmp(name, "childcount") == 0) {
+        SETREG(c, R_EAX, 0x80000000u); // force fallback to Tile->childCount
+        return;
+    }
+    for (uint32_t i = 0; i < sizeof k_trait_names / sizeof *k_trait_names; i++) {
+        if (name && strcasecmp(name, k_trait_names[i]) == 0) {
+            SETREG(c, R_EAX, 0x100u + i);
+            return;
+        }
+    }
+    SETREG(c, R_EAX, 0x80000000u);
+}
+
+static FakeTileVal *find_or_add_ui_val(uint32_t tile, uint32_t tid, int create) {
+    for (int i = 0; i < g_fake_ui_val_count; i++) {
+        if (g_fake_ui_vals[i].tile == tile && g_fake_ui_vals[i].tid == tid) {
+            return &g_fake_ui_vals[i];
+        }
+    }
+    if (!create || g_fake_ui_val_count >= MAX_FAKE_UI_VALS) return NULL;
+    FakeTileVal *v = &g_fake_ui_vals[g_fake_ui_val_count++];
+    v->tile = tile;
+    v->tid = tid;
+    v->fval = 0.0f;
+    v->str_addr = 0u;
+    v->val_obj = g_fake_ui_alloc;
+    g_fake_ui_alloc += 32u;
+    memset(MEM + v->val_obj, 0, 32u);
+    return v;
+}
+
+static void g_tile_get_value(CPU *c) {
+    uint32_t tile = REG(c, R_ECX);
+    uint32_t tid = G32(REG(c, R_ESP) + 4u);
+    FakeTileVal *v = find_or_add_ui_val(tile, tid, 0);
+    if (!v) { SETREG(c, R_EAX, 0u); return; }
+    memcpy(MEM + v->val_obj + 0x08u, &v->fval, 4);
+    P32(v->val_obj + 0x0cu, v->str_addr);
+    SETREG(c, R_EAX, v->val_obj);
+}
+
+static void g_tile_set_float(CPU *c) {
+    uint32_t tile = REG(c, R_ECX);
+    uint32_t sp = REG(c, R_ESP);
+    uint32_t tid = G32(sp + 4u);
+    float fv = 0.0f;
+    memcpy(&fv, MEM + sp + 8u, 4);
+    FakeTileVal *v = find_or_add_ui_val(tile, tid, 1);
+    if (v) {
+        v->fval = fv;
+        memcpy(MEM + v->val_obj + 0x08u, &fv, 4);
+    }
+    SETREG(c, R_EAX, 1u);
+}
+
+static void g_tile_set_string(CPU *c) {
+    uint32_t tile = REG(c, R_ECX);
+    uint32_t sp = REG(c, R_ESP);
+    uint32_t tid = G32(sp + 4u);
+    const char *s = GSTR(G32(sp + 8u));
+    FakeTileVal *v = find_or_add_ui_val(tile, tid, 1);
+    if (v) {
+        if (!v->str_addr) {
+            v->str_addr = g_fake_ui_alloc;
+            g_fake_ui_alloc += 256u;
+        }
+        snprintf((char *)MEM + v->str_addr, 256, "%s", s ? s : "");
+        P32(v->val_obj + 0x0cu, v->str_addr);
+    }
+    SETREG(c, R_EAX, 1u);
 }
 
 enum {
@@ -148,23 +359,39 @@ const uint32_t rt_fn_addr[] = {
     FN_ADD_CDECL,
     FN_THIS_SUB,
     FN_INI_GET,
+    FN_GET_FULLNAME,
     FN_LOOKUP_FORM,
+    FN_GET_CONTAINER_CHANGES,
     FN_INI_PREF_GET,
+    FN_GET_CONTAINER,
     FN_EXTRACT,
     FN_PARSE,
     FN_SETTING_LOOKUP,
     FN_CONSOLE_PRINT,
+    FN_TILE_GET_VALUE,
+    FN_TILE_SET_FLOAT,
+    FN_TILE_SET_STRING,
+    FN_TILE_TRAIT_ID,
+    FN_RTDYNAMIC_CAST,
 };
 const GuestFn rt_fn_ptr[] = {
     g_add_cdecl,
     g_this_sub,
     g_ini_get,
+    g_get_fullname,
     g_lookup_form,
+    g_get_container_changes,
     g_ini_pref_get,
+    g_get_container,
     g_extract,
     g_parse,
     g_setting_lookup,
     g_console_print,
+    g_tile_get_value,
+    g_tile_set_float,
+    g_tile_set_string,
+    g_tile_trait_id,
+    g_rtdynamic_cast,
 };
 const int rt_fn_count = (int)(sizeof rt_fn_addr / sizeof *rt_fn_addr);
 
@@ -173,26 +400,62 @@ static uint32_t cmd_slot(uint32_t opcode) {
     return host_script_cmd_base + (opcode - 0x1000u) * 0x28u;
 }
 
-static uint32_t call_exec(CPU *c, uint32_t opcode, uint32_t this_obj, uint32_t result_ptr) {
+static uint32_t call_exec_script(CPU *c, uint32_t opcode, uint32_t this_obj, uint32_t script_obj, uint32_t result_ptr) {
     uint32_t slot = cmd_slot(opcode);
     uint32_t exec = G32(slot + 0x18u);
     assert(exec >= SCRIPT_THUNK_BASE && exec < SCRIPT_THUNK_END);
     expected_param_info = G32(slot + 0x14u);
     expected_this_obj = this_obj;
+    expected_script_obj = script_obj;
     uint32_t sp = 0x30020000u;
     P32(sp, 0x12345678u);
     P32(sp + 4u, expected_param_info); // paramInfo
     P32(sp + 8u, 0x30030000u);         // scriptData
     P32(sp + 12u, this_obj);           // thisObj
     P32(sp + 16u, 0x30035000u);        // containingObj
-    P32(sp + 20u, 0x30040000u);        // scriptObj
+    P32(sp + 20u, script_obj);         // scriptObj
     P32(sp + 24u, 0x30045000u);        // eventList
     P32(sp + 28u, result_ptr);         // result
     P32(sp + 32u, 0x30031000u);        // opcodeOffsetPtr
     SETREG(c, R_ESP, sp);
     rt_call(c, exec);
     assert(REG(c, R_ESP) == sp + 4u); // __cdecl: callee leaves args for caller
+    expected_script_obj = 0x30040000u;
     return REG(c, R_EAX) & 0xFFu;
+}
+
+static uint32_t call_exec(CPU *c, uint32_t opcode, uint32_t this_obj, uint32_t result_ptr) {
+    return call_exec_script(c, opcode, this_obj, 0x30040000u, result_ptr);
+}
+
+static uint32_t fake_make_tile(uint32_t *bump, const char *name) {
+    uint32_t tile = *bump;
+    *bump += 64u;
+    memset(MEM + tile, 0, 64u);
+    uint32_t naddr = *bump;
+    *bump += 64u;
+    snprintf((char *)MEM + naddr, 64, "%s", name);
+    P32(tile + 0x20u, naddr);
+    return tile;
+}
+
+static void fake_tile_add_child(uint32_t *bump, uint32_t parent, uint32_t child) {
+    // Match real FNV g_a0c9f0 (DList<Tile>::Add): prepend at first (+0x04), keep oldest at last (+0x08).
+    uint32_t node = *bump;
+    *bump += 16u;
+    memset(MEM + node, 0, 16u);
+    P32(node + 0x08u, child);
+    P32(child + 0x28u, parent);
+    uint32_t first = G32(parent + 0x04u);
+    P32(node + 0x00u, first); // node->next = first
+    P32(node + 0x04u, 0u);    // node->prev = NULL
+    if (first) {
+        P32(first + 0x04u, node); // first->prev = node
+    } else {
+        P32(parent + 0x08u, node); // last = node
+    }
+    P32(parent + 0x04u, node); // first = node
+    P32(parent + 0x0cu, G32(parent + 0x0cu) + 1u);
 }
 
 static uint32_t call_eval(CPU *c, uint32_t opcode, uint32_t this_obj, uint32_t arg1, uint32_t arg2, uint32_t result_ptr) {
@@ -296,10 +559,14 @@ int main(void) {
 
     script_thunk_reset();
     script_ext_set_fnv_extras(0x32010000u, FN_INI_GET, FN_INI_PREF_GET, FN_SETTING_LOOKUP);
+    script_ext_set_mcm_extras(0x34000000u, 0x35000000u, 0x35000004u,
+                              FN_TILE_TRAIT_ID, FN_TILE_GET_VALUE, FN_TILE_SET_FLOAT, FN_TILE_SET_STRING,
+                              FN_GET_FULLNAME, FN_GET_CONTAINER, FN_GET_CONTAINER_CHANGES,
+                              FN_RTDYNAMIC_CAST, 0x01183128u, 0x01186b6cu);
     script_ext_init_table(v_script, v_console, 10u, FN_PARSE, FN_EXTRACT, FN_CONSOLE_PRINT, FN_LOOKUP_FORM);
     assert(host_script_cmd_base != v_script);
-    assert(host_script_cmd_count == 0x1000u);
-    assert(host_script_cmd_max_opcode == 0x2000u);
+    assert(host_script_cmd_count == 0x3000u);
+    assert(host_script_cmd_max_opcode == 0x4000u);
 
     // Check copied vanilla entries, gap padding, and imported console commands
     assert(G32(cmd_slot(0x1001u) + 0x08u) == 0x1001u);
@@ -309,14 +576,14 @@ int main(void) {
     assert(G32(cmd_slot(0x143eu) + 0x08u) == 0x143eu);
     assert(strcmp(GSTR(G32(cmd_slot(0x143eu))), "SetVel") == 0);
 
-    // 5. Execute & Eval version commands
+    // 5. Execute & Eval version commands (default 2.0 beta 12 for MCM 1.5 compatibility)
     const uint32_t res_ptr = 0x30050000u;
-    assert(call_exec(&cpu, 0x1400u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    assert(call_exec(&cpu, 0x1400u, 0u, res_ptr) == 1u && read_double(res_ptr) == 2.0);
     setenv("FNV_NVSE_VERSION", "6", 1);
     assert(call_eval(&cpu, 0x1400u, 0u, 0u, 0u, res_ptr) == 1u && read_double(res_ptr) == 6.0);
     unsetenv("FNV_NVSE_VERSION");
     assert(call_exec(&cpu, 0x1401u, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
-    assert(call_exec(&cpu, 0x1402u, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+    assert(call_exec(&cpu, 0x1402u, 0u, res_ptr) == 1u && read_double(res_ptr) == 12.0);
 
     // 6. GetBaseObject & GetType
     const uint32_t fake_base = 0x31002000u;
@@ -334,6 +601,71 @@ int main(void) {
     fake_extract_u0 = fake_base;
     assert(call_exec(&cpu, 0x140Au, fake_refr, res_ptr) == 1u && read_double(res_ptr) == 40.0);
     assert(call_eval(&cpu, 0x140Au, fake_refr, fake_base, 0u, res_ptr) == 1u && read_double(res_ptr) == 40.0);
+
+    // 6b. GetValue (0x1406) on base form, refr, and non-value form
+    const uint32_t fake_vf = 0x34001000u;
+    P32(fake_vf + 0x04u, 275u);
+    P32(fake_base + 0x30u, fake_vf);
+    fake_extract_mode = 1;
+    fake_extract_u0 = fake_base;
+    assert(call_exec(&cpu, 0x1406u, 0u, res_ptr) == 1u && read_double(res_ptr) == 275.0);
+    fake_extract_u0 = 0u; // fallback to thisObj (fake_refr -> fake_base)
+    assert(call_exec(&cpu, 0x1406u, fake_refr, res_ptr) == 1u && read_double(res_ptr) == 275.0);
+    const uint32_t fake_noval = 0x34001100u;
+    memset(MEM + fake_noval, 0, 64u);
+    assert(call_eval(&cpu, 0x1406u, fake_noval, 0u, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+
+    // 6c. ListGetCount (0x143F) & ListGetNthForm (0x1440)
+    const uint32_t empty_list = 0x34002000u;
+    memset(MEM + empty_list, 0, 64u);
+    fake_extract_mode = 1;
+    fake_extract_u0 = empty_list;
+    assert(call_exec(&cpu, 0x143Fu, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+
+    const uint32_t pop_list = 0x34002100u;
+    const uint32_t item_a = 0x34002200u, item_b = 0x34002240u, item_c = 0x34002280u;
+    P32(item_a + 0x0cu, 0x05000001u);
+    P32(item_b + 0x0cu, 0x05000002u);
+    P32(item_c + 0x0cu, 0x06000003u);
+    P32(pop_list + 0x18u, item_a);
+    P32(pop_list + 0x1cu, 0x34002140u);
+    P32(0x34002140u, item_b);
+    P32(0x34002144u, 0x34002180u);
+    P32(0x34002180u, item_c);
+    P32(0x34002184u, 0u);
+    fake_extract_mode = 1;
+    fake_extract_u0 = pop_list;
+    assert(call_exec(&cpu, 0x143Fu, 0u, res_ptr) == 1u && read_double(res_ptr) == 3.0);
+    assert(call_eval(&cpu, 0x143Fu, 0u, pop_list, 0u, res_ptr) == 1u && read_double(res_ptr) == 3.0);
+
+    fake_extract_mode = 2;
+    fake_extract_u0 = pop_list;
+    fake_extract_u1 = 1u;
+    assert(call_exec(&cpu, 0x1440u, 0u, res_ptr) == 1u && G32(res_ptr) == 0x05000002u);
+    fake_extract_u1 = 5u; // out of range
+    assert(call_exec(&cpu, 0x1440u, 0u, res_ptr) == 1u && G32(res_ptr) == 0u);
+
+    // 6d. GetNumItems (0x144E) combining TESContainer + ExtraContainerChanges deltas
+    const uint32_t box_refr = 0x34003000u;
+    const uint32_t base_cont = 0x34003100u;
+    const uint32_t ecc_data = 0x34003200u;
+    P32(box_refr + 0x40u, base_cont);
+    P32(box_refr + 0x44u, ecc_data);
+    // Base container: item_a x2, item_b x1
+    P32(0x34003120u, 2u); P32(0x34003124u, item_a);
+    P32(0x34003130u, 1u); P32(0x34003134u, item_b);
+    P32(base_cont + 0x04u, 0x34003120u);
+    P32(base_cont + 0x08u, 0x34003110u);
+    P32(0x34003110u, 0x34003130u);
+    P32(0x34003114u, 0u);
+    // Container changes: item_b delta=-1 (total 0 -> excluded), item_c delta=+3 (total 3 -> included)
+    P32(0x34003224u, (uint32_t)-1); P32(0x34003228u, item_b);
+    P32(0x34003234u, 3u);           P32(0x34003238u, item_c);
+    P32(0x34003240u, 0x34003220u); P32(0x34003244u, 0x34003250u);
+    P32(0x34003250u, 0x34003230u); P32(0x34003254u, 0u);
+    P32(ecc_data, 0x34003240u);
+    assert(call_exec(&cpu, 0x144Eu, box_refr, res_ptr) == 1u && read_double(res_ptr) == 2.0);
+    assert(call_eval(&cpu, 0x144Eu, box_refr, 0u, 0u, res_ptr) == 1u && read_double(res_ptr) == 2.0);
 
     // 7. Keyboard / mouse commands + delta non-destruction
     input_mouse_move(17, -9);
@@ -548,12 +880,413 @@ int main(void) {
     assert(call_exec(&cpu, 0x149Cu, 0u, res_ptr) == 1u);
     assert(fabs(read_double(res_ptr) - 0.005) < 1e-6);
 
-    // 12. Unimplemented opcode sentinel returns AL=1 and zeroes result without trapping
+    // 12. Label / Goto + host_script_apply_goto (multi-Begin blocks & nested If depths)
+    const uint32_t fake_scpt = 0x30040000u;
+    const uint32_t scda = 0x34010000u;
+    // Build SCDA bytecode:
+    //   [0..3]   1D 00 00 00 (ScriptName)
+    //   [4..9]   10 00 02 00 00 00 (Begin #1, len=2)
+    //   [10..20] 9E 14 07 00 01 00 6E 01 00 00 00 (Label 1, len=7 -> stmt_end=21)
+    //   [21..26] 11 00 02 00 00 00 (End #1)
+    //   [27..32] 10 00 02 00 00 00 (Begin #2)
+    //   [33..38] 16 00 02 00 00 00 (If #1 -> depth=1)
+    //   [39..44] 16 00 02 00 00 00 (If #2 -> depth=2)
+    //   [45..55] 9E 14 07 00 01 00 6E 01 00 00 00 (Label 1 in Begin #2, target_off=56, target_depth=2)
+    //   [56..61] 19 00 02 00 00 00 (EndIf -> depth=1)
+    //   [62..67] 19 00 02 00 00 00 (EndIf -> depth=0)
+    //   [68..78] 9E 14 07 00 01 00 6E 02 00 00 00 (Label 2 at depth=0, target_off=79, target_depth=0)
+    //   [79..89] 9F 14 07 00 01 00 6E 01 00 00 00 (Goto 1, cur_pos=83)
+    //   [90..95] 11 00 02 00 00 00 (End #2)
+    static const uint8_t scda_bytes[96] = {
+        0x1d, 0x00, 0x00, 0x00,
+        0x10, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x9e, 0x14, 0x07, 0x00, 0x01, 0x00, 0x6e, 0x01, 0x00, 0x00, 0x00,
+        0x11, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x10, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x16, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x16, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x9e, 0x14, 0x07, 0x00, 0x01, 0x00, 0x6e, 0x01, 0x00, 0x00, 0x00,
+        0x19, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x19, 0x00, 0x02, 0x00, 0x00, 0x00,
+        0x9e, 0x14, 0x07, 0x00, 0x01, 0x00, 0x6e, 0x02, 0x00, 0x00, 0x00,
+        0x9f, 0x14, 0x07, 0x00, 0x01, 0x00, 0x6e, 0x01, 0x00, 0x00, 0x00,
+        0x11, 0x00, 0x02, 0x00, 0x00, 0x00,
+    };
+    memcpy(MEM + scda, scda_bytes, sizeof scda_bytes);
+    P32(fake_scpt + 0x20u, sizeof scda_bytes);
+    P32(fake_scpt + 0x30u, scda);
+
+    const uint32_t runner_ebp = 0x34011000u;
+    const uint32_t runner_obj = 0x34012000u;
+    P32(runner_ebp + 0x08u, fake_scpt);
+    P32(runner_ebp + 0xfffff8bcu, runner_obj);
+    P32(runner_ebp - 0x24u, 79u);
+    P32(runner_ebp - 0x10u, 3u);
+    P32(runner_obj + 0x20u, 0u);
+
+    fake_extract_mode = 1;
+    fake_extract_u0 = 1u;
+    assert(call_exec(&cpu, 0x149Eu, 0u, res_ptr) == 1u); // Label is no-op
+    P32(0x30031000u, 83u); // cur_pos inside Begin #2
+    fake_extract_u0 = 1u;
+    assert(call_exec(&cpu, 0x149Fu, 0u, res_ptr) == 1u); // Goto 1 -> Begin #2 Label 1 (off=56, depth=2)
+    host_script_apply_goto(runner_ebp);
+    assert(G32(runner_ebp - 0x24u) == 56u);
+    assert(G32(runner_ebp - 0x10u) == 0u);
+    assert(G32(runner_obj + 0x20u) == 1u); // depth 2 -> 0-based active index 1
+    assert(G32(runner_obj + 0x24u) == 3u && G32(runner_obj + 0x28u) == 3u && G32(runner_obj + 0x2cu) == 0u);
+
+    // Jump to Label 2 at depth=0 -> ifStackDepth=0 and ifStack cleared
+    P32(runner_ebp - 0x10u, 2u);
+    fake_extract_u0 = 2u;
+    assert(call_exec(&cpu, 0x149Fu, 0u, res_ptr) == 1u);
+    host_script_apply_goto(runner_ebp);
+    assert(G32(runner_ebp - 0x24u) == 79u);
+    assert(G32(runner_ebp - 0x10u) == 0u);
+    assert(G32(runner_obj + 0x20u) == 0u);
+    assert(G32(runner_obj + 0x24u) == 0u && G32(runner_obj + 0x28u) == 0u);
+
+    // host_script_apply_goto_main on a synthetic b_5e0d20 ScriptRunner::Run frame (-0x3c offset, +0xfffff88c sr)
+    const uint32_t main_ebp = 0x34013000u;
+    const uint32_t main_obj = 0x34013800u;
+    P32(main_ebp + 0x08u, fake_scpt);
+    P32(main_ebp + 0xfffff88cu, main_obj);
+    P32(main_ebp - 0x3cu, 79u);
+    P32(main_ebp - 0x10u, 4u);
+    P32(main_obj + 0x20u, 0u);
+    P32(0x30031000u, 83u);
+    fake_extract_u0 = 1u;
+    assert(call_exec(&cpu, 0x149Fu, 0u, res_ptr) == 1u);
+    host_script_apply_goto_main(main_ebp);
+    assert(G32(main_ebp - 0x3cu) == 56u);
+    assert(G32(main_ebp - 0x10u) == 0u);
+    assert(G32(main_obj + 0x20u) == 1u);
+    assert(G32(main_obj + 0x24u) == 3u && G32(main_obj + 0x28u) == 3u && G32(main_obj + 0x2cu) == 0u);
+
+    // 13. DebugPrint, SetDebugMode, and %e/%q/%r format tokens
+    last_console_msg[0] = '\0';
+    fake_extract_mode = 3;
+    fake_extract_str = "A%eB%qC%rD=%.1f";
+    fake_extract_floats[0] = 4.5f;
+    fake_extract_nfloats = 1;
+    assert(call_exec(&cpu, 0x14A1u, 0u, res_ptr) == 1u);
+    assert(last_console_msg[0] == '\0'); // suppressed while debug_mode == 0
+    fake_extract_mode = 2;
+    fake_extract_u0 = 1u;
+    fake_extract_u1 = 0u;
+    assert(call_exec(&cpu, 0x14A2u, 0u, res_ptr) == 1u); // SetDebugMode 1
+    fake_extract_mode = 3;
+    assert(call_exec(&cpu, 0x14A1u, 0u, res_ptr) == 1u);
+    assert(strcmp(last_console_msg, "AB\"C\nD=4.5") == 0);
+    fake_extract_mode = 2;
+    fake_extract_u0 = 0u;
+    assert(call_exec(&cpu, 0x14A2u, 0u, res_ptr) == 1u); // SetDebugMode 0
+
+    // 14. GetGameRestarted (0x14A8) & GetGameLoaded (0x14AC) across two independent scripts
+    const uint32_t scpt_b = 0x34014000u;
+    assert(call_exec_script(&cpu, 0x14A8u, 0u, fake_scpt, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    assert(call_exec_script(&cpu, 0x14A8u, 0u, fake_scpt, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+    assert(call_exec_script(&cpu, 0x14A8u, 0u, scpt_b, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    // GetGameLoaded == 0 before any FinishLoadGame
+    assert(call_exec_script(&cpu, 0x14ACu, 0u, fake_scpt, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+    host_script_on_game_loaded();
+    assert(call_exec_script(&cpu, 0x14ACu, 0u, fake_scpt, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    assert(call_exec_script(&cpu, 0x14ACu, 0u, fake_scpt, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+    assert(call_exec_script(&cpu, 0x14ACu, 0u, scpt_b, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    host_script_on_game_loaded();
+    assert(call_exec_script(&cpu, 0x14ACu, 0u, fake_scpt, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+
+    // 15. IsModLoaded (0x14AE), GetModIndex (0x14AF), GetSourceModIndex (0x14B1), fmod (0x14D4)
+    const uint32_t dh = 0x34020000u;
+    const uint32_t mod0 = 0x34021000u, mod1 = 0x34022000u;
+    P32(0x34000000u, dh);
+    P32(dh + 0x218u, 2u);
+    P32(dh + 0x21cu, mod0);
+    P32(dh + 0x220u, mod1);
+    strcpy((char *)MEM + mod0 + 0x20u, "FalloutNV.esm");
+    strcpy((char *)MEM + mod1 + 0x20u, "The Mod Configuration Menu.esp");
+
+    fake_extract_mode = 3;
+    fake_extract_nfloats = 0;
+    fake_extract_str = "the mod configuration menu.esp";
+    assert(call_exec(&cpu, 0x14AEu, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    assert(call_exec(&cpu, 0x14AFu, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    fake_extract_str = "MissingMod.esp";
+    assert(call_exec(&cpu, 0x14AEu, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+    assert(call_exec(&cpu, 0x14AFu, 0u, res_ptr) == 1u && read_double(res_ptr) == 255.0);
+
+    fake_extract_mode = 1;
+    fake_extract_u0 = item_a; // formID 0x05000001
+    assert(call_exec(&cpu, 0x14B1u, 0u, res_ptr) == 1u && read_double(res_ptr) == 5.0);
+    assert(call_eval(&cpu, 0x14B1u, item_c, 0u, 0u, res_ptr) == 1u && read_double(res_ptr) == 6.0);
+
+    fake_extract_mode = 11;
+    fake_extract_floats[0] = 7.5f;
+    fake_extract_floats[1] = 2.0f;
+    assert(call_exec(&cpu, 0x14D4u, 0u, res_ptr) == 1u && fabs(read_double(res_ptr) - 1.5) < 1e-6);
+    fake_extract_floats[1] = 0.0f;
+    assert(call_exec(&cpu, 0x14D4u, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+
+    // 16. UI Tile hierarchy + GetUIFloat/SetUIFloat + MCM commands (0x21C2..0x21C8)
+    uint32_t ui_bump = 0x35010000u;
+    uint32_t start_menu = fake_make_tile(&ui_bump, "StartMenu");
+    uint32_t mcm_root = fake_make_tile(&ui_bump, "MCM");
+    uint32_t mcm_opts = fake_make_tile(&ui_bump, "MCM_Options");
+    uint32_t mcm_opt2 = fake_make_tile(&ui_bump, "Option2");
+    uint32_t mcm_opt2_val = fake_make_tile(&ui_bump, "value");
+    uint32_t mcm_opt2_txt = fake_make_tile(&ui_bump, "text");
+    uint32_t mcm_scale = fake_make_tile(&ui_bump, "MCM_Scale");
+    uint32_t mcm_modlist = fake_make_tile(&ui_bump, "MCM_ModList");
+    uint32_t mcm_mod3 = fake_make_tile(&ui_bump, "Mod3");
+    uint32_t mcm_mod3_txt = fake_make_tile(&ui_bump, "text");
+    uint32_t mcm_sub2 = fake_make_tile(&ui_bump, "SubMenu2");
+    uint32_t mcm_sub2_txt = fake_make_tile(&ui_bump, "text");
+    uint32_t mcm_modtitle = fake_make_tile(&ui_bump, "MCM_ModTitle");
+    uint32_t mcm_title3 = fake_make_tile(&ui_bump, "Title3");
+    uint32_t mcm_info = fake_make_tile(&ui_bump, "MCM_Info");
+    uint32_t mcm_input = fake_make_tile(&ui_bump, "MCM_Input");
+    uint32_t mcm_images = fake_make_tile(&ui_bump, "MCM_Images");
+
+    fake_tile_add_child(&ui_bump, start_menu, mcm_root);
+    fake_tile_add_child(&ui_bump, mcm_root, mcm_opts);    // *:0 under MCM
+    fake_tile_add_child(&ui_bump, mcm_opts, mcm_opt2);
+    fake_tile_add_child(&ui_bump, mcm_opt2, mcm_opt2_val);
+    fake_tile_add_child(&ui_bump, mcm_opt2_val, mcm_opt2_txt);
+    fake_tile_add_child(&ui_bump, mcm_root, mcm_scale);   // *:1 under MCM
+    fake_tile_add_child(&ui_bump, mcm_root, mcm_modlist); // *:2 under MCM
+    fake_tile_add_child(&ui_bump, mcm_modlist, mcm_mod3);
+    fake_tile_add_child(&ui_bump, mcm_mod3, mcm_mod3_txt);
+    fake_tile_add_child(&ui_bump, mcm_modlist, mcm_sub2);
+    fake_tile_add_child(&ui_bump, mcm_sub2, mcm_sub2_txt);
+    fake_tile_add_child(&ui_bump, mcm_root, mcm_modtitle);
+    fake_tile_add_child(&ui_bump, mcm_modtitle, mcm_title3);
+    fake_tile_add_child(&ui_bump, mcm_root, mcm_info);
+    fake_tile_add_child(&ui_bump, mcm_root, mcm_input);
+    fake_tile_add_child(&ui_bump, mcm_root, mcm_images);
+
+    P32(0x35000000u, 0x35001000u); // MenuTable array ptr
+    *(uint16_t *)(MEM + 0x35000004u) = 1u;
+    P32(0x35001000u, start_menu);
+
+    // GetUIFloat/SetUIFloat + wildcard + :N + childcount
+    fake_extract_mode = 3;
+    fake_extract_str = "StartMenu/MCM:0/_MCM";
+    fake_extract_floats[0] = 1.5f;
+    fake_extract_nfloats = 1;
+    assert(call_exec(&cpu, 0x14A5u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    fake_extract_nfloats = 0;
+    assert(call_exec(&cpu, 0x14A4u, 0u, res_ptr) == 1u && fabs(read_double(res_ptr) - 1.5) < 1e-6);
+
+    fake_extract_str = "StartMenu/MCM/*:1/_offset";
+    fake_extract_floats[0] = 4.0f;
+    fake_extract_nfloats = 1;
+    assert(call_exec(&cpu, 0x14A5u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    fake_extract_nfloats = 0;
+    assert(call_exec(&cpu, 0x14A4u, 0u, res_ptr) == 1u && read_double(res_ptr) == 4.0);
+
+    fake_extract_str = "StartMenu/MCM/childcount";
+    assert(call_exec(&cpu, 0x14A4u, 0u, res_ptr) == 1u && read_double(res_ptr) == 7.0);
+    fake_extract_str = "StartMenu/DoesNotExist/_MCM";
+    assert(call_exec(&cpu, 0x14A4u, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+
+    // ListAddForm (0x1442): appends two forms into empty_list, rejects duplicates, and updates ListGetCount
+    fake_extract_mode = 4;
+    fake_extract_u0 = empty_list;
+    fake_extract_u1 = item_a;
+    fake_extract_u2 = 0xffffffffu;
+    assert(call_exec(&cpu, 0x1442u, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+    assert(call_exec(&cpu, 0x1442u, 0u, res_ptr) == 1u && read_double(res_ptr) == -1.0); // duplicate rejected
+    fake_extract_u1 = item_b;
+    assert(call_exec(&cpu, 0x1442u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    fake_extract_mode = 1;
+    fake_extract_u0 = empty_list;
+    assert(call_exec(&cpu, 0x143Fu, 0u, res_ptr) == 1u && read_double(res_ptr) == 2.0);
+
+    // SetMCMFloat / GetMCMFloat (leading '/' stripped cleanly)
+    fake_extract_mode = 6;
+    fake_extract_u0 = 0u;
+    fake_extract_u1 = 0u;
+    fake_extract_str = "/visible";
+    fake_extract_f0 = 1.0f;
+    assert(call_exec(&cpu, 0x21C3u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    fake_extract_mode = 5;
+    fake_extract_str = "visible";
+    assert(call_exec(&cpu, 0x21C2u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+
+    // SetMCMFloatMass across Mod1..Mod3 (slot 3 hits mcm_mod3) and verify via wildcard *:3/Mod3/_enable
+    fake_extract_mode = 7;
+    fake_extract_u0 = 5u;
+    fake_extract_u1 = 1u;
+    fake_extract_u2 = 5u;
+    fake_extract_str = "_enable";
+    fake_extract_f0 = 1.0f;
+    assert(call_exec(&cpu, 0x21C5u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    fake_extract_mode = 5;
+    fake_extract_u0 = 5u;
+    fake_extract_u1 = 3u;
+    assert(call_exec(&cpu, 0x21C2u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    fake_extract_mode = 3;
+    fake_extract_nfloats = 0;
+    fake_extract_str = "StartMenu/MCM/*:3/Mod3/_enable";
+    assert(call_exec(&cpu, 0x14A4u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+
+    // SetUIString (0x14A6) across wildcard *:3 path
+    fake_extract_mode = 12;
+    fake_extract_str = "StartMenu/MCM/*:3/SubMenu2/text/string";
+    fake_extract_str2 = "Features";
+    assert(call_exec(&cpu, 0x14A6u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    FakeTileVal *sub2_txt = find_or_add_ui_val(mcm_sub2_txt, 0x107u, 0);
+    assert(sub2_txt && strcmp(GSTR(sub2_txt->str_addr), "Features") == 0);
+
+    // SetMCMString ("%e" empty + formatted float) & SetMCMStringMass
+    fake_extract_mode = 8;
+    fake_extract_u0 = 2u;
+    fake_extract_u1 = 0u;
+    fake_extract_str = "_suffixText";
+    fake_extract_str2 = "%e";
+    fake_extract_nfloats = 0;
+    assert(call_exec(&cpu, 0x21C4u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    FakeTileVal *sfx = find_or_add_ui_val(mcm_scale, 0x108u, 0);
+    assert(sfx && strcmp(GSTR(sfx->str_addr), "") == 0);
+
+    fake_extract_mode = 9;
+    fake_extract_u0 = 1u;
+    fake_extract_u1 = 1u;
+    fake_extract_u2 = 3u;
+    fake_extract_str = "value/text/string";
+    fake_extract_str2 = "Val=%.2f";
+    fake_extract_floats[0] = 3.25f;
+    fake_extract_nfloats = 1;
+    assert(call_exec(&cpu, 0x21C6u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    FakeTileVal *opt_txt_v = find_or_add_ui_val(mcm_opt2_txt, 0x107u, 0);
+    assert(opt_txt_v && strcmp(GSTR(opt_txt_v->str_addr), "Val=3.25") == 0);
+
+    // SetMCMModList (0x21C7) & GetMCMListWidth (0x21C8)
+    const uint32_t mcm_item_form = 0x34030000u;
+    strcpy((char *)MEM + 0x34030100u, "Sprint Mod");
+    P32(mcm_item_form + 0x24u, 0x34030100u);
+    fake_extract_mode = 10;
+    fake_extract_u0 = 3u;  // slot Mod3
+    fake_extract_u1 = 1u;  // enable
+    fake_extract_u2 = 7u;  // modIndex
+    fake_extract_u3 = 2u;  // modIndex2
+    fake_extract_u4 = mcm_item_form;
+    assert(call_exec(&cpu, 0x21C7u, 0u, res_ptr) == 1u);
+    FakeTileVal *m3_en = find_or_add_ui_val(mcm_mod3, 0x104u, 0);
+    FakeTileVal *m3_i2 = find_or_add_ui_val(mcm_mod3, 0x106u, 0);
+    FakeTileVal *m3_tx = find_or_add_ui_val(mcm_mod3_txt, 0x107u, 0);
+    FakeTileVal *t3_tx = find_or_add_ui_val(mcm_title3, 0x107u, 0);
+    assert(m3_en && m3_en->fval == 1.0f);
+    assert(m3_i2 && m3_i2->fval == 2.0f);
+    assert(m3_tx && strcmp(GSTR(m3_tx->str_addr), "Sprint Mod") == 0);
+    assert(t3_tx && strcmp(GSTR(t3_tx->str_addr), "Sprint Mod") == 0);
+
+    fake_extract_mode = 3;
+    fake_extract_str = "StartMenu/MCM/MCM_ModList/Mod3/text/width";
+    fake_extract_floats[0] = 142.5f;
+    fake_extract_nfloats = 1;
+    assert(call_exec(&cpu, 0x14A5u, 0u, res_ptr) == 1u);
+    fake_extract_str = "StartMenu/MCM/MCM_ModList/SubMenu2/text/width";
+    fake_extract_floats[0] = 98.0f;
+    assert(call_exec(&cpu, 0x14A5u, 0u, res_ptr) == 1u);
+
+    fake_extract_mode = 2;
+    fake_extract_u0 = 1u;
+    fake_extract_u1 = 3u;
+    assert(call_exec(&cpu, 0x21C8u, 0u, res_ptr) == 1u && read_double(res_ptr) == 142.5);
+    fake_extract_u0 = 2u;
+    fake_extract_u1 = 2u;
+    assert(call_exec(&cpu, 0x21C8u, 0u, res_ptr) == 1u && read_double(res_ptr) == 98.0);
+
+    // Menu 9 (MCM_Info), 15 (MCM_Input), 17 (MCM_Images); legacy 6/7/8 must return 0.0
+    fake_extract_mode = 6;
+    fake_extract_u0 = 9u;
+    fake_extract_u1 = 0u;
+    fake_extract_str = "visible";
+    fake_extract_f0 = 1.0f;
+    assert(call_exec(&cpu, 0x21C3u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    fake_extract_u0 = 15u;
+    fake_extract_str = "_buttonB";
+    fake_extract_f0 = 1.0f;
+    assert(call_exec(&cpu, 0x21C3u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    fake_extract_mode = 8;
+    fake_extract_u0 = 17u;
+    fake_extract_u1 = 0u;
+    fake_extract_str = "_meter";
+    fake_extract_str2 = "MCM\\Meter.dds";
+    fake_extract_nfloats = 0;
+    assert(call_exec(&cpu, 0x21C4u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    FakeTileVal *meter_v = find_or_add_ui_val(mcm_images, 0x109u, 0);
+    assert(meter_v && strcmp(GSTR(meter_v->str_addr), "MCM\\Meter.dds") == 0);
+    fake_extract_mode = 5;
+    fake_extract_u0 = 9u;
+    fake_extract_u1 = 0u;
+    fake_extract_str = "visible";
+    assert(call_exec(&cpu, 0x21C2u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    fake_extract_u0 = 15u;
+    fake_extract_str = "_buttonB";
+    assert(call_exec(&cpu, 0x21C2u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    fake_extract_u0 = 6u;
+    fake_extract_str = "visible";
+    assert(call_exec(&cpu, 0x21C2u, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+    fake_extract_u0 = 7u;
+    fake_extract_str = "_buttonB";
+    assert(call_exec(&cpu, 0x21C2u, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+    fake_extract_u0 = 8u;
+    fake_extract_str = "_meter";
+    assert(call_exec(&cpu, 0x21C2u, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+
+    // SetUIStringEx (0x14E2): multipliers ("%.2f"), scancode key names ("%k"), and newlines/percent ("Defaults:%r...%%")
+    fake_extract_mode = 13;
+    fake_extract_str = "StartMenu/MCM/*:1/Option2/value/text/string";
+    fake_extract_str2 = "%.2f";
+    fake_extract_floats[0] = 3.65f;
+    fake_extract_nfloats = 1;
+    assert(call_exec(&cpu, 0x14E2u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    assert(strcmp(GSTR(opt_txt_v->str_addr), "3.65") == 0);
+
+    fake_extract_str2 = "%k";
+    fake_extract_floats[0] = 46.0f;
+    assert(call_exec(&cpu, 0x14E2u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    assert(strcmp(GSTR(opt_txt_v->str_addr), "C") == 0);
+    fake_extract_floats[0] = 264.0f;
+    assert(call_exec(&cpu, 0x14E2u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    assert(strcmp(GSTR(opt_txt_v->str_addr), "WheelUp") == 0);
+    fake_extract_floats[0] = 42.0f;
+    assert(call_exec(&cpu, 0x14E2u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    assert(strcmp(GSTR(opt_txt_v->str_addr), "Left Shift") == 0);
+
+    fake_extract_str = "StartMenu/MCM/MCM_Info/string";
+    fake_extract_str2 = "Defaults:%r4.00 [Vanilla]%r%.2f%% [PN]";
+    fake_extract_floats[0] = 70.0f;
+    assert(call_exec(&cpu, 0x14E2u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    FakeTileVal *info_str_v = find_or_add_ui_val(mcm_info, 0x107u, 0);
+    assert(info_str_v && strcmp(GSTR(info_str_v->str_addr), "Defaults:\n4.00 [Vanilla]\n70.00% [PN]") == 0);
+
+    // 17. GetModINISetting (0x21C0) & SetModINISetting (0x21C1)
+    char tmp_template[] = "/tmp/fnv_mcm_ini_XXXXXX";
+    char *tmp_root = mkdtemp(tmp_template);
+    assert(tmp_root != NULL);
+    setenv("FNV_ROOT", tmp_root, 1);
+
+    fake_extract_mode = 3;
+    fake_extract_str = "MCM/List/MaxWidth";
+    fake_extract_floats[0] = 240.0f;
+    fake_extract_nfloats = 1;
+    assert(call_exec(&cpu, 0x21C1u, 0u, res_ptr) == 1u && read_double(res_ptr) == 1.0);
+    fake_extract_nfloats = 0;
+    assert(call_exec(&cpu, 0x21C0u, 0u, res_ptr) == 1u && read_double(res_ptr) == 240.0);
+    fake_extract_str = "../evil/List/MaxWidth";
+    assert(call_exec(&cpu, 0x21C0u, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+    assert(call_exec(&cpu, 0x21C1u, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+    unsetenv("FNV_ROOT");
+
+    // 18. Unimplemented opcode sentinel returns AL=1 and zeroes result without trapping
     double sentinel_pre = 123.0;
     memcpy(MEM + res_ptr, &sentinel_pre, 8);
-    assert(call_exec(&cpu, 0x14FFu, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
+    assert(call_exec(&cpu, 0x24FFu, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
     assert(trap_hit == 0);
 
-    puts("PASS: script_bridge + ScriptCommands relocation + clean-room NVSE-lite handlers");
+    puts("PASS: script_bridge + ScriptCommands relocation + clean-room NVSE/MCM handlers");
     return 0;
 }
