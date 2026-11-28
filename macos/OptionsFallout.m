@@ -1,4 +1,5 @@
 #import "FNVOptions.h"
+#import "FNVLSFG.h"
 
 #ifndef FNV_PROBE
 
@@ -21,6 +22,7 @@ typedef struct {
     int screenEffects;           // 0=None, 1=Bloom, 2=HDR
     BOOL vsync;                  // iPresentInterval (0/1)
     int maxFps;                  // 0 = Unlocked, 60 / 90 / 120
+    int lsfgMode;                // 0 = Off, 1 = LSFG 2x Perf, 2 = LSFG 2x Quality
 
     // Advanced -> Detail
     int textureSize;             // 0=High (skip 0), 1=Medium (skip 1), 2=Low (skip 2)
@@ -289,6 +291,10 @@ static FalloutOptions loadFalloutOptions(void) {
     id fpsObj = [ud objectForKey:prefKey(@"MaxFPS")];
     opts.maxFps = fpsObj ? (int)[fpsObj integerValue] : 60;
     if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
+    id lsfgObj = [ud objectForKey:prefKey(@"LSFGMode")];
+    opts.lsfgMode = lsfgObj ? clampInt((int)[lsfgObj integerValue], 0, 3) : 0;
+    NSString *savedDll = [ud stringForKey:@"FNVLSFGDllPath"];
+    if (savedDll.length > 0) fnv_lsfg_set_dll_path(savedDll.fileSystemRepresentation);
 
     // Advanced -> Detail
     id tObj = [ud objectForKey:prefKey(@"TextureSize")];
@@ -448,6 +454,7 @@ static void saveFalloutOptions(FalloutOptions opts) {
     [ud setInteger:opts.screenEffects forKey:prefKey(@"ScreenEffects")];
     [ud setBool:opts.vsync forKey:prefKey(@"VSync")];
     [ud setInteger:opts.maxFps forKey:prefKey(@"MaxFPS")];
+    [ud setInteger:opts.lsfgMode forKey:prefKey(@"LSFGMode")];
 
     [ud setInteger:opts.textureSize forKey:prefKey(@"TextureSize")];
     [ud setInteger:opts.radialBlurQuality forKey:prefKey(@"RadialBlurQuality")];
@@ -520,6 +527,8 @@ static void saveFalloutOptions(FalloutOptions opts) {
 @property (nonatomic, strong) NSPopUpButton *effectsPopup;
 @property (nonatomic, strong) NSPopUpButton *displayPopup;
 @property (nonatomic, strong) NSPopUpButton *fpsPopup;
+@property (nonatomic, strong) NSPopUpButton *lsfgPopup;
+@property (nonatomic, strong) NSButton *lsfgDllBtn;
 @property (nonatomic, strong) NSButton *vsyncCheck;
 @property (nonatomic, strong) NSPopUpButton *fovPresetPopup;
 @property (nonatomic, strong) NSSlider *worldFovSlider;
@@ -619,7 +628,7 @@ static void saveFalloutOptions(FalloutOptions opts) {
     FalloutOptions opts = loadFalloutOptions();
     self.savedOpts = opts;
     self.hasSavedOpts = YES;
-    return (FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode, opts.maxFps, opts.vsync};
+    return (FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode, opts.maxFps, opts.vsync, opts.lsfgMode};
 }
 
 - (void)updateDetailControlsEnabled {
@@ -1075,6 +1084,7 @@ static void saveFalloutOptions(FalloutOptions opts) {
     opts.screenEffects = (int)self.effectsPopup.selectedItem.tag;
     opts.vsync = (self.vsyncCheck.state == NSControlStateValueOn);
     opts.maxFps = (int)self.fpsPopup.selectedItem.tag;
+    opts.lsfgMode = (int)self.lsfgPopup.selectedItem.tag;
     opts.fovPreset = (int)self.fovPresetPopup.selectedItem.tag;
     opts.worldFov = clampInt((int)llround(self.worldFovSlider.doubleValue), 75, 105);
     opts.firstPersonFov = clampInt((int)llround(self.firstPersonFovSlider.doubleValue), 55, 75);
@@ -1127,7 +1137,23 @@ static void saveFalloutOptions(FalloutOptions opts) {
     self.savedOpts = opts;
     self.hasSavedOpts = YES;
     if (self.onPlay) {
-        self.onPlay((FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode, opts.maxFps, opts.vsync});
+        self.onPlay((FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode, opts.maxFps, opts.vsync, opts.lsfgMode});
+    }
+}
+
+- (void)chooseLSFGDll:(id)sender {
+    (void)sender;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.title = @"Select Lossless.dll (Lossless Scaling)";
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    if ([panel runModal] == NSModalResponseOK && panel.URL) {
+        NSString *p = panel.URL.path;
+        [NSUserDefaults.standardUserDefaults setObject:p forKey:@"FNVLSFGDllPath"];
+        [NSUserDefaults.standardUserDefaults synchronize];
+        fnv_lsfg_set_dll_path(p.fileSystemRepresentation);
+        self.lsfgDllBtn.toolTip = [NSString stringWithFormat:@"Lossless.dll: %@", p];
     }
 }
 
@@ -1142,7 +1168,7 @@ static void saveFalloutOptions(FalloutOptions opts) {
 #else
     CGFloat extraH = 38;
 #endif
-    const CGFloat fpsH = 31;
+    const CGFloat fpsH = 62;
     NSRect rect = NSMakeRect(0, 0, 480, 584 + extraH + fpsH);
     self.optionsWindow = [[NSWindow alloc] initWithContentRect:rect
                                                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
@@ -1259,14 +1285,30 @@ static void saveFalloutOptions(FalloutOptions opts) {
     self.displayPopup.toolTip = @"Fullscreen uses a native macOS Space and triggers Game Mode. Borderless Fullscreen covers the full panel including beside the camera notch, but macOS Game Mode and Spaces will not engage.";
     [self updateResolutionPreview];
 
-    mkLabel(@"Frame Rate Limit:", 281 + extraH);
-    self.fpsPopup = mkPopup(279 + extraH);
+    mkLabel(@"Frame Rate Limit:", 312 + extraH);
+    self.fpsPopup = mkPopup(310 + extraH);
     [self.fpsPopup addItemWithTitle:@"60 FPS (Default)"]; self.fpsPopup.lastItem.tag = 60;
     [self.fpsPopup addItemWithTitle:@"90 FPS (Physics Fix)"]; self.fpsPopup.lastItem.tag = 90;
     [self.fpsPopup addItemWithTitle:@"120 FPS (Physics Fix)"]; self.fpsPopup.lastItem.tag = 120;
     [self.fpsPopup addItemWithTitle:@"Unlocked (Physics Fix)"]; self.fpsPopup.lastItem.tag = 0;
     if (![self.fpsPopup selectItemWithTag:opts.maxFps]) [self.fpsPopup selectItemWithTag:60];
     self.fpsPopup.toolTip = @"Above 60 FPS enables the native Havok High FPS Physics Fix (120 FPS is the recommended safe maximum).";
+
+    mkLabel(@"Frame Generation:", 281 + extraH);
+    self.lsfgPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 279 + extraH, 192, 26) pullsDown:NO];
+    [cv addSubview:self.lsfgPopup];
+    [self.lsfgPopup addItemWithTitle:@"Off"]; self.lsfgPopup.lastItem.tag = 0;
+    [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Perf)"]; self.lsfgPopup.lastItem.tag = 1;
+    [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Quality)"]; self.lsfgPopup.lastItem.tag = 2;
+    [self.lsfgPopup addItemWithTitle:@"Apple Vision 2x (Free)"]; self.lsfgPopup.lastItem.tag = 3;
+    if (![self.lsfgPopup selectItemWithTag:opts.lsfgMode]) [self.lsfgPopup selectItemWithTag:0];
+    self.lsfgPopup.toolTip = @"Apple Vision 2x is built-in and free (macOS Vision optical flow). LSFG 3.1 requires libLSFGBridge.dylib (lsfg-metal) and your own Lossless.dll from Steam (Lossless Scaling).";
+
+    self.lsfgDllBtn = [NSButton buttonWithTitle:@"DLL…" target:self action:@selector(chooseLSFGDll:)];
+    self.lsfgDllBtn.frame = NSMakeRect(392, 278 + extraH, 64, 28);
+    const char *foundDll = fnv_lsfg_find_dll();
+    self.lsfgDllBtn.toolTip = foundDll ? [NSString stringWithFormat:@"Lossless.dll: %s", foundDll] : @"Locate your Lossless.dll from Lossless Scaling";
+    [cv addSubview:self.lsfgDllBtn];
 
     self.vsyncCheck = [NSButton checkboxWithTitle:@"Vertical Sync" target:nil action:nil];
     self.vsyncCheck.frame = NSMakeRect(196, 255 + extraH, 160, 18);

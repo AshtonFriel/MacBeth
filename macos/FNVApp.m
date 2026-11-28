@@ -8,6 +8,7 @@
 #import "FNVOptions.h"
 #import "FNVSurface.h"
 #import "FNVPad.h"
+#import "FNVLSFG.h"
 #include "FNVDisplay.h"
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #ifndef FNV_PROBE
@@ -1158,6 +1159,7 @@ static NSString *exeHash(NSURL *url) {
     fnv_display_configure_scaled(self.nativeW, targetH, settings.renderScale);
     fnv_display_set_max_fps(settings.maxFps);
     fnv_display_set_vsync(settings.vsync ? 1 : 0);
+    fnv_lsfg_set_mode(settings.lsfgMode);
     fnv_graphics_configure(settings.upscaler, settings.antiAliasing);
     unsigned outW = fnv_output_width() ?: fnv_display_width();
     unsigned outH = fnv_output_height() ?: fnv_display_height();

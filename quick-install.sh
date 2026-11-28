@@ -217,6 +217,8 @@ Options:
   --download                    Download game files interactively (Steam or GOG)
   --download-steam              Download Windows game files from Steam via steamcmd
   --download-gog                Download Fallout 3 / FNV from GOG via gogdl
+  --download-lossless           Download Lossless Scaling (AppID 993090) via steamcmd
+                                  and install Lossless.dll for optional LSFG 3.1 frame gen
   --lang <code|name>            Language for Steam/GOG downloads (default: en)
                                   Fallout 3 (Steam/GOG): en, fr, de, es, it
                                   FNV (Steam 22380): en, fr, de, es, it
@@ -276,6 +278,7 @@ while [ $# -gt 0 ]; do
 		--download) DOWNLOAD_MODE="prompt" ;;
 		--download-steam) DOWNLOAD_MODE="steam" ;;
 		--download-gog) DOWNLOAD_MODE="gog" ;;
+		--download-lossless) DOWNLOAD_MODE="lossless" ;;
 		--keep-cache) KEEP_CACHE=yes ;;
 		--keep-ghidra) KEEP_GHIDRA=yes; KEEP_CACHE=yes ;;
 		--unpack-drm) UNPACK_DRM=yes ;;
@@ -950,6 +953,102 @@ download_game_via_steamcmd() {
 	done
 }
 
+download_lossless_via_steamcmd() {
+	ensure_brew_in_path
+	if ! command -v steamcmd >/dev/null 2>&1; then
+		require_brew "to install steamcmd"
+		if ! command -v steamcmd >/dev/null 2>&1; then
+			brew_install_quiet "Installing steamcmd via Homebrew" --cask steamcmd \
+				|| die "Failed to install steamcmd via Homebrew."
+			BREW_INSTALLED+=(steamcmd)
+			remember_brew_packages steamcmd
+		fi
+		command -v steamcmd >/dev/null 2>&1 || die "steamcmd not found after installation."
+	else
+		ok "Found steamcmd ($(command -v steamcmd))"
+	fi
+
+	local ls_dest_dir="$HOME/Library/Application Support/Fallout-ElderScrolls/LosslessScaling"
+	local ls_dest_dll="$ls_dest_dir/Lossless.dll"
+	printf '\n  %sDownloading Lossless Scaling via SteamCMD (AppID 993090)%s\n' "$BOLD" "$RESET"
+	printf '    • Requires owning Lossless Scaling on your Steam account.\n'
+	printf '    • Lossless.dll will be installed to:\n'
+	printf '        %s\n' "$ls_dest_dll"
+	printf '    • The Fallout / Skyrim launcher detects this path automatically.\n'
+	printf '    • SteamCMD will prompt you directly for your password and Steam Guard code\n'
+	printf '      or Mobile Authenticator approval — this script never reads your password.\n\n'
+
+	local steam_user=""
+	while true; do
+		printf '  %s?%s Steam account username (or q to quit): ' "$CYAN" "$RESET"
+		read -r steam_user || die "Aborted."
+		case "$steam_user" in
+			[qQ]|[qQ][uU][iI][tT]) die "Lossless Scaling download aborted." ;;
+			"") warn "Steam username cannot be empty." ;;
+			*[[:space:]]*) warn "Steam account login names do not contain spaces." ;;
+			*) break ;;
+		esac
+	done
+
+	local download_dir="$CACHE_ROOT/steam-download/993090"
+	local steam_rc found_dll retry_choice new_user
+	while true; do
+		mkdir -p "$download_dir"
+		printf '\n'
+		steam_rc=0
+		steamcmd \
+			+@sSteamCmdForcePlatformType windows \
+			+force_install_dir "$download_dir" \
+			+login "$steam_user" \
+			+app_update 993090 validate \
+			+quit || steam_rc=$?
+		printf '\n'
+
+		found_dll=""
+		if [ -f "$download_dir/Lossless.dll" ]; then
+			found_dll="$download_dir/Lossless.dll"
+		else
+			found_dll="$(find "$download_dir" -maxdepth 3 -iname 'Lossless.dll' -type f 2>/dev/null | head -n 1 || true)"
+		fi
+
+		if [ "$steam_rc" -eq 0 ] && [ -n "$found_dll" ]; then
+			mkdir -p "$ls_dest_dir"
+			cp -f "$found_dll" "$ls_dest_dll"
+			rm -rf "$download_dir"
+			ok "Installed Lossless.dll to $ls_dest_dll"
+			printf '  %sNote:%s Launchers automatically detect this file for LSFG 3.1 frame generation.\n' "$DIM" "$RESET"
+			return 0
+		fi
+
+		warn "SteamCMD finished (exit $steam_rc) without finding Lossless.dll in $download_dir."
+		printf '    Common causes: wrong username/password, Steam Guard timeout, or Lossless Scaling not owned on this account.\n'
+		while true; do
+			printf '  %s?%s [r] Retry  [q] Quit [r]: ' "$CYAN" "$RESET"
+			read -r retry_choice || die "Aborted."
+			case "$retry_choice" in
+				""|[rR])
+					printf '  %s?%s Steam username [%s]: ' "$CYAN" "$RESET" "$steam_user"
+					read -r new_user || die "Aborted."
+					if [ -n "$new_user" ]; then
+						if [[ "$new_user" == *[[:space:]]* ]]; then
+							warn "Steam account login names do not contain spaces; keeping '$steam_user'."
+						else
+							steam_user="$new_user"
+						fi
+					fi
+					break
+					;;
+				[qQ]|[qQ][uU][iI][tT])
+					die "Lossless Scaling download aborted."
+					;;
+				*)
+					warn "Please enter r or q."
+					;;
+			esac
+		done
+	done
+}
+
 GOG_DL_GAME=""
 GOG_DL_ID=""
 GOGDL_BIN=""
@@ -1237,14 +1336,16 @@ download_game_interactive() {
 			printf '  %s1)%s Steam (Fallout 3, Fallout: New Vegas, or Skyrim — via steamcmd)\n' "$GOLD" "$RESET"
 			printf '  %s2)%s GOG (Fallout 3 GOTY or Fallout: New Vegas — via gogdl)\n' "$GOLD" "$RESET"
 		fi
-		printf '  %s3)%s Quit\n' "$GOLD" "$RESET"
-		printf '  Select [1-3]: '
+		printf '  %s3)%s Lossless Scaling via Steam (optional LSFG 3.1, AppID 993090)\n' "$GOLD" "$RESET"
+		printf '  %s4)%s Quit\n' "$GOLD" "$RESET"
+		printf '  Select [1-4]: '
 		read -r store_choice || die "Aborted."
 		case "$store_choice" in
 			1) download_game_via_steamcmd; return ;;
 			2) download_game_via_gogdl; return ;;
-			3|[qQ]|[qQ][uU][iI][tT]) die "Download aborted." ;;
-			*) warn "Please enter 1, 2, or 3." ;;
+			3) download_lossless_via_steamcmd; exit 0 ;;
+			4|[qQ]|[qQ][uU][iI][tT]) die "Download aborted." ;;
+			*) warn "Please enter 1, 2, 3, or 4." ;;
 		esac
 	done
 }
@@ -1255,6 +1356,9 @@ elif [ "$DOWNLOAD_MODE" = steam ]; then
 	download_game_via_steamcmd
 elif [ "$DOWNLOAD_MODE" = gog ]; then
 	download_game_via_gogdl
+elif [ "$DOWNLOAD_MODE" = lossless ]; then
+	download_lossless_via_steamcmd
+	exit 0
 elif [ -n "$GAME_ARG" ]; then
 	scan_explicit_path "$GAME_ARG" fatal
 else
@@ -1373,8 +1477,9 @@ if [ ${#MATCHES[@]} -eq 0 ]; then
 		if [ "$GAME_ID" = skyrim ]; then
 			printf '  %s1)%s Download from Steam (via steamcmd — installs steamcmd if needed)\n' "$GOLD" "$RESET"
 			printf '  %s2)%s Enter or drag-and-drop a Skyrim folder, TESV.exe, or Skyrim.app\n' "$GOLD" "$RESET"
-			printf '  %s3)%s Quit\n' "$GOLD" "$RESET"
-			printf '  Select [1-3]: '
+			printf '  %s3)%s Download Lossless Scaling from Steam (optional LSFG 3.1, AppID 993090)\n' "$GOLD" "$RESET"
+			printf '  %s4)%s Quit\n' "$GOLD" "$RESET"
+			printf '  Select [1-4]: '
 			read -r REPLY || die "Aborted."
 			case "$REPLY" in
 				1)
@@ -1389,20 +1494,24 @@ if [ ${#MATCHES[@]} -eq 0 ]; then
 					RESOLVED_INPUT="$(resolve_user_input_path "$USER_PATH")"
 					[ -n "$RESOLVED_INPUT" ] && scan_explicit_path "$RESOLVED_INPUT" interactive || true
 					;;
-				3|[qQ]|[qQ][uU][iI][tT])
+				3)
+					download_lossless_via_steamcmd
+					;;
+				4|[qQ]|[qQ][uU][iI][tT])
 					printf '\n  No problem. To download Skyrim from Steam next time, run ./quick-install.sh --download-steam --game skyrim.\n\n'
 					exit 0
 					;;
 				*)
-					warn "Please enter 1, 2, or 3."
+					warn "Please enter 1, 2, 3, or 4."
 					;;
 			esac
 		else
 			printf '  %s1)%s Download from Steam (Fallout 3, Fallout: New Vegas, or Skyrim — via steamcmd)\n' "$GOLD" "$RESET"
 			printf '  %s2)%s Download from GOG (Fallout 3 GOTY or Fallout: New Vegas — via gogdl)\n' "$GOLD" "$RESET"
 			printf '  %s3)%s Enter or drag-and-drop a game folder, executable, or GOG setup_*.exe\n' "$GOLD" "$RESET"
-			printf '  %s4)%s Quit\n' "$GOLD" "$RESET"
-			printf '  Select [1-4]: '
+			printf '  %s4)%s Download Lossless Scaling from Steam (optional LSFG 3.1, AppID 993090)\n' "$GOLD" "$RESET"
+			printf '  %s5)%s Quit\n' "$GOLD" "$RESET"
+			printf '  Select [1-5]: '
 			read -r REPLY || die "Aborted."
 			case "$REPLY" in
 				1)
@@ -1420,13 +1529,16 @@ if [ ${#MATCHES[@]} -eq 0 ]; then
 					RESOLVED_INPUT="$(resolve_user_input_path "$USER_PATH")"
 					[ -n "$RESOLVED_INPUT" ] && scan_explicit_path "$RESOLVED_INPUT" interactive || true
 					;;
-				4|[qQ]|[qQ][uU][iI][tT])
+				4)
+					download_lossless_via_steamcmd
+					;;
+				5|[qQ]|[qQ][uU][iI][tT])
 					printf '\n  No problem. To use an offline GOG installer, put setup_fallout_*.exe and its .bin parts in ~/Downloads/ and re-run.\n'
 					printf '  To download directly from Steam or GOG next time, run ./quick-install.sh --download.\n\n'
 					exit 0
 					;;
 				*)
-					warn "Please enter 1, 2, 3, or 4."
+					warn "Please enter 1, 2, 3, 4, or 5."
 					;;
 			esac
 		fi

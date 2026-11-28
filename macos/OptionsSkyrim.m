@@ -1,4 +1,5 @@
 #import "FNVOptions.h"
+#import "FNVLSFG.h"
 
 #ifndef FNV_PROBE
 
@@ -71,6 +72,7 @@ typedef struct {
     int firstPersonFov;          // 65..95  (fDefault1stPersonFOV)
     FNVDisplayMode displayMode;
     int maxFps;                  // 0 = Unlocked, 60 / 90 / 120
+    int lsfgMode;                // 0 = Off, 1 = LSFG 2x Perf, 2 = LSFG 2x Quality
     BOOL mouseAcceleration;
     BOOL skipLauncher;
 } SkyrimOptions;
@@ -287,6 +289,10 @@ static SkyrimOptions loadSkyrimOptions(unsigned nativeW) {
     id fpsObj = [ud objectForKey:@"SkyrimMaxFPS"];
     opts.maxFps = fpsObj ? (int)[fpsObj integerValue] : 60;
     if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
+    id lsfgObj = [ud objectForKey:@"SkyrimLSFGMode"];
+    opts.lsfgMode = lsfgObj ? clampInt((int)[lsfgObj integerValue], 0, 3) : 0;
+    NSString *savedDll = [ud stringForKey:@"FNVLSFGDllPath"];
+    if (savedDll.length > 0) fnv_lsfg_set_dll_path(savedDll.fileSystemRepresentation);
     id maObj = [ud objectForKey:kPrefMouseAccel];
     opts.mouseAcceleration = maObj ? [maObj boolValue] : NO;
     id skObj = [ud objectForKey:kPrefSkipLauncher];
@@ -365,6 +371,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     [ud setInteger:opts.firstPersonFov forKey:kPrefFirstPersonFov];
     [ud setInteger:opts.displayMode forKey:@"SkyrimDisplayMode"];
     [ud setInteger:opts.maxFps forKey:@"SkyrimMaxFPS"];
+    [ud setInteger:opts.lsfgMode forKey:@"SkyrimLSFGMode"];
     [ud setBool:(opts.displayMode != FNVDisplayModeWindowed) forKey:kPrefFullscreen];
     [ud setBool:opts.mouseAcceleration forKey:kPrefMouseAccel];
     [ud setBool:opts.skipLauncher forKey:kPrefSkipLauncher];
@@ -393,6 +400,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
 @property (nonatomic, strong) NSPopUpButton *aaPopup;
 @property (nonatomic, strong) NSPopUpButton *displayPopup;
 @property (nonatomic, strong) NSPopUpButton *fpsPopup;
+@property (nonatomic, strong) NSPopUpButton *lsfgPopup;
+@property (nonatomic, strong) NSButton *lsfgDllBtn;
 @property (nonatomic, strong) NSPopUpButton *fovPresetPopup;
 @property (nonatomic, strong) NSSlider *worldFovSlider;
 @property (nonatomic, strong) NSSlider *firstPersonFovSlider;
@@ -469,7 +478,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     SkyrimOptions opts = loadSkyrimOptions(self.nativeW);
     self.savedOpts = opts;
     self.hasSavedOpts = YES;
-    return (FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode, opts.maxFps, YES};
+    return (FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode, opts.maxFps, YES, opts.lsfgMode};
 }
 
 - (unsigned)selectedRenderScale {
@@ -837,6 +846,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     opts.firstPersonFov = clampInt((int)llround(self.firstPersonFovSlider.doubleValue), 65, 95);
     opts.displayMode = (FNVDisplayMode)self.displayPopup.selectedItem.tag;
     opts.maxFps = (int)self.fpsPopup.selectedItem.tag;
+    opts.lsfgMode = (int)self.lsfgPopup.selectedItem.tag;
     opts.mouseAcceleration = (self.mouseAccelCheck.state != NSControlStateValueOn);
     opts.skipLauncher = (self.skipLauncherCheck.state == NSControlStateValueOn);
     saveSkyrimOptions(opts);
@@ -883,7 +893,23 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.savedOpts = launchOpts;
     self.hasSavedOpts = YES;
     if (self.onPlay) {
-        self.onPlay((FNVLaunchSettings){launchOpts.renderScale, launchOpts.upscaler, launchOpts.antiAliasing, launchOpts.displayMode, launchOpts.maxFps, YES});
+        self.onPlay((FNVLaunchSettings){launchOpts.renderScale, launchOpts.upscaler, launchOpts.antiAliasing, launchOpts.displayMode, launchOpts.maxFps, YES, launchOpts.lsfgMode});
+    }
+}
+
+- (void)chooseLSFGDll:(id)sender {
+    (void)sender;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.title = @"Select Lossless.dll (Lossless Scaling)";
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    if ([panel runModal] == NSModalResponseOK && panel.URL) {
+        NSString *p = panel.URL.path;
+        [NSUserDefaults.standardUserDefaults setObject:p forKey:@"FNVLSFGDllPath"];
+        [NSUserDefaults.standardUserDefaults synchronize];
+        fnv_lsfg_set_dll_path(p.fileSystemRepresentation);
+        self.lsfgDllBtn.toolTip = [NSString stringWithFormat:@"Lossless.dll: %@", p];
     }
 }
 
@@ -893,7 +919,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     SkyrimOptions opts = loadSkyrimOptions(self.nativeW);
     self.workingOpts = opts;
 
-    const CGFloat fpsH = 31;
+    const CGFloat fpsH = 62;
     NSRect rect = NSMakeRect(0, 0, 480, 543 + fpsH);
     self.optionsWindow = [[NSWindow alloc] initWithContentRect:rect
                                                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
@@ -1009,14 +1035,30 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.displayPopup.toolTip = @"Fullscreen uses a native macOS Space and triggers Game Mode. Borderless Fullscreen covers the full panel including beside the camera notch, but macOS Game Mode and Spaces will not engage, and Skyrim's top compass may sit behind the camera housing.";
     [self updateOptionsPreview];
 
-    mkLabel(@"Frame Rate Limit:", 271);
-    self.fpsPopup = mkPopup(269);
+    mkLabel(@"Frame Rate Limit:", 302);
+    self.fpsPopup = mkPopup(300);
     [self.fpsPopup addItemWithTitle:@"60 FPS (Default)"]; self.fpsPopup.lastItem.tag = 60;
     [self.fpsPopup addItemWithTitle:@"90 FPS (Havok Fix)"]; self.fpsPopup.lastItem.tag = 90;
     [self.fpsPopup addItemWithTitle:@"120 FPS (Havok Fix)"]; self.fpsPopup.lastItem.tag = 120;
     [self.fpsPopup addItemWithTitle:@"Unlocked (Havok Fix)"]; self.fpsPopup.lastItem.tag = 0;
     if (![self.fpsPopup selectItemWithTag:opts.maxFps]) [self.fpsPopup selectItemWithTag:60];
     self.fpsPopup.toolTip = @"Above 60 FPS enables the dynamic Skyrim Havok Fix (adjusts fMaxTime and fMaxTimeComplex per frame; 120 FPS is the recommended safe maximum).";
+
+    mkLabel(@"Frame Generation:", 271);
+    self.lsfgPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 269, 192, 26) pullsDown:NO];
+    [cv addSubview:self.lsfgPopup];
+    [self.lsfgPopup addItemWithTitle:@"Off"]; self.lsfgPopup.lastItem.tag = 0;
+    [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Perf)"]; self.lsfgPopup.lastItem.tag = 1;
+    [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Quality)"]; self.lsfgPopup.lastItem.tag = 2;
+    [self.lsfgPopup addItemWithTitle:@"Apple Vision 2x (Free)"]; self.lsfgPopup.lastItem.tag = 3;
+    if (![self.lsfgPopup selectItemWithTag:opts.lsfgMode]) [self.lsfgPopup selectItemWithTag:0];
+    self.lsfgPopup.toolTip = @"Apple Vision 2x is built-in and free (macOS Vision optical flow). LSFG 3.1 requires libLSFGBridge.dylib (lsfg-metal) and your own Lossless.dll from Steam (Lossless Scaling).";
+
+    self.lsfgDllBtn = [NSButton buttonWithTitle:@"DLL…" target:self action:@selector(chooseLSFGDll:)];
+    self.lsfgDllBtn.frame = NSMakeRect(392, 268, 64, 28);
+    const char *foundDll = fnv_lsfg_find_dll();
+    self.lsfgDllBtn.toolTip = foundDll ? [NSString stringWithFormat:@"Lossless.dll: %s", foundDll] : @"Locate your Lossless.dll from Lossless Scaling";
+    [cv addSubview:self.lsfgDllBtn];
 
     mkLabel(@"FOV Preset:", 240);
     self.fovPresetPopup = mkPopup(238);

@@ -44,6 +44,7 @@ typedef struct {
     FNVDisplayMode displayMode;
     int maxFps;
     BOOL vsync;
+    int lsfgMode;
 } FNVLaunchSettings;
 
 #ifndef FNV_PROBE

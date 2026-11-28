@@ -9,6 +9,7 @@
 //  - shaders: translated on first use by sm2msl; pipelines keyed by (vs, ps, vertex layout, render
 //    target formats, blend state, sample count).
 #import "FNVSurface.h"
+#import "FNVLSFG.h"
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -1922,18 +1923,77 @@ static void d3d_backend_present_impl(D3DState *s) {
             if (linear_out) { blit(final_tex, linear_out, 0, 0, 1); final_tex = linear_out; }
         }
         if (final_tex && (want_dump(s->frames + 1) || input_take_dump_request())) dump_png(final_tex, s->frames + 1);
-        if (drawable && final_tex) blit(final_tex, drawable.texture, 0, 0, 1);
         if (final_tex) rec_frame(final_tex);
-        if (drawable) {
+        static uint64_t lsfg_last_ns;
+        static double lsfg_ema_dt = 1.0 / 30.0;
+        int lsfg_on = (drawable && final_tex && fnv_lsfg_mode() > 0);
+        BOOL did_lsfg = NO;
+        double second_min_dur = 0.0;
+        if (lsfg_on) {
+            uint64_t fnow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (lsfg_last_ns && fnow > lsfg_last_ns) {
+                double dt = (double)(fnow - lsfg_last_ns) / 1e9;
+                if (dt > 0.002 && dt < 0.25) lsfg_ema_dt = lsfg_ema_dt * 0.8 + dt * 0.2;
+            }
+            lsfg_last_ns = fnow;
             extern int fnv_display_max_fps(void) __attribute__((weak));
             int max_fps = fnv_display_max_fps ? fnv_display_max_fps() : (getenv("FNV_NOVSYNC") ? 0 : 60);
-            if (layer && layer.displaySyncEnabled && max_fps > 0 && fnv_display_refresh() > max_fps + 2) {
-                [cmd presentDrawable:drawable afterMinimumDuration:1.0 / ((double)max_fps + 0.5)];
+            int ref_hz = fnv_display_refresh(); if (ref_hz < 60) ref_hz = 60;
+            if (layer && layer.displaySyncEnabled) {
+                // With VSync enabled, CoreAnimation already spaces consecutive drawables by 1 refresh
+                // (e.g. 16.67 ms at 60 Hz -> 30 real + 30 generated = 60 FPS). Using afterMinimumDuration
+                // near 1/ref_hz can overshoot a VSync boundary and lock into 3 VSyncs (40 FPS on 60 Hz).
+                // Only add a minimum duration when targeting an output cap strictly below the panel Hz.
+                if (max_fps > 0 && max_fps < ref_hz - 2) {
+                    second_min_dur = 1.0 / ((double)max_fps + 1.0);
+                }
             } else {
+                double half_dt = lsfg_ema_dt * 0.5;
+                if (max_fps > 0) {
+                    double cap_dt = 1.0 / (double)max_fps;
+                    if (half_dt < cap_dt) half_dt = cap_dt;
+                }
+                if (half_dt > 1.0 / 24.0) half_dt = 1.0 / 24.0;
+                second_min_dur = half_dt;
+            }
+
+            ensure_cmd();
+            id<MTLTexture> genTex = fnv_lsfg_encode(dev, cmd, final_tex);
+            if (genTex) {
+                blit(genTex, drawable.texture, 0, 0, 1);
                 [cmd presentDrawable:drawable];
+                did_lsfg = YES;
+            } else {
+                blit(final_tex, drawable.texture, 0, 0, 1);
+                [cmd presentDrawable:drawable];
+            }
+        } else {
+            if (lsfg_last_ns) { lsfg_last_ns = 0; fnv_lsfg_reset(); }
+            if (drawable && final_tex) blit(final_tex, drawable.texture, 0, 0, 1);
+            if (drawable) {
+                extern int fnv_display_max_fps(void) __attribute__((weak));
+                int max_fps = fnv_display_max_fps ? fnv_display_max_fps() : (getenv("FNV_NOVSYNC") ? 0 : 60);
+                if (layer && layer.displaySyncEnabled && max_fps > 0 && fnv_display_refresh() > max_fps + 2) {
+                    [cmd presentDrawable:drawable afterMinimumDuration:1.0 / ((double)max_fps + 0.5)];
+                } else {
+                    [cmd presentDrawable:drawable];
+                }
             }
         }
         flush_cmd(0, 1);
+        if (did_lsfg && layer) {
+            id<CAMetalDrawable> drawable2 = [layer nextDrawable];
+            if (drawable2) {
+                ensure_cmd();
+                blit(final_tex, drawable2.texture, 0, 0, 1);
+                if (second_min_dur > 0.0) {
+                    [cmd presentDrawable:drawable2 afterMinimumDuration:second_min_dur];
+                } else {
+                    [cmd presentDrawable:drawable2];
+                }
+                flush_cmd(0, 0);
+            }
+        }
         uint64_t inflight_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         dispatch_semaphore_wait(inflight, DISPATCH_TIME_FOREVER);
         frame_perf.inflight_ns += clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - inflight_start;
@@ -1995,8 +2055,18 @@ void d3d_backend_present(D3DState *s) {
     LOCKED_BEGIN d3d_backend_present_impl(s); LOCKED_END
     extern int fnv_display_max_fps(void) __attribute__((weak));
     int max_fps = fnv_display_max_fps ? fnv_display_max_fps() : (getenv("FNV_NOVSYNC") ? 0 : 60);
-    // Avoid software sleep fighting hardware VSync on panels matching target FPS; pace only when headless/non-vsync.
-    if (max_fps > 0 && (!layer || !layer.displaySyncEnabled)) pace_fps(max_fps);
+    if (fnv_lsfg_mode() > 0) {
+        // With VSync ON and output cap matching/exceeding the panel refresh, CoreAnimation already paces
+        // the 2 drawables per real frame to ref_hz/2 real FPS (e.g. 30 real -> 60 output on 60 Hz).
+        // Only apply software pacing when VSync is off or capping below the panel refresh rate.
+        int ref_hz = fnv_display_refresh(); if (ref_hz < 60) ref_hz = 60;
+        if (max_fps > 0 && (!layer || !layer.displaySyncEnabled || max_fps < ref_hz - 2)) {
+            pace_fps(max_fps / 2 > 0 ? max_fps / 2 : 30);
+        }
+    } else {
+        // Avoid software sleep fighting hardware VSync on panels matching target FPS; pace only when headless/non-vsync.
+        if (max_fps > 0 && (!layer || !layer.displaySyncEnabled)) pace_fps(max_fps);
+    }
     host_pump_events();
 }
 void d3d_backend_resize(D3DState *s) { LOCKED_BEGIN d3d_backend_resize_impl(s); LOCKED_END }

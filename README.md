@@ -191,6 +191,9 @@ Run `./quick-install.sh` (or pass `./quick-install.sh ~/Downloads/setup_fallout_
 ./quick-install.sh --download-steam --game skyrim
 ./quick-install.sh --download-gog --game fnv
 
+# Optional: download Lossless Scaling from Steam (AppID 993090) for LSFG 3.1 frame gen
+./quick-install.sh --download-lossless
+
 # Restrict auto-detection or --download to a single game
 ./quick-install.sh --game fallout3
 ./quick-install.sh --game fnv
@@ -252,18 +255,22 @@ On MacBooks with a camera housing (notch), the app opts out of macOS's compatibi
 
 * **Quality Preset:** `Keep FalloutPrefs.ini`, `Low`, `Medium`, `High`, or `Ultra` (plus Texture Size, Anisotropy, Shadow Quality, Water Quality, Screen Effects: `Off`/`Bloom`/`HDR`/`HDR + Depth of Field`).
 * **Upscaler / Anti-Aliasing / Render Scale:** `MetalFX Spatial` or `Bilinear`; `Off`, `SMAA`, or `FXAA`; `50–100 %` internal render scale.
+* **Frame Rate Limit & Native Tick Fix / High FPS Physics Fix:** `60 FPS (Default)`, `90 FPS`, `120 FPS`, or `Unlocked`, backed by a built-in native Tick Fix (NVTF / FOSE-style `GetTickCount` / `timeGetTime` pacing fix, opt-out via `FNV_NO_TICKFIX=1`).
+* **Frame Generation (2×):** `Off`, `LSFG 3.1 2x (Perf)`, `LSFG 3.1 2x (Quality)` (uses `libLSFGBridge.dylib` from `lsfg-metal` and your own `Lossless.dll` from Steam — auto-detected from `~/Library/Application Support/Fallout-ElderScrolls/LosslessScaling/Lossless.dll` when installed via `./quick-install.sh --download-lossless`, or selectable with the `DLL…` button), and **`Apple Vision 2x (Free)`** (built-in macOS `VNGenerateOpticalFlowRequest` optical flow with HUD/menu protection and edge-safe clamping; no extra purchase needed).
 * **Field of View:** Presets `Original (75° / 55°)`, `Expanded (90° / 60°)`, `Wide (100° / 65°)`, `Custom`, or `Keep FALLOUT.INI`, synchronized with **World FOV** (`75°–105°`, `fDefaultWorldFOV`) and **1st-Person FOV** (`55°–75°`, `fDefault1stPersonFOV`).
 * **Window / Mouse:** Display Mode (`Fullscreen`, opt-in `Borderless Fullscreen`, or `Windowed`) and Disable macOS mouse acceleration toggle (on by default).
-* **NVSE mode (experimental, Fallout: New Vegas only):** Off by default. Enables a built-in native script-extender subset (no x86 DLL loader) for pure-script mods; **Sprint Mod** is confirmed working and native clean-room **MCM 1.5 (The Mod Configuration Menu)** support is included (does not require `MCM.dll`). Can also be toggled via `FNV_SCRIPT_EXT=1` / `0`.
-* **Environment overrides:** `FNV_PRESET=keep|low|medium|high|ultra`, `FNV_RENDER_SCALE=50..100`, `FNV_UPSCALER=metalfx|bilinear`, `FNV_AA=off|smaa|fxaa`, `FNV_FOV=75..105`, `FNV_1ST_PERSON_FOV=55..75`, `FNV_MOUSE_ACCEL=0|1`, `FNV_SCRIPT_EXT=0|1`, `FNV_WINDOWED=1`, `FNV_BORDERLESS=1`, `FNV_NOVSYNC=1`, `FNV_OUTPUT_WIDTH`/`FNV_OUTPUT_HEIGHT`, `FNV_SKIP_LAUNCHER=1`, `FNV_STEAM_NO_OVERLAY=1`, `FNV_STEAM_DISABLE=1`, `FNV_USER_DIR`, `FNV_ROOT`.
+* **NVSE mode (experimental, Fallout: New Vegas only):** Off by default. Enables a built-in native script-extender subset (no x86 DLL loader) for pure-script mods; **Sprint Mod** is confirmed working, alongside initial work on **The Mod Configuration Menu (MCM 1.5)** (clean-room native support, no `MCM.dll` required) and **Project Nevada**. Can also be toggled via `FNV_SCRIPT_EXT=1` / `0`.
+* **Environment overrides:** `FNV_PRESET=keep|low|medium|high|ultra`, `FNV_RENDER_SCALE=50..100`, `FNV_UPSCALER=metalfx|bilinear`, `FNV_AA=off|smaa|fxaa`, `FNV_MAX_FPS=0|60|90|120`, `FNV_NO_TICKFIX=1`, `FNV_LSFG=0|1|2|3`, `LSFG_DLL`, `LSFG_BRIDGE_DYLIB`, `FNV_FOV=75..105`, `FNV_1ST_PERSON_FOV=55..75`, `FNV_MOUSE_ACCEL=0|1`, `FNV_SCRIPT_EXT=0|1`, `FNV_WINDOWED=1`, `FNV_BORDERLESS=1`, `FNV_NOVSYNC=1`, `FNV_OUTPUT_WIDTH`/`FNV_OUTPUT_HEIGHT`, `FNV_SKIP_LAUNCHER=1`, `FNV_STEAM_NO_OVERLAY=1`, `FNV_STEAM_DISABLE=1`, `FNV_USER_DIR`, `FNV_ROOT`.
 
 ### Skyrim (`OptionsSkyrim.m`)
 
 * **Quality & Shadows:** `Keep SkyrimPrefs.ini`, `Low`, `Medium`, `High`, `Ultra`, plus Texture Quality, Anisotropy, Water Reflections, and Shadow Quality (`Keep`/`Low`/`Medium`/`High`/`Ultra`).
 * **Upscaler / Anti-Aliasing / Render Scale:** `MetalFX Spatial` or `Bilinear`; `Off`, `SMAA`, or `FXAA` (applied at internal resolution before upscaling); `50–100 %` render scale.
+* **Frame Rate Limit & Dynamic Havok Fix:** `60 FPS (Default)`, `90 FPS`, `120 FPS`, or `Unlocked`, backed by a dynamic per-frame Havok physics fix (`fMaxTime` and `fMaxTimeComplex` adjusted automatically for high FPS).
+* **Frame Generation (2×):** `Off`, `LSFG 3.1 2x (Perf)`, `LSFG 3.1 2x (Quality)` (uses `libLSFGBridge.dylib` + your own `Lossless.dll`, auto-detected from `~/Library/Application Support/Fallout-ElderScrolls/LosslessScaling/Lossless.dll`), and **`Apple Vision 2x (Free)`** (built-in macOS `VNGenerateOpticalFlowRequest` with HUD/menu protection).
 * **Field of View:** Presets `Original (65° / 65°)`, `Expanded (85° / 80°)`, `Wide (95° / 85°)`, `Custom`, or `Keep Skyrim.ini`, synchronized with **World FOV** (`65°–105°`, `fDefaultWorldFOV` / `fDefaultFOV`) and **1st-Person FOV** (`65°–95°`, `fDefault1stPersonFOV`).
 * **Window / Mouse:** Display Mode (`Fullscreen`, opt-in `Borderless Fullscreen`, or `Windowed`) and macOS mouse acceleration toggle (disabled by default).
-* **Environment overrides:** `SKYRIM_RENDER_SCALE=50..100`, `SKYRIM_UPSCALER=metalfx|bilinear`, `SKYRIM_AA=off|smaa|fxaa`, `SKYRIM_SHADOWS=keep|low|medium|high|ultra`, `SKYRIM_FOV=65..105`, `SKYRIM_1ST_PERSON_FOV=65..95`, `SKYRIM_MOUSE_ACCEL=0|1`, `FNV_WINDOWED=1`, `FNV_BORDERLESS=1`, `FNV_NOVSYNC=1`, `SKYRIM_OUTPUT_WIDTH`/`SKYRIM_OUTPUT_HEIGHT` (or `FNV_OUTPUT_*`), `SKYRIM_SKIP_LAUNCHER=1`, `SKYRIM_STEAM_NO_OVERLAY=1`, `SKYRIM_STEAM_DISABLE=1`, `SKYRIM_USER_DIR`, `SKYRIM_ROOT`.
+* **Environment overrides:** `SKYRIM_RENDER_SCALE=50..100`, `SKYRIM_UPSCALER=metalfx|bilinear`, `SKYRIM_AA=off|smaa|fxaa`, `SKYRIM_SHADOWS=keep|low|medium|high|ultra`, `FNV_MAX_FPS=0|60|90|120`, `FNV_LSFG=0|1|2|3`, `LSFG_DLL`, `LSFG_BRIDGE_DYLIB`, `SKYRIM_FOV=65..105`, `SKYRIM_1ST_PERSON_FOV=65..95`, `SKYRIM_MOUSE_ACCEL=0|1`, `FNV_WINDOWED=1`, `FNV_BORDERLESS=1`, `FNV_NOVSYNC=1`, `SKYRIM_OUTPUT_WIDTH`/`SKYRIM_OUTPUT_HEIGHT` (or `FNV_OUTPUT_*`), `SKYRIM_SKIP_LAUNCHER=1`, `SKYRIM_STEAM_NO_OVERLAY=1`, `SKYRIM_STEAM_DISABLE=1`, `SKYRIM_USER_DIR`, `SKYRIM_ROOT`.
 
 ---
 
@@ -326,7 +333,7 @@ python3 tests/movie_draw_test.py
 ### Repository layout
 
 * `quick-install.sh` — Interactive & CLI builder/packager for all three games (`--game fnv|fallout3|skyrim`).
-* `macos/` — AppKit/Metal window & input host (`FNVApp.m`), modular Options launchers (`FNVOptions.h`, `OptionsFallout.m`, `OptionsSkyrim.m`), native audio/XAudio2 mixers (`FNVAudioMixer.c`, `FNVXAudioMixer.c`), AVFoundation video (`FNVNativeVideo.m`), `GameController` gamepad bridge (`FNVPad.c`), Steam Overlay launcher (`FNVSteamLauncher.c`), and app icons (`Assets/`).
+* `macos/` — AppKit/Metal window & input host (`FNVApp.m`), modular Options launchers (`FNVOptions.h`, `OptionsFallout.m`, `OptionsSkyrim.m`), 2× Frame Generation (`FNVLSFG.h`, `FNVLSFG.m`), native audio/XAudio2 mixers (`FNVAudioMixer.c`, `FNVXAudioMixer.c`), AVFoundation video (`FNVNativeVideo.m`), `GameController` gamepad bridge (`FNVPad.c`), Steam Overlay launcher (`FNVSteamLauncher.c`), and app icons (`Assets/`).
 * `upstream/recomp/` — Static recompiler runtime (`rt_dispatch.c`), D3D9 → Metal renderer & SM 1–3 translator (`host/d3d9.c`, `host/d3d9_metal.m`, `host/d3dx9.c`, `host/sm2msl.c`), Win32/COM/XAudio2/GFWL/Steam/Winsock shims (`host/shims_*.c`, `host/xaudio2.c`), and Unicorn fallback (`host/fallback.c`).
 * `tools/` — Apple Clang bundle builder & icon/codec helpers (`build.py`, `app_icon.py`, `build_codecs.py`, `game_inputs.py`), P-code → C translator (`tools/translate/emit.py`), Ghidra scripts (`tools/ghidra/*.java`), and profiling harness (`tools/bench/`).
 * `symbols/` — Precomputed function & jump-table symbol maps (`fallout3/`, `fallout3-steam/`, `fnv/`, `fnv-steam/`, `skyrim/`).
