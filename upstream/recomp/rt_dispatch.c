@@ -44,15 +44,127 @@ static inline int fn_index(uint32_t a) {
 }
 
 #ifndef FNV_GAME_SKYRIM
+#include <float.h>
 #include <stdio.h>
+#include <string.h>
 #include <time.h>
 static int rt_trace_voice(void) { static int on = -1; if (on < 0) on = getenv("FNV_TRACE_VOICE") != NULL; return on; }
 static uint64_t rt_trace_ms(void) { static uint64_t t0; uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = t; return (t - t0) / 1000000ull; }
+
+// Native Tick Fix & High FPS Physics Fix (ported from carxt/New-Vegas-Tick-Fix and c6-dev/fose-fps-fix).
+// Runs at all frame rates (including 60 FPS) to eliminate 1 ms GetTickCount micro-stutter and keep
+// Havok fMaxTime synced to real frame delta. Set FNV_NO_TICKFIX=1 to disable.
+static inline int rt_tickfix_enabled(void) {
+    static int enabled = -1;
+    if (__builtin_expect(enabled < 0, 0)) {
+        const char *env = getenv("FNV_NO_TICKFIX");
+        enabled = !(env && env[0] && env[0] != '0');
+    }
+    return enabled;
+}
+
+static inline float rt_mem_read_f32(uint32_t addr) {
+    uint32_t bits = (uint32_t)LDM(addr, 4);
+    float v;
+    memcpy(&v, &bits, 4);
+    return v;
+}
+
+static inline void rt_mem_write_f32(uint32_t addr, float v) {
+    uint32_t bits;
+    memcpy(&bits, &v, 4);
+    STM(addr, bits, 4);
+}
+
+static void rt_tickfix_update(uint32_t timer_addr, uint32_t fmaxtime_addr,
+                              uint32_t saveload_ptr_addr, uint32_t pause_fade_addr,
+                              uint32_t newgame_addr) {
+    static uint64_t last_ns = 0;
+    static float fMaxTimeDefault = 0.0f;
+    static int logged = 0;
+
+    if (fMaxTimeDefault == 0.0f) {
+        float cur = rt_mem_read_f32(fmaxtime_addr);
+        // Sanity check: vanilla fMaxTime is ~1/60 (0.016667s). Bail out safely if memory layout differs.
+        if (!(cur > 0.001f && cur < 0.1f)) return;
+        fMaxTimeDefault = cur;
+    }
+
+    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    double dDelta = 0.0;
+    if (last_ns != 0 && now_ns > last_ns) {
+        dDelta = (double)(now_ns - last_ns) / 1e6; // milliseconds
+    }
+    last_ns = now_ns;
+
+    const double dMinMS = 1000.0 / 300.0; // 300 FPS upper tolerance
+    const double dMaxMS = 1000.0 / 20.0;  // 20 FPS lower tolerance
+    const float fMaxTimeLowerBoundaryS = 0.016f;
+    const float fTimerOffsetMult = 0.9875f;
+
+    float fMaxTime = fMaxTimeLowerBoundaryS;
+    if (dDelta > (double)FLT_EPSILON) {
+        if (dDelta < dMaxMS)
+            fMaxTime = (float)((dDelta > dMinMS ? dDelta : dMinMS) / 1000.0);
+        else
+            fMaxTime = (float)(dMaxMS / 1000.0);
+    }
+
+    uint32_t pSaveLoad = (uint32_t)LDM(saveload_ptr_addr, 4);
+    int bSaveLoading = (pSaveLoad != 0 && ((uint32_t)LDM(pSaveLoad + 0x244u, 4) & 2u) != 0);
+    int bNewGameLoading = (MEM[newgame_addr] != 0);
+    int bPauseFade = (MEM[pause_fade_addr] != 0);
+
+    float fClamp = 0.0f;
+    if (!bSaveLoading && !bNewGameLoading && dDelta > 0.0) {
+        if (dDelta < dMaxMS)
+            fClamp = (float)(dDelta > dMinMS ? dDelta : dMinMS);
+        else
+            fClamp = (float)dMaxMS;
+    }
+
+    if (fClamp > FLT_EPSILON) {
+        fClamp = 1000.0f / ((1000.0f / fClamp) * fTimerOffsetMult);
+        fMaxTime = 1000.0f / ((1000.0f / fMaxTime) * fTimerOffsetMult);
+        if (fMaxTime < FLT_EPSILON) fMaxTime = FLT_EPSILON;
+    }
+
+    if (bPauseFade || (fClamp / 1000.0f) < FLT_EPSILON) {
+        fMaxTime = fMaxTimeDefault;
+    } else if (fMaxTime > fMaxTimeLowerBoundaryS) {
+        fMaxTime = fMaxTimeLowerBoundaryS;
+    }
+
+    rt_mem_write_f32(fmaxtime_addr, fMaxTime);
+    rt_mem_write_f32(timer_addr + 4u, fClamp);
+
+    if (!logged) {
+        logged = 1;
+        fprintf(stderr, "[tickfix] High FPS Physics Fix active (default fMaxTime=%.6f)\n", fMaxTimeDefault);
+    }
+}
 #endif
 
 void rt_call(CPU *c, uint32_t a) {
     if (a >= 0xFEE00000u && a < 0xFEE10000u) { rt_import_call(c, a); return; }
     if (a >= 0xFEE20000u && a < 0xFEE30000u) { rt_script_call(c, a); return; }
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_FALLOUT3)
+    if (__builtin_expect(a == 0x00AA4EE0u, 0) && rt_tickfix_enabled()) {
+        uint32_t ecx = (uint32_t)LD(c->r + 4, 4);
+        if (ecx == 0x011F6394u) {
+            rt_tickfix_update(0x011F6394u, 0x01267B38u, 0x011DDF38u, 0x011DEA2Du, 0x011D8907u);
+        }
+    }
+#elif defined(FNV_GAME_FALLOUT3)
+    if (__builtin_expect(a == 0x0086C280u, 0) && rt_tickfix_enabled()) {
+        uint32_t esp = (uint32_t)LD(c->r + 16, 4);
+        uint32_t ra = (uint32_t)LDM(esp, 4);
+        uint32_t ecx = (uint32_t)LD(c->r + 4, 4);
+        if (ra == 0x006E43CCu && ecx != 0) {
+            rt_tickfix_update(ecx, 0x010F2BE8u, 0x01079858u, 0x0107A0F5u, 0x01075A07u);
+        }
+    }
+#endif
 #ifndef FNV_GAME_SKYRIM
     if (__builtin_expect(a == 0x7664d0u || a == 0x766430u || a == 0x7664a0u || a == 0x766510u || a == 0x767660u, 0) && rt_trace_voice()) {
         uint32_t esp = (uint32_t)LD(c->r + 16, 4);

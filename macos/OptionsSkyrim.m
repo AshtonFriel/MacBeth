@@ -70,6 +70,7 @@ typedef struct {
     int worldFov;                // 65..105 (fDefaultWorldFOV / fDefaultFOV)
     int firstPersonFov;          // 65..95  (fDefault1stPersonFOV)
     FNVDisplayMode displayMode;
+    int maxFps;                  // 0 = Unlocked, 60 / 90 / 120
     BOOL mouseAcceleration;
     BOOL skipLauncher;
 } SkyrimOptions;
@@ -283,6 +284,9 @@ static SkyrimOptions loadSkyrimOptions(unsigned nativeW) {
         id fsObj = [ud objectForKey:kPrefFullscreen];
         opts.displayMode = (!fsObj || [fsObj boolValue]) ? FNVDisplayModeFullscreen : FNVDisplayModeWindowed;
     }
+    id fpsObj = [ud objectForKey:@"SkyrimMaxFPS"];
+    opts.maxFps = fpsObj ? (int)[fpsObj integerValue] : 60;
+    if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
     id maObj = [ud objectForKey:kPrefMouseAccel];
     opts.mouseAcceleration = maObj ? [maObj boolValue] : NO;
     id skObj = [ud objectForKey:kPrefSkipLauncher];
@@ -360,6 +364,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     [ud setInteger:opts.worldFov forKey:kPrefWorldFov];
     [ud setInteger:opts.firstPersonFov forKey:kPrefFirstPersonFov];
     [ud setInteger:opts.displayMode forKey:@"SkyrimDisplayMode"];
+    [ud setInteger:opts.maxFps forKey:@"SkyrimMaxFPS"];
     [ud setBool:(opts.displayMode != FNVDisplayModeWindowed) forKey:kPrefFullscreen];
     [ud setBool:opts.mouseAcceleration forKey:kPrefMouseAccel];
     [ud setBool:opts.skipLauncher forKey:kPrefSkipLauncher];
@@ -387,6 +392,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
 @property (nonatomic, strong) NSPopUpButton *upscalerPopup;
 @property (nonatomic, strong) NSPopUpButton *aaPopup;
 @property (nonatomic, strong) NSPopUpButton *displayPopup;
+@property (nonatomic, strong) NSPopUpButton *fpsPopup;
 @property (nonatomic, strong) NSPopUpButton *fovPresetPopup;
 @property (nonatomic, strong) NSSlider *worldFovSlider;
 @property (nonatomic, strong) NSSlider *firstPersonFovSlider;
@@ -463,7 +469,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     SkyrimOptions opts = loadSkyrimOptions(self.nativeW);
     self.savedOpts = opts;
     self.hasSavedOpts = YES;
-    return (FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode};
+    return (FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode, opts.maxFps, YES};
 }
 
 - (unsigned)selectedRenderScale {
@@ -830,6 +836,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     opts.worldFov = clampInt((int)llround(self.worldFovSlider.doubleValue), 65, 105);
     opts.firstPersonFov = clampInt((int)llround(self.firstPersonFovSlider.doubleValue), 65, 95);
     opts.displayMode = (FNVDisplayMode)self.displayPopup.selectedItem.tag;
+    opts.maxFps = (int)self.fpsPopup.selectedItem.tag;
     opts.mouseAcceleration = (self.mouseAccelCheck.state != NSControlStateValueOn);
     opts.skipLauncher = (self.skipLauncherCheck.state == NSControlStateValueOn);
     saveSkyrimOptions(opts);
@@ -876,7 +883,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.savedOpts = launchOpts;
     self.hasSavedOpts = YES;
     if (self.onPlay) {
-        self.onPlay((FNVLaunchSettings){launchOpts.renderScale, launchOpts.upscaler, launchOpts.antiAliasing, launchOpts.displayMode});
+        self.onPlay((FNVLaunchSettings){launchOpts.renderScale, launchOpts.upscaler, launchOpts.antiAliasing, launchOpts.displayMode, launchOpts.maxFps, YES});
     }
 }
 
@@ -886,7 +893,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     SkyrimOptions opts = loadSkyrimOptions(self.nativeW);
     self.workingOpts = opts;
 
-    NSRect rect = NSMakeRect(0, 0, 480, 543);
+    const CGFloat fpsH = 31;
+    NSRect rect = NSMakeRect(0, 0, 480, 543 + fpsH);
     self.optionsWindow = [[NSWindow alloc] initWithContentRect:rect
                                                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                        backing:NSBackingStoreBuffered
@@ -898,7 +906,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
 
     NSTextField *title = [NSTextField labelWithString:@"Graphics & Input Options"];
     title.font = [NSFont boldSystemFontOfSize:15];
-    title.frame = NSMakeRect(24, 507, 432, 22);
+    title.frame = NSMakeRect(24, 507 + fpsH, 432, 22);
     [cv addSubview:title];
 
     NSString *dispStr = (self.backingW != self.nativeW || self.backingH != self.nativeH)
@@ -909,10 +917,10 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     NSTextField *sub = [NSTextField labelWithString:dispStr];
     sub.font = [NSFont systemFontOfSize:12];
     sub.textColor = NSColor.secondaryLabelColor;
-    sub.frame = NSMakeRect(24, 487, 432, 16);
+    sub.frame = NSMakeRect(24, 487 + fpsH, 432, 16);
     [cv addSubview:sub];
 
-    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(24, 478, 432, 1)];
+    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(24, 478 + fpsH, 432, 1)];
     sep1.boxType = NSBoxSeparator;
     [cv addSubview:sep1];
 
@@ -929,8 +937,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
         return p;
     };
 
-    mkLabel(@"Quality Preset:", 444);
-    self.presetPopup = mkPopup(442);
+    mkLabel(@"Quality Preset:", 444 + fpsH);
+    self.presetPopup = mkPopup(442 + fpsH);
     [self.presetPopup addItemWithTitle:@"Ultra"]; self.presetPopup.lastItem.tag = 4;
     [self.presetPopup addItemWithTitle:@"High (Recommended)"]; self.presetPopup.lastItem.tag = 3;
     [self.presetPopup addItemWithTitle:@"Medium"]; self.presetPopup.lastItem.tag = 2;
@@ -940,8 +948,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.presetPopup.target = self;
     self.presetPopup.action = @selector(presetChanged:);
 
-    mkLabel(@"Render Scale:", 413);
-    self.scalePopup = mkPopup(411);
+    mkLabel(@"Render Scale:", 413 + fpsH);
+    self.scalePopup = mkPopup(411 + fpsH);
     struct { NSString *label; NSInteger tag; } scaleItems[] = {
         {@"100% (Native)", 100}, {@"85% (Quality)", 85}, {@"75% (Recommended)", 75},
         {@"67% (Balanced)", 67}, {@"50% (Performance)", 50},
@@ -962,24 +970,24 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.resPreviewLabel = [NSTextField labelWithString:@""];
     self.resPreviewLabel.font = [NSFont systemFontOfSize:11];
     self.resPreviewLabel.textColor = NSColor.secondaryLabelColor;
-    self.resPreviewLabel.frame = NSMakeRect(198, 392, 258, 15);
+    self.resPreviewLabel.frame = NSMakeRect(198, 392 + fpsH, 258, 15);
     [cv addSubview:self.resPreviewLabel];
 
-    mkLabel(@"Upscaler:", 364);
-    self.upscalerPopup = mkPopup(362);
+    mkLabel(@"Upscaler:", 364 + fpsH);
+    self.upscalerPopup = mkPopup(362 + fpsH);
     [self.upscalerPopup addItemWithTitle:@"MetalFX Spatial"]; self.upscalerPopup.lastItem.tag = 1;
     [self.upscalerPopup addItemWithTitle:@"Bilinear"]; self.upscalerPopup.lastItem.tag = 0;
     [self.upscalerPopup selectItemWithTag:opts.upscaler];
 
-    mkLabel(@"Anti-Aliasing:", 333);
-    self.aaPopup = mkPopup(331);
+    mkLabel(@"Anti-Aliasing:", 333 + fpsH);
+    self.aaPopup = mkPopup(331 + fpsH);
     [self.aaPopup addItemWithTitle:@"Off"]; self.aaPopup.lastItem.tag = 0;
     [self.aaPopup addItemWithTitle:@"SMAA (Post-Process)"]; self.aaPopup.lastItem.tag = 1;
     [self.aaPopup addItemWithTitle:@"FXAA (Fast, Post-Process)"]; self.aaPopup.lastItem.tag = 2;
     [self.aaPopup selectItemWithTag:opts.antiAliasing];
 
-    mkLabel(@"Anisotropic Filtering:", 302);
-    self.anisoPopup = mkPopup(300);
+    mkLabel(@"Anisotropic Filtering:", 302 + fpsH);
+    self.anisoPopup = mkPopup(300 + fpsH);
     [self.anisoPopup addItemWithTitle:@"16 Samples (Max)"]; self.anisoPopup.lastItem.tag = 16;
     [self.anisoPopup addItemWithTitle:@"8 Samples"]; self.anisoPopup.lastItem.tag = 8;
     [self.anisoPopup addItemWithTitle:@"4 Samples"]; self.anisoPopup.lastItem.tag = 4;
@@ -987,8 +995,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     [self.anisoPopup addItemWithTitle:@"Off (best performance)"]; self.anisoPopup.lastItem.tag = 0;
     if (![self.anisoPopup selectItemWithTag:opts.anisotropy]) [self.anisoPopup selectItemWithTag:8];
 
-    mkLabel(@"Display Mode:", 271);
-    self.displayPopup = mkPopup(269);
+    mkLabel(@"Display Mode:", 271 + fpsH);
+    self.displayPopup = mkPopup(269 + fpsH);
     [self.displayPopup addItemWithTitle:@"Fullscreen"]; self.displayPopup.lastItem.tag = FNVDisplayModeFullscreen;
     [self.displayPopup addItemWithTitle:(self.fullPanelH > self.nativeH) ? @"Borderless Fullscreen (Full Panel)" : @"Borderless Fullscreen"];
     self.displayPopup.lastItem.tag = FNVDisplayModeBorderlessFullscreen;
@@ -1000,6 +1008,15 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.displayPopup.action = @selector(displayModeChanged:);
     self.displayPopup.toolTip = @"Fullscreen uses a native macOS Space and triggers Game Mode. Borderless Fullscreen covers the full panel including beside the camera notch, but macOS Game Mode and Spaces will not engage, and Skyrim's top compass may sit behind the camera housing.";
     [self updateOptionsPreview];
+
+    mkLabel(@"Frame Rate Limit:", 271);
+    self.fpsPopup = mkPopup(269);
+    [self.fpsPopup addItemWithTitle:@"60 FPS (Default)"]; self.fpsPopup.lastItem.tag = 60;
+    [self.fpsPopup addItemWithTitle:@"90 FPS (Havok INI)"]; self.fpsPopup.lastItem.tag = 90;
+    [self.fpsPopup addItemWithTitle:@"120 FPS (Havok INI)"]; self.fpsPopup.lastItem.tag = 120;
+    [self.fpsPopup addItemWithTitle:@"Unlocked (Havok INI)"]; self.fpsPopup.lastItem.tag = 0;
+    if (![self.fpsPopup selectItemWithTag:opts.maxFps]) [self.fpsPopup selectItemWithTag:60];
+    self.fpsPopup.toolTip = @"Adjusts [Havok] fMaxTime in Skyrim.ini to match the selected frame rate cap (120 FPS is the recommended safe maximum).";
 
     mkLabel(@"FOV Preset:", 240);
     self.fovPresetPopup = mkPopup(238);
@@ -1149,15 +1166,21 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
         NSString *defaultIni = [root URLByAppendingPathComponent:@"Skyrim_default.ini"].path;
         if ([fm fileExistsAtPath:defaultIni]) [fm copyItemAtPath:defaultIni toPath:skyrimIni error:NULL];
     }
-    if (opts.fovPreset != 0) {
+    {
         NSString *iniText = [NSString stringWithContentsOfFile:skyrimIni encoding:NSISOLatin1StringEncoding error:NULL] ?: @"";
         NSMutableArray<NSString *> *iniLines = [[iniText componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] mutableCopy];
-        FNVApplyIniSettings(iniLines, @{
-            @"display": @{
+        NSMutableDictionary *skyrimSettings = [NSMutableDictionary dictionary];
+        if (opts.fovPreset != 0) {
+            skyrimSettings[@"display"] = @{
                 @"fdefaultworldfov":     @[@"fDefaultWorldFOV",     [NSString stringWithFormat:@"%.4f", (double)opts.worldFov]],
                 @"fdefault1stpersonfov": @[@"fDefault1stPersonFOV", [NSString stringWithFormat:@"%.4f", (double)opts.firstPersonFov]],
-            },
-        });
+            };
+        }
+        double havokFps = (opts.maxFps > 0) ? (double)opts.maxFps : 120.0;
+        skyrimSettings[@"havok"] = @{
+            @"fmaxtime": @[@"fMaxTime", [NSString stringWithFormat:@"%.4f", 1.0 / havokFps]],
+        };
+        FNVApplyIniSettings(iniLines, skyrimSettings);
         [[iniLines componentsJoinedByString:@"\n"] writeToFile:skyrimIni atomically:YES encoding:NSISOLatin1StringEncoding error:NULL];
     }
     NSString *text = [NSString stringWithContentsOfFile:prefs encoding:NSISOLatin1StringEncoding error:NULL] ?: @"";

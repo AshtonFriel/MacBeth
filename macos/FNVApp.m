@@ -120,7 +120,9 @@ CAMetalLayer *fnv_surface(id<MTLDevice> device, CGSize size) {
         screenLayer.drawableSize = size;
         screenLayer.contentsGravity = kCAGravityResizeAspect;
         screenLayer.backgroundColor = CGColorGetConstantColor(kCGColorBlack);
-        screenLayer.displaySyncEnabled = getenv("FNV_NOVSYNC") ? NO : YES;
+        int maxFps = fnv_display_max_fps();
+        BOOL wantVsync = fnv_display_vsync() && (maxFps > 0 && maxFps <= fnv_display_refresh());
+        screenLayer.displaySyncEnabled = wantVsync;
         screenLayer.maximumDrawableCount = 3;
 
         // Present one initial black frame on the main thread so injected Metal hooks (such as
@@ -1154,6 +1156,8 @@ static NSString *exeHash(NSURL *url) {
         ? self.fullPanelH
         : self.nativeH;
     fnv_display_configure_scaled(self.nativeW, targetH, settings.renderScale);
+    fnv_display_set_max_fps(settings.maxFps);
+    fnv_display_set_vsync(settings.vsync ? 1 : 0);
     fnv_graphics_configure(settings.upscaler, settings.antiAliasing);
     unsigned outW = fnv_output_width() ?: fnv_display_width();
     unsigned outH = fnv_output_height() ?: fnv_display_height();

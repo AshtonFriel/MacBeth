@@ -20,6 +20,7 @@ typedef struct {
     int anisotropy;              // 0, 2, 4, 8, 15
     int screenEffects;           // 0=None, 1=Bloom, 2=HDR
     BOOL vsync;                  // iPresentInterval (0/1)
+    int maxFps;                  // 0 = Unlocked, 60 / 90 / 120
 
     // Advanced -> Detail
     int textureSize;             // 0=High (skip 0), 1=Medium (skip 1), 2=Low (skip 2)
@@ -285,6 +286,9 @@ static FalloutOptions loadFalloutOptions(void) {
     }
     id vsObj = [ud objectForKey:prefKey(@"VSync")];
     opts.vsync = vsObj ? [vsObj boolValue] : YES;
+    id fpsObj = [ud objectForKey:prefKey(@"MaxFPS")];
+    opts.maxFps = fpsObj ? (int)[fpsObj integerValue] : 60;
+    if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
 
     // Advanced -> Detail
     id tObj = [ud objectForKey:prefKey(@"TextureSize")];
@@ -443,6 +447,7 @@ static void saveFalloutOptions(FalloutOptions opts) {
     [ud setInteger:opts.anisotropy forKey:prefKey(@"Anisotropy")];
     [ud setInteger:opts.screenEffects forKey:prefKey(@"ScreenEffects")];
     [ud setBool:opts.vsync forKey:prefKey(@"VSync")];
+    [ud setInteger:opts.maxFps forKey:prefKey(@"MaxFPS")];
 
     [ud setInteger:opts.textureSize forKey:prefKey(@"TextureSize")];
     [ud setInteger:opts.radialBlurQuality forKey:prefKey(@"RadialBlurQuality")];
@@ -514,6 +519,7 @@ static void saveFalloutOptions(FalloutOptions opts) {
 @property (nonatomic, strong) NSPopUpButton *anisoPopup;
 @property (nonatomic, strong) NSPopUpButton *effectsPopup;
 @property (nonatomic, strong) NSPopUpButton *displayPopup;
+@property (nonatomic, strong) NSPopUpButton *fpsPopup;
 @property (nonatomic, strong) NSButton *vsyncCheck;
 @property (nonatomic, strong) NSPopUpButton *fovPresetPopup;
 @property (nonatomic, strong) NSSlider *worldFovSlider;
@@ -613,7 +619,7 @@ static void saveFalloutOptions(FalloutOptions opts) {
     FalloutOptions opts = loadFalloutOptions();
     self.savedOpts = opts;
     self.hasSavedOpts = YES;
-    return (FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode};
+    return (FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode, opts.maxFps, opts.vsync};
 }
 
 - (void)updateDetailControlsEnabled {
@@ -1068,6 +1074,7 @@ static void saveFalloutOptions(FalloutOptions opts) {
     opts.anisotropy = (int)self.anisoPopup.selectedItem.tag;
     opts.screenEffects = (int)self.effectsPopup.selectedItem.tag;
     opts.vsync = (self.vsyncCheck.state == NSControlStateValueOn);
+    opts.maxFps = (int)self.fpsPopup.selectedItem.tag;
     opts.fovPreset = (int)self.fovPresetPopup.selectedItem.tag;
     opts.worldFov = clampInt((int)llround(self.worldFovSlider.doubleValue), 75, 105);
     opts.firstPersonFov = clampInt((int)llround(self.firstPersonFovSlider.doubleValue), 55, 75);
@@ -1120,7 +1127,7 @@ static void saveFalloutOptions(FalloutOptions opts) {
     self.savedOpts = opts;
     self.hasSavedOpts = YES;
     if (self.onPlay) {
-        self.onPlay((FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode});
+        self.onPlay((FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode, opts.maxFps, opts.vsync});
     }
 }
 
@@ -1135,7 +1142,8 @@ static void saveFalloutOptions(FalloutOptions opts) {
 #else
     CGFloat extraH = 38;
 #endif
-    NSRect rect = NSMakeRect(0, 0, 480, 584 + extraH);
+    const CGFloat fpsH = 31;
+    NSRect rect = NSMakeRect(0, 0, 480, 584 + extraH + fpsH);
     self.optionsWindow = [[NSWindow alloc] initWithContentRect:rect
                                                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                        backing:NSBackingStoreBuffered
@@ -1147,7 +1155,7 @@ static void saveFalloutOptions(FalloutOptions opts) {
 
     NSTextField *title = [NSTextField labelWithString:@"Graphics & Input Options"];
     title.font = [NSFont boldSystemFontOfSize:15];
-    title.frame = NSMakeRect(24, 548 + extraH, 432, 22);
+    title.frame = NSMakeRect(24, 548 + extraH + fpsH, 432, 22);
     [cv addSubview:title];
 
     NSString *dispStr = (self.backingW != self.nativeW || self.backingH != self.nativeH)
@@ -1158,10 +1166,10 @@ static void saveFalloutOptions(FalloutOptions opts) {
     NSTextField *sub = [NSTextField labelWithString:dispStr];
     sub.font = [NSFont systemFontOfSize:12];
     sub.textColor = NSColor.secondaryLabelColor;
-    sub.frame = NSMakeRect(24, 528 + extraH, 432, 16);
+    sub.frame = NSMakeRect(24, 528 + extraH + fpsH, 432, 16);
     [cv addSubview:sub];
 
-    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(24, 519 + extraH, 432, 1)];
+    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(24, 519 + extraH + fpsH, 432, 1)];
     sep1.boxType = NSBoxSeparator;
     [cv addSubview:sep1];
 
@@ -1178,8 +1186,8 @@ static void saveFalloutOptions(FalloutOptions opts) {
         return p;
     };
 
-    mkLabel(@"Quality Preset:", 485 + extraH);
-    self.presetPopup = mkPopup(483 + extraH);
+    mkLabel(@"Quality Preset:", 485 + extraH + fpsH);
+    self.presetPopup = mkPopup(483 + extraH + fpsH);
     [self.presetPopup addItemWithTitle:@"Ultra (Recommended)"]; self.presetPopup.lastItem.tag = 4;
     [self.presetPopup addItemWithTitle:@"High"]; self.presetPopup.lastItem.tag = 3;
     [self.presetPopup addItemWithTitle:@"Medium"]; self.presetPopup.lastItem.tag = 2;
@@ -1189,8 +1197,8 @@ static void saveFalloutOptions(FalloutOptions opts) {
     self.presetPopup.target = self;
     self.presetPopup.action = @selector(presetChanged:);
 
-    mkLabel(@"Render Scale:", 454 + extraH);
-    self.scalePopup = mkPopup(452 + extraH);
+    mkLabel(@"Render Scale:", 454 + extraH + fpsH);
+    self.scalePopup = mkPopup(452 + extraH + fpsH);
     [self.scalePopup addItemWithTitle:@"100% (Native)"]; self.scalePopup.lastItem.tag = 100;
     [self.scalePopup addItemWithTitle:@"85% (Ultra Quality)"]; self.scalePopup.lastItem.tag = 85;
     [self.scalePopup addItemWithTitle:@"75% (Quality)"]; self.scalePopup.lastItem.tag = 75;
@@ -1203,26 +1211,26 @@ static void saveFalloutOptions(FalloutOptions opts) {
     self.resPreviewLabel = [NSTextField labelWithString:@""];
     self.resPreviewLabel.font = [NSFont systemFontOfSize:11];
     self.resPreviewLabel.textColor = NSColor.secondaryLabelColor;
-    self.resPreviewLabel.frame = NSMakeRect(198, 433 + extraH, 258, 15);
+    self.resPreviewLabel.frame = NSMakeRect(198, 433 + extraH + fpsH, 258, 15);
     [cv addSubview:self.resPreviewLabel];
 
-    mkLabel(@"Upscaler:", 405 + extraH);
-    self.upscalerPopup = mkPopup(403 + extraH);
+    mkLabel(@"Upscaler:", 405 + extraH + fpsH);
+    self.upscalerPopup = mkPopup(403 + extraH + fpsH);
     [self.upscalerPopup addItemWithTitle:@"MetalFX Spatial"]; self.upscalerPopup.lastItem.tag = 1;
     [self.upscalerPopup addItemWithTitle:@"Bilinear"]; self.upscalerPopup.lastItem.tag = 0;
     [self.upscalerPopup selectItemWithTag:opts.upscaler];
     self.upscalerPopup.target = self;
     self.upscalerPopup.action = @selector(upscalerChanged:);
 
-    mkLabel(@"Anti-Aliasing:", 374 + extraH);
-    self.aaPopup = mkPopup(372 + extraH);
+    mkLabel(@"Anti-Aliasing:", 374 + extraH + fpsH);
+    self.aaPopup = mkPopup(372 + extraH + fpsH);
     [self.aaPopup addItemWithTitle:@"Off"]; self.aaPopup.lastItem.tag = 0;
     [self.aaPopup addItemWithTitle:@"SMAA 1x (Post-Process)"]; self.aaPopup.lastItem.tag = 1;
     [self.aaPopup addItemWithTitle:@"FXAA (Post-Process)"]; self.aaPopup.lastItem.tag = 2;
     [self.aaPopup selectItemWithTag:opts.antiAliasing];
 
-    mkLabel(@"Anisotropic Filtering:", 343 + extraH);
-    self.anisoPopup = mkPopup(341 + extraH);
+    mkLabel(@"Anisotropic Filtering:", 343 + extraH + fpsH);
+    self.anisoPopup = mkPopup(341 + extraH + fpsH);
     [self.anisoPopup addItemWithTitle:@"15 Samples (Max)"]; self.anisoPopup.lastItem.tag = 15;
     [self.anisoPopup addItemWithTitle:@"8 Samples"]; self.anisoPopup.lastItem.tag = 8;
     [self.anisoPopup addItemWithTitle:@"4 Samples"]; self.anisoPopup.lastItem.tag = 4;
@@ -1230,15 +1238,15 @@ static void saveFalloutOptions(FalloutOptions opts) {
     [self.anisoPopup addItemWithTitle:@"Off (best performance)"]; self.anisoPopup.lastItem.tag = 0;
     if (![self.anisoPopup selectItemWithTag:opts.anisotropy]) [self.anisoPopup selectItemWithTag:15];
 
-    mkLabel(@"Screen Effects:", 312 + extraH);
-    self.effectsPopup = mkPopup(310 + extraH);
+    mkLabel(@"Screen Effects:", 312 + extraH + fpsH);
+    self.effectsPopup = mkPopup(310 + extraH + fpsH);
     [self.effectsPopup addItemWithTitle:@"HDR"]; self.effectsPopup.lastItem.tag = 2;
     [self.effectsPopup addItemWithTitle:@"Bloom"]; self.effectsPopup.lastItem.tag = 1;
     [self.effectsPopup addItemWithTitle:@"None"]; self.effectsPopup.lastItem.tag = 0;
     [self.effectsPopup selectItemWithTag:opts.screenEffects];
 
-    mkLabel(@"Display Mode:", 281 + extraH);
-    self.displayPopup = mkPopup(279 + extraH);
+    mkLabel(@"Display Mode:", 281 + extraH + fpsH);
+    self.displayPopup = mkPopup(279 + extraH + fpsH);
     [self.displayPopup addItemWithTitle:@"Fullscreen"]; self.displayPopup.lastItem.tag = FNVDisplayModeFullscreen;
     [self.displayPopup addItemWithTitle:(self.fullPanelH > self.nativeH) ? @"Borderless Fullscreen (Full Panel)" : @"Borderless Fullscreen"];
     self.displayPopup.lastItem.tag = FNVDisplayModeBorderlessFullscreen;
@@ -1250,6 +1258,15 @@ static void saveFalloutOptions(FalloutOptions opts) {
     self.displayPopup.action = @selector(displayModeChanged:);
     self.displayPopup.toolTip = @"Fullscreen uses a native macOS Space and triggers Game Mode. Borderless Fullscreen covers the full panel including beside the camera notch, but macOS Game Mode and Spaces will not engage.";
     [self updateResolutionPreview];
+
+    mkLabel(@"Frame Rate Limit:", 281 + extraH);
+    self.fpsPopup = mkPopup(279 + extraH);
+    [self.fpsPopup addItemWithTitle:@"60 FPS (Default)"]; self.fpsPopup.lastItem.tag = 60;
+    [self.fpsPopup addItemWithTitle:@"90 FPS (Physics Fix)"]; self.fpsPopup.lastItem.tag = 90;
+    [self.fpsPopup addItemWithTitle:@"120 FPS (Physics Fix)"]; self.fpsPopup.lastItem.tag = 120;
+    [self.fpsPopup addItemWithTitle:@"Unlocked (Physics Fix)"]; self.fpsPopup.lastItem.tag = 0;
+    if (![self.fpsPopup selectItemWithTag:opts.maxFps]) [self.fpsPopup selectItemWithTag:60];
+    self.fpsPopup.toolTip = @"Above 60 FPS enables the native Havok High FPS Physics Fix (120 FPS is the recommended safe maximum).";
 
     self.vsyncCheck = [NSButton checkboxWithTitle:@"Vertical Sync" target:nil action:nil];
     self.vsyncCheck.frame = NSMakeRect(196, 255 + extraH, 160, 18);

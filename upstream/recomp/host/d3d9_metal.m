@@ -1925,8 +1925,10 @@ static void d3d_backend_present_impl(D3DState *s) {
         if (drawable && final_tex) blit(final_tex, drawable.texture, 0, 0, 1);
         if (final_tex) rec_frame(final_tex);
         if (drawable) {
-            if (!getenv("FNV_NOVSYNC") && fnv_display_refresh() > 62) {
-                [cmd presentDrawable:drawable afterMinimumDuration:1.0 / 60.5];
+            extern int fnv_display_max_fps(void) __attribute__((weak));
+            int max_fps = fnv_display_max_fps ? fnv_display_max_fps() : (getenv("FNV_NOVSYNC") ? 0 : 60);
+            if (layer && layer.displaySyncEnabled && max_fps > 0 && fnv_display_refresh() > max_fps + 2) {
+                [cmd presentDrawable:drawable afterMinimumDuration:1.0 / ((double)max_fps + 0.5)];
             } else {
                 [cmd presentDrawable:drawable];
             }
@@ -1970,12 +1972,10 @@ void d3d_backend_dirty(uint32_t o) { LOCKED_BEGIN d3d_backend_dirty_impl(o); LOC
 void d3d_backend_release(uint32_t o) { LOCKED_BEGIN d3d_backend_release_impl(o); LOCKED_END }
 void d3d_backend_query_issue(D3DState *s, uint32_t q, uint32_t t, uint32_t f) { LOCKED_BEGIN d3d_backend_query_issue_impl(s, q, t, f); LOCKED_END }
 int d3d_backend_query_getdata(D3DState *s, uint32_t q, uint32_t t, uint32_t *out, uint32_t f) { int r; LOCKED_BEGIN r = d3d_backend_query_getdata_impl(s, q, t, out, f); LOCKED_END return r; }
-static void pace_60fps(void) {
-    static int novsync = -1;
-    if (novsync < 0) novsync = getenv("FNV_NOVSYNC") != NULL;
-    if (novsync) return;
+static void pace_fps(int target_fps) {
+    if (target_fps <= 0) return;
     static uint64_t prev_ns;
-    const uint64_t step_ns = 16666667ull; // 60 Hz ceiling keeps Gamebryo/Havok physics & scripts stable
+    const uint64_t step_ns = 1000000000ull / (uint64_t)target_fps;
     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (!prev_ns) { prev_ns = now; return; }
     uint64_t target = prev_ns + step_ns;
@@ -1993,8 +1993,10 @@ static void pace_60fps(void) {
 }
 void d3d_backend_present(D3DState *s) {
     LOCKED_BEGIN d3d_backend_present_impl(s); LOCKED_END
-    // Avoid software sleep fighting hardware VSync on 60 Hz panels; only pace when headless/non-vsync.
-    if (!layer || !layer.displaySyncEnabled) pace_60fps();
+    extern int fnv_display_max_fps(void) __attribute__((weak));
+    int max_fps = fnv_display_max_fps ? fnv_display_max_fps() : (getenv("FNV_NOVSYNC") ? 0 : 60);
+    // Avoid software sleep fighting hardware VSync on panels matching target FPS; pace only when headless/non-vsync.
+    if (max_fps > 0 && (!layer || !layer.displaySyncEnabled)) pace_fps(max_fps);
     host_pump_events();
 }
 void d3d_backend_resize(D3DState *s) { LOCKED_BEGIN d3d_backend_resize_impl(s); LOCKED_END }

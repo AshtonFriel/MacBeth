@@ -42,6 +42,8 @@ typedef struct {
     int upscaler;
     int antiAliasing;
     FNVDisplayMode displayMode;
+    int maxFps;
+    BOOL vsync;
 } FNVLaunchSettings;
 
 #ifndef FNV_PROBE

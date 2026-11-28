@@ -1,10 +1,13 @@
 #include "FNVDisplay.h"
+#include <stdlib.h>
 
 // Configured on the main thread before the guest starts. Uses native desktop resolution
 // (or scaled internal render resolution with MetalFX/bilinear upscale to output resolution).
 static unsigned width = 1280, height = 720, client_width = 1280, client_height = 720;
 static unsigned output_width = 0, output_height = 0;
 static int display_refresh_hz = 60;
+static int display_max_fps = 60;  // 0 = Unlocked, >0 = cap (60/90/120)
+static int display_vsync = 1;     // 0 = Off, 1 = On
 static int graphics_upscaler = 1; // 0 = Bilinear, 1 = MetalFX Spatial
 static int graphics_aa = 0;       // 0 = Off, 1 = SMAA, 2 = FXAA
 
@@ -53,6 +56,26 @@ unsigned fnv_client_height(void) { return client_height; }
 
 void fnv_display_set_refresh(int hz) { if (hz > 0) display_refresh_hz = hz; }
 int fnv_display_refresh(void) { return display_refresh_hz; }
+
+void fnv_display_set_max_fps(int fps) {
+    if (fps < 0) fps = 0;
+    display_max_fps = fps;
+}
+int fnv_display_max_fps(void) {
+    const char *env = getenv("FNV_MAX_FPS");
+    if (env && env[0]) {
+        int v = atoi(env);
+        return v > 0 ? v : 0;
+    }
+    if (getenv("FNV_NOVSYNC")) return 0;
+    return display_max_fps;
+}
+
+void fnv_display_set_vsync(int enabled) { display_vsync = enabled ? 1 : 0; }
+int fnv_display_vsync(void) {
+    if (getenv("FNV_NOVSYNC")) return 0;
+    return display_vsync;
+}
 
 void fnv_graphics_configure(int upscaler, int aa) {
     graphics_upscaler = upscaler;
