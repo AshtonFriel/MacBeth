@@ -5,6 +5,7 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <time.h>
 #include "com.h"
 #include "FNVDisplay.h"
 #include "d3d9_backend.h"
@@ -469,6 +470,104 @@ static void reap(void) {                                           // called onc
 
 static void Swap_GetBackBuffer(CPU *c) { uint32_t s = g_d3d.backbuffer; addref(s); P32(ARG(c, 3), s); RET(c, 0, 4); }
 static void Swap_GetPresentParameters(CPU *c) { memcpy(MEM + ARG(c, 1), g_d3d.pp, 56); RET(c, 0, 2); }
+#ifdef FNV_GAME_SKYRIM
+// Dynamic Skyrim LE Havok Fix: locates INISettingCollection Setting structs for
+// "fMaxTime:Havok" and "fMaxTimeComplex:Havok" in guest memory via PE sections and
+// updates them per frame when FPS limit is > 60 or Unlocked. Set FNV_NO_HAVOK_FIX=1 to disable.
+extern int fnv_display_max_fps(void) __attribute__((weak));
+static uint32_t skyrim_find_cstr(uint32_t start, uint32_t size, const char *needle, size_t nlen) {
+    if (size < nlen) return 0;
+    const uint8_t *base = MEM + start;
+    for (uint32_t i = 0; i + nlen <= size; i++) {
+        if (base[i] == (uint8_t)needle[0] && memcmp(base + i, needle, nlen) == 0) {
+            return start + i;
+        }
+    }
+    return 0;
+}
+static void skyrim_havok_tick(void) {
+    static int disabled = -1;
+    if (disabled < 0) {
+        const char *env = getenv("FNV_NO_HAVOK_FIX");
+        disabled = (env && env[0] && env[0] != '0');
+    }
+    if (disabled) return;
+    int max_fps = fnv_display_max_fps ? fnv_display_max_fps() : 60;
+    if (max_fps > 0 && max_fps <= 60) return;
+
+    static int init = 0;
+    static uint32_t addr_maxtime = 0, addr_complex = 0;
+    static uint64_t last_ns = 0;
+    if (!init) {
+        init = 1;
+        const uint32_t ib = 0x00400000u;
+        if (MEM[ib] == 'M' && MEM[ib + 1] == 'Z') {
+            uint32_t pe_off = G32(ib + 0x3cu);
+            if (pe_off < 0x1000u && G32(ib + pe_off) == 0x00004550u) {
+                uint16_t nsec = (uint16_t)(MEM[ib + pe_off + 6] | ((uint16_t)MEM[ib + pe_off + 7] << 8));
+                uint16_t opt_sz = (uint16_t)(MEM[ib + pe_off + 20] | ((uint16_t)MEM[ib + pe_off + 21] << 8));
+                uint32_t img_sz = G32(ib + pe_off + 80);
+                uint32_t img_end = ib + img_sz;
+                uint32_t sec_tab = ib + pe_off + 24u + opt_sz;
+                uint32_t va_mt_str = 0, va_cx_str = 0;
+                for (uint16_t s = 0; s < nsec && s < 32; s++) {
+                    uint32_t sh = sec_tab + 40u * s;
+                    uint32_t vsz = G32(sh + 8), rva = G32(sh + 12);
+                    if (!vsz || rva + vsz > img_sz) continue;
+                    if (!va_mt_str) va_mt_str = skyrim_find_cstr(ib + rva, vsz, "fMaxTime:Havok", 15);
+                    if (!va_cx_str) va_cx_str = skyrim_find_cstr(ib + rva, vsz, "fMaxTimeComplex:Havok", 22);
+                }
+                for (uint16_t s = 0; s < nsec && s < 32 && (va_mt_str || va_cx_str); s++) {
+                    uint32_t sh = sec_tab + 40u * s;
+                    uint32_t vsz = G32(sh + 8), rva = G32(sh + 12), ch = G32(sh + 36);
+                    if (!(ch & 0x80000000u) || vsz < 12 || rva + vsz > img_sz) continue;
+                    uint32_t lo = ib + rva, hi = lo + vsz - 12u;
+                    for (uint32_t a = (lo + 3u) & ~3u; a <= hi; a += 4u) {
+                        uint32_t nptr = G32(a + 8u);
+                        if (nptr != va_mt_str && nptr != va_cx_str) continue;
+                        uint32_t vt = G32(a);
+                        if (vt < ib || vt >= img_end) continue;
+                        float fv = 0.0f;
+                        memcpy(&fv, MEM + a + 4u, 4);
+                        if (!(fv > 0.0005f && fv < 0.25f)) continue;
+                        if (nptr == va_mt_str && !addr_maxtime) addr_maxtime = a + 4u;
+                        if (nptr == va_cx_str && !addr_complex) addr_complex = a + 4u;
+                    }
+                }
+            }
+        }
+        if (addr_maxtime) {
+            float d1 = 0.0f, d2 = 0.0f;
+            memcpy(&d1, MEM + addr_maxtime, 4);
+            if (addr_complex) memcpy(&d2, MEM + addr_complex, 4);
+            fprintf(stderr, "[havokfix] Skyrim dynamic Havok Fix active (fMaxTime=%#x default=%.6f, fMaxTimeComplex=%#x default=%.6f)\n",
+                    addr_maxtime, d1, addr_complex, d2);
+        } else {
+            fprintf(stderr, "[havokfix] fMaxTime:Havok setting not found in guest image\n");
+        }
+    }
+    if (!addr_maxtime) return;
+
+    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (last_ns != 0 && now_ns > last_ns) {
+        double dt = (double)(now_ns - last_ns) / 1e9;
+        const double min_step = 1.0 / 300.0;
+        const double max_step = 1.0 / 60.0;
+        if (dt < min_step) dt = min_step;
+        if (dt > max_step) dt = max_step;
+        float fm = (float)dt;
+        memcpy(MEM + addr_maxtime, &fm, 4);
+        if (addr_complex) {
+            float fc = (float)(dt * 2.0);
+            if (fc < (float)(1.0 / 150.0)) fc = (float)(1.0 / 150.0);
+            if (fc > (float)(1.0 / 30.0)) fc = (float)(1.0 / 30.0);
+            memcpy(MEM + addr_complex, &fc, 4);
+        }
+    }
+    last_ns = now_ns;
+}
+#endif
+
 // Probe omits synchronization shims; the game supplies the strong implementation.
 __attribute__((weak)) void host_sync_diagnostics(CPU *c) { (void)c; }
 static void present_guest(CPU *c, unsigned arguments, const char *interface) {
@@ -477,6 +576,9 @@ static void present_guest(CPU *c, unsigned arguments, const char *interface) {
     uint32_t caller = G32(REG(c,16));
     host_sync_diagnostics(c);
     if (first) fprintf(stderr,"[checkpoint] first Present entered interface=%s guest_return=%#x\n",interface,caller);
+#ifdef FNV_GAME_SKYRIM
+    skyrim_havok_tick();
+#endif
     d3d_backend_present(&g_d3d); reap(); RET(c, 0, arguments);
     if (first) fprintf(stderr,"[checkpoint] first Present returned hresult=0 guest_return=%#x\n",caller);
 }

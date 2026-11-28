@@ -1012,11 +1012,11 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     mkLabel(@"Frame Rate Limit:", 271);
     self.fpsPopup = mkPopup(269);
     [self.fpsPopup addItemWithTitle:@"60 FPS (Default)"]; self.fpsPopup.lastItem.tag = 60;
-    [self.fpsPopup addItemWithTitle:@"90 FPS (Havok INI)"]; self.fpsPopup.lastItem.tag = 90;
-    [self.fpsPopup addItemWithTitle:@"120 FPS (Havok INI)"]; self.fpsPopup.lastItem.tag = 120;
-    [self.fpsPopup addItemWithTitle:@"Unlocked (Havok INI)"]; self.fpsPopup.lastItem.tag = 0;
+    [self.fpsPopup addItemWithTitle:@"90 FPS (Havok Fix)"]; self.fpsPopup.lastItem.tag = 90;
+    [self.fpsPopup addItemWithTitle:@"120 FPS (Havok Fix)"]; self.fpsPopup.lastItem.tag = 120;
+    [self.fpsPopup addItemWithTitle:@"Unlocked (Havok Fix)"]; self.fpsPopup.lastItem.tag = 0;
     if (![self.fpsPopup selectItemWithTag:opts.maxFps]) [self.fpsPopup selectItemWithTag:60];
-    self.fpsPopup.toolTip = @"Adjusts [Havok] fMaxTime in Skyrim.ini to match the selected frame rate cap (120 FPS is the recommended safe maximum).";
+    self.fpsPopup.toolTip = @"Above 60 FPS enables the dynamic Skyrim Havok Fix (adjusts fMaxTime and fMaxTimeComplex per frame; 120 FPS is the recommended safe maximum).";
 
     mkLabel(@"FOV Preset:", 240);
     self.fovPresetPopup = mkPopup(238);
