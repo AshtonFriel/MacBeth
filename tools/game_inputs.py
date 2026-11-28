@@ -18,7 +18,7 @@ def sha(path):
     return h.hexdigest()
 
 
-SUPPORTED_EXES = ('FalloutNV.exe', 'Fallout3.exe', 'TESV.exe')
+SUPPORTED_EXES = ('FalloutNV.exe', 'Fallout3.exe', 'TESV.exe', 'Oblivion.exe')
 
 
 def allowed(name):

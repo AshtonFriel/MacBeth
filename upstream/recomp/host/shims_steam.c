@@ -109,6 +109,8 @@ static void configure_appid(void) {
     }
 #ifdef FNV_GAME_SKYRIM
     if (!buf[0]) snprintf(buf, sizeof(buf), "72850");
+#elif defined(FNV_GAME_OBLIVION)
+    if (!buf[0]) snprintf(buf, sizeof(buf), "22330");
 #elif defined(FNV_GAME_FALLOUT3)
     if (!buf[0]) snprintf(buf, sizeof(buf), "22370");
 #else

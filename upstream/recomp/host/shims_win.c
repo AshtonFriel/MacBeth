@@ -155,7 +155,7 @@ SHIM(SHGetFolderPathA) {
     const char *base = (ud && ud[0]) ? ud : "UserDocuments";
     mkdir(base, 0755);
     if ((csidl == 0x1c || csidl == 0x1a) &&
-        (strcmp(gd, "Fallout3") == 0 || strcmp(gd, "Skyrim") == 0)) {
+        (strcmp(gd, "Fallout3") == 0 || strcmp(gd, "Skyrim") == 0 || strcmp(gd, "Oblivion") == 0)) {
         char local_dir[1024], win_path[256];
         snprintf(local_dir, sizeof local_dir, "%s/LocalAppData", base);
         mkdir(local_dir, 0755);
@@ -233,6 +233,13 @@ SHIM(CoCreateInstance) {
     P32(ARG(c, 4), 0); RET(c, 0x80040154u, 5);
 }
 
+// ---- version.dll --------------------------------------------------------------------------------
+// Oblivion imports the version APIs to log its build. There is no PE version resource to report
+// here, so answer "no version information" instead of leaving the imports unbound.
+SHIM(GetFileVersionInfoSizeA) { if (ARG(c, 1)) P32(ARG(c, 1), 0); RET(c, 0, 2); }
+SHIM(GetFileVersionInfoA) { RET(c, 0, 4); }
+SHIM(VerQueryValueA) { if (ARG(c, 2)) P32(ARG(c, 2), 0); if (ARG(c, 3)) P32(ARG(c, 3), 0); RET(c, 0, 4); }
+
 // ---- winmm -------------------------------------------------------------------------------------
 SHIM(timeGetTime) { RET(c, (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ull), 0); }
 
@@ -250,4 +257,5 @@ SHIM_TABLE(win_shims,
     E(InitCommonControlsEx) E(ImageList_LoadImageA) E(ImageList_Destroy) E(RegOpenKeyExA) E(RegCreateKeyExA)
     E(RegQueryValueExA) E(RegSetValueExA) E(RegCloseKey) E(GetUserNameA) E(SHGetFolderPathA) E(ShellExecuteA)
     E(CommandLineToArgvW) E(CoInitialize) E(CoInitializeEx) E(CoUninitialize) E(CoFreeUnusedLibraries)
-    E(CoTaskMemAlloc) E(CoTaskMemFree) E(CoCreateInstance) E(timeGetTime))
+    E(CoTaskMemAlloc) E(CoTaskMemFree) E(CoCreateInstance) E(timeGetTime)
+    E(GetFileVersionInfoSizeA) E(GetFileVersionInfoA) E(VerQueryValueA))

@@ -1,8 +1,8 @@
-# Fallout 3, Fallout: New Vegas & Skyrim (32-bit LE) for macOS (Apple Silicon)
+# Fallout 3, Fallout: New Vegas, Skyrim (32-bit LE) & Oblivion for macOS (Apple Silicon)
 
-Native Apple Silicon (`arm64`) macOS ports of **Fallout 3: Game of the Year Edition**, **Fallout: New Vegas**, and **The Elder Scrolls V: Skyrim** (32-bit DirectX 9 "Oldrim", patch `1.9.32.0.8`), built with **x86-to-C/ARM64 static recompilation** and direct **Direct3D 9 → Apple Metal** translation. Each game is packaged as its own standalone bundle (`Fallout 3.app`, `Fallout New Vegas.app`, `Skyrim.app`) with no Wine, CrossOver, Rosetta 2, or virtual machines required.
+Native Apple Silicon (`arm64`) macOS ports of **Fallout 3: Game of the Year Edition**, **Fallout: New Vegas**, **The Elder Scrolls V: Skyrim** (32-bit DirectX 9 "Oldrim", patch `1.9.32.0.8`), and **The Elder Scrolls IV: Oblivion** (GOTY, patch `1.2.0416`), built with **x86-to-C/ARM64 static recompilation** and direct **Direct3D 9 → Apple Metal** translation. Each game is packaged as its own standalone bundle (`Fallout 3.app`, `Fallout New Vegas.app`, `Skyrim.app`, `Oblivion.app`) with no Wine, CrossOver, Rosetta 2, or virtual machines required.
 
-All three titles share one unified recompiler, Metal backend, and `quick-install.sh` builder (`--game fnv|fallout3|skyrim`); the installer auto-detects installed copies and GOG installers across your Mac and asks which one to build when multiple copies are found.
+All four titles share one unified recompiler, Metal backend, and `quick-install.sh` builder (`--game fnv|fallout3|skyrim|oblivion`); the installer auto-detects installed copies and GOG installers across your Mac and asks which one to build when multiple copies are found.
 
 ## Quick Start
 
@@ -11,6 +11,7 @@ All three titles share one unified recompiler, Metal backend, and `quick-install
 2. **Your own PC copy** of at least one supported game:
    - **Fallout 3 GOTY / Fallout: New Vegas (Steam or GOG):** no manual pre-download needed — `./quick-install.sh` can fetch your **Steam** copy via `steamcmd` or your **GOG** copy directly via `gogdl` using a temporary browser login (`--download` / `--download-gog`), or extract an offline GOG backup (`setup_fallout_*.exe` + `.bin` parts) placed in `~/Downloads/`.
    - **The Elder Scrolls V: Skyrim 32-bit LE (Steam AppID `72850`, patch `1.9.32.0.8`):** Windows-only on Steam — *Special Edition* and *Anniversary Edition* are not supported. No manual pre-download needed (`--download` or `--download-steam` installs `steamcmd` and fetches it for you).
+   - **The Elder Scrolls IV: Oblivion GOTY (Steam AppID `22330` or Deluxe `900883`, patch `1.2.0416`):** Steam only for now. No manual pre-download needed (`--download` or `--download-steam` fetches it via `steamcmd`).
 
 **Build & install:**
 
@@ -24,7 +25,7 @@ All three titles share one unified recompiler, Metal backend, and `quick-install
 - It automatically installs the temporary build/download tools it needs (`ghidra`, `unicorn`, `cmake`, `ffmpeg`, plus `steamcmd`, `innoextract`, or `mono` only when needed; GOG downloads use standalone SHA-256-verified `gogdl` without extra Homebrew packages). **None of them are required to play once the `.app` is built** (see [Notes on Cleanup](#notes-on-cleanup)).
 - If no local game folder or GOG installer is found, it lets you **download directly from Steam (`steamcmd`) or GOG (`gogdl`)**, or **enter / drag-and-drop** a game folder, `.exe`, `.app`, or GOG `setup_*.exe` installer.
 
-The finished app is placed in `~/Applications/Fallout 3.app`, `~/Applications/Fallout New Vegas.app`, or `~/Applications/Skyrim.app`.
+The finished app is placed in `~/Applications/Fallout 3.app`, `~/Applications/Fallout New Vegas.app`, `~/Applications/Skyrim.app`, or `~/Applications/Oblivion.app`.
 
 ---
 
@@ -49,17 +50,17 @@ These ports eliminate that entire stack at the root:
 
 This repository adapts **[FNV-iOS-Shim](https://github.com/arjuk95-dot/FNV-iOS-Shim)** (which itself builds on **[Fallout-NV-MacOS](https://github.com/thetheoryofR/Fallout-NV-MacOS)**) into unified desktop **macOS** ports across three Bethesda engines:
 
-* **Unified `--game fnv|fallout3|skyrim` recompiler & modular macOS layer:**
+* **Unified `--game fnv|fallout3|skyrim|oblivion` recompiler & modular macOS layer:**
   * Shared AppKit window, physical panel resolution detection, fractional relative mouse accumulation (`Cmd+Tab` release + optional acceleration toggle), DirectInput keyboard mapping (`dinput.c` / `input.c`), and `GameController.framework` support (`FNVPad.c`) live in `macos/FNVApp.m`.
-  * Game-specific Settings/Launcher windows live in modular controllers (`macos/FNVOptions.h`, `macos/OptionsFallout.m`, `macos/OptionsSkyrim.m`) while preserving per-game `NSUserDefaults` preference keys.
-  * Distinct bundle identities (`dev.fallout3mac.<target>`, `dev.fnvmac.<target>`, `dev.skyrimmac.<target>`), `.icns` artwork (`AppIcon-Fallout3.png`, `AppIcon.png`, `AppIcon-Skyrim.png`), `LSApplicationCategoryType: public.app-category.games`, and `lsregister -f` registration in `quick-install.sh` ensure **macOS Game Mode** shows the right icon for every app ([docs/GAME-MODE-ICONS.md](docs/GAME-MODE-ICONS.md)).
+  * Game-specific Settings/Launcher windows live in modular controllers (`macos/FNVOptions.h`, `macos/OptionsFallout.m`, `macos/OptionsSkyrim.m`, `macos/OptionsOblivion.m`) while preserving per-game `NSUserDefaults` preference keys. Oblivion uses the original generic single-window launcher (Ultra/High/Medium/Low/Keep preset, render scale, upscaler, AA, texture/shadow/water/screen effects, display mode, FOV, mouse) plus the newer Frame Rate Limit, Frame Generation (LSFG/Apple Vision) and Borderless Fullscreen options — without the later Windows-launcher "Advanced…" sheets whose exact Oblivion presets are still being researched.
+  * Distinct bundle identities (`dev.fallout3mac.<target>`, `dev.fnvmac.<target>`, `dev.skyrimmac.<target>`, `dev.oblivionmac.<target>`), `.icns` artwork (`AppIcon-Fallout3.png`, `AppIcon.png`, `AppIcon-Skyrim.png`, `AppIcon-Oblivion.png`), `LSApplicationCategoryType: public.app-category.games`, and `lsregister -f` registration in `quick-install.sh` ensure **macOS Game Mode** shows the right icon for every app ([docs/GAME-MODE-ICONS.md](docs/GAME-MODE-ICONS.md)).
 * **Audio & video pipelines (`macos/FNVAudioMixer.c`, `macos/FNVXAudioMixer.c`, `upstream/recomp/host/xaudio2.c`):**
   * **All 3 games:** `AVAudioEngine` native PCM mixer, pinned Ogg/Vorbis decoding, DirectShow pull-source (`dshow.m`), and `AVFoundation` `.mp4` playback (`FNVNativeVideo.m`, transcoded from `.bik`).
   * **Skyrim (`-DFNV_GAME_SKYRIM`):** adds XAudio2 COM shims (`upstream/recomp/host/xaudio2.c`), a dedicated XAudio2 mixer backend (`macos/FNVXAudioMixer.c`), and FFmpeg xWMA/ADPCM audio decoding (`tools/build.py` bundles `libavcodec`, `libswresample`, `libavutil`, and their transitive `.dylib` dependencies inside `Skyrim.app/Contents/Frameworks/` with `@loader_path` / `@executable_path/../Frameworks` install names so `Skyrim.app` runs standalone with no Homebrew runtime dependency).
 * **Restored Unicorn Engine fallback:**
   * `upstream/recomp/host/fallback.c` + `libunicorn.a` handle any uncompiled code paths or edge-case instructions.
-* **Precomputed symbol maps (`symbols/fallout3/`, `symbols/fallout3-steam/`, `symbols/fnv/`, `symbols/fnv-steam/`, `symbols/skyrim/`):**
-  * `tools/ghidra/ApplyMetadataAndDump.java` cuts the Ghidra step to ~1 min P-code export + ~3 min C emission (`tools/translate/emit.py`) for all five pre-mapped targets (`symbols/skyrim/` works for both Steamless CLI and Steamless GUI unpacked `TESV.exe`). Unknown/unmapped builds fall back automatically to full Ghidra auto-analysis (`FixNoReturn.java`, `ResolveJumpTables.java`, `ResolveCrtOperationTables.java`, `FixEntries.java`, `DumpPcode.java`).
+* **Precomputed symbol maps (`symbols/fallout3/`, `symbols/fallout3-steam/`, `symbols/fnv/`, `symbols/fnv-steam/`, `symbols/skyrim/`, `symbols/oblivion-steam/`):**
+  * `tools/ghidra/ApplyMetadataAndDump.java` cuts the Ghidra step to ~1 min P-code export + ~3 min C emission (`tools/translate/emit.py`) for all six pre-mapped targets (`symbols/skyrim/` works for both Steamless CLI and Steamless GUI unpacked `TESV.exe`). Unknown/unmapped builds fall back automatically to full Ghidra auto-analysis (`FixNoReturn.java`, `ResolveJumpTables.java`, `ResolveCrtOperationTables.java`, `FixEntries.java`, `DumpPcode.java`).
 * **Engine-gated D3D9, Win32 & Steamworks shims (`upstream/recomp/host/`):**
   * Shared improvements across heap allocation (`gheap.c`), file case-folding (`shims_files.c`), kernel32/sync/text/winsock shims, SM 1–3 shader translation (`sm2msl.c`), and Metal rendering (`d3d9.c`, `d3d9_metal.m`, `d3dx9.c`), with `#ifdef FNV_GAME_SKYRIM` / `#ifdef FNV_GAME_FALLOUT3` only where engine behavior genuinely diverges (e.g., Skyrim RESZ / `0x1002` AMD vendor cues / raw depth sampling / Steam callback slot offsets, vs Fallout 3/FNV Games for Windows - LIVE stubs in `shims_xlive.c`).
   * **Optional Steamworks bridge & Overlay launcher (`shims_steam.c`, `macos/FNVSteamLauncher.c`):** bundles Valve's official ARM64 `libsteam_api.dylib` (from Steamworks.NET 20.1.0, SHA-256 verified) and launches Steam silently (`-silent`) with `gameoverlayrenderer.dylib` injected for the Metal Steam Overlay (`Shift+Tab`), status, and Steam achievements. Enabled by default for **Fallout: New Vegas** (`22380`/`22490`) and **Skyrim** (`72850`), pass `--no-steam` to omit; offline standalone by default for **Fallout 3** (`22370`/`22300`), pass `--with-steam` to enable.
@@ -68,6 +69,7 @@ This repository adapts **[FNV-iOS-Shim](https://github.com/arjuk95-dot/FNV-iOS-S
     * **Fallout 3:** `~/Library/Application Support/Fallout3/` & `~/Library/Logs/Fallout3/fallout3.log`
     * **Fallout: New Vegas:** `~/Library/Application Support/FalloutNV/` & `~/Library/Logs/FalloutNV/fnv.log`
     * **Skyrim:** `~/Library/Application Support/Skyrim/` & `~/Library/Logs/Skyrim/skyrim.log`
+    * **Oblivion:** `~/Library/Application Support/Oblivion/` & `~/Library/Logs/Oblivion/oblivion.log`
 * **Benchmarking harness (`tools/bench/`):**
   * Dedicated performance/benchmarking tooling for profiling recompilation and Metal throughput.
 
@@ -112,6 +114,18 @@ This repository adapts **[FNV-iOS-Shim](https://github.com/arjuk95-dot/FNV-iOS-S
 * **Automatic SteamStub strip:** No DRM-free retail Oldrim release exists, so `quick-install.sh` automatically installs `mono` (via Homebrew if missing), fetches Steamless CLI `v3.1.0.5`, backs up `TESV.exe.og`, and unpacks `TESV.exe` with no extra prompt.
 * Both Steamless CLI (`d97eb0cc...`) and Steamless GUI (`124306c7...`) unpacked executables have identical PE section payloads and entry point (`0xb568a1`) — differing by only 4 padding bytes in PE section-header strings — so both directly reuse `symbols/skyrim/` without re-running Ghidra auto-analysis.
 
+### The Elder Scrolls IV: Oblivion (patch 1.2.0416)
+
+| Store | Executable | SHA-256 | Symbols |
+|---|---|---|---|
+| **Steam** (original, SteamStub v2.1) | `Oblivion.exe` | `a8f313845c1545e9a60e1e995961eef4c033115da9443f6d756341df3c2b7dc6` | strip first |
+| **Steam** (after Steamless helper) | `Oblivion.exe` | `f3a0ebe3593b971522159458e0affbd1bf58dd3601ce220953744c7a7fb646d3` | `symbols/oblivion-steam/` |
+
+* **Steam AppIDs:** `22330` is the 2009 GOTY Edition installed by Steam (Shivering Isles + Knights of the Nine, with the rest of the DLC delivered as depot `22333`); `900883` is the separate 2009 GOTY **Deluxe** app (all DLC). Both use the same executable; the build sets `steam_appid.txt` to whichever edition the source folder came from. GOG has two listings (`1458058109` GOTY Deluxe English and `2038522517` GOTY), but Oblivion is Steam-only in this port for now.
+* **Steam Cloud, no achievements:** the Steam listing exposes Steam Cloud (app category 23) but no Steam achievements. The Steam launcher/overlay is therefore **on by default** for Oblivion (`--no-steam` builds it fully offline).
+* **SteamStub quirk:** Oblivion's 2009 SteamDRMP leaves the code-section pointer at zero; stock Steamless 3.1.0.5 crashes at `SectionData[-1]`. `tools/steamless/OblivionUnpack.cs` drives the same Steamless variant 2.1 steps, pins the section to `.text`, and is compiled on demand with Mono. `quick-install.sh` handles this automatically (or with `--unpack-drm`), backs up `Oblivion.exe.og`, and verifies the unpacked hash before translation.
+* **First-build status:** the port boots through the Bethesda / 2K / game-studios / legal intro movies into the fully rendered Oblivion main menu (New/Load/Options/Credits/Exit), with the map background, logo and UI visible at 60 FPS on the 2560×1600 panel. Oblivion's UI is drawn with Direct3D 9 **fixed-function** `XYZ|TEX1` and `XYZ|NORMAL|DIFFUSE|TEX1` streams, so `host/d3d9_metal.m` gained a small fixed-function vertex path (world×view×projection) on top of the existing pre-transformed movie path. New Game/load/save and in-game rendering are the next incremental targets; the launcher deliberately uses the original generic macOS layout rather than the later Windows-launcher "Advanced…" sheets.
+
 ---
 
 ## Obtaining the Windows Game Files on macOS
@@ -126,6 +140,7 @@ All output locations shown below are auto-detected by `quick-install.sh`.
 > * **Fallout 3 GOTY:** `22370` (or `22300` for original 2008 release)
 > * **Fallout: New Vegas:** `22380` (Global/Ultimate; or `22490` for regional PCR edition)
 > * **Skyrim (32-bit LE):** `72850`
+> * **Oblivion GOTY:** `22330` (GOTY 2009; or `900883` for GOTY Deluxe)
 
 #### Method A — `steamcmd` (recommended)
 
@@ -137,6 +152,8 @@ steamcmd +@sSteamCmdForcePlatformType windows +login <YOUR_STEAM_USERNAME> +app_
 steamcmd +@sSteamCmdForcePlatformType windows +login <YOUR_STEAM_USERNAME> +app_update 22380 validate +quit
 # The Elder Scrolls V: Skyrim (32-bit LE)
 steamcmd +@sSteamCmdForcePlatformType windows +login <YOUR_STEAM_USERNAME> +app_update 72850 validate +quit
+# The Elder Scrolls IV: Oblivion GOTY
+steamcmd +@sSteamCmdForcePlatformType windows +login <YOUR_STEAM_USERNAME> +app_update 22330 validate +quit
 ```
 
 *Downloads directly into `~/Library/Application Support/Steam/steamapps/common/<Game>/` (or `~/Steam/steamapps/common/<Game>/`), including owned DLCs. Pass `+force_install_dir "$HOME/Downloads/<Game>"` before `+login` to use a separate directory.*
@@ -332,11 +349,11 @@ python3 tests/movie_draw_test.py
 
 ### Repository layout
 
-* `quick-install.sh` — Interactive & CLI builder/packager for all three games (`--game fnv|fallout3|skyrim`).
-* `macos/` — AppKit/Metal window & input host (`FNVApp.m`), modular Options launchers (`FNVOptions.h`, `OptionsFallout.m`, `OptionsSkyrim.m`), 2× Frame Generation (`FNVLSFG.h`, `FNVLSFG.m`), native audio/XAudio2 mixers (`FNVAudioMixer.c`, `FNVXAudioMixer.c`), AVFoundation video (`FNVNativeVideo.m`), `GameController` gamepad bridge (`FNVPad.c`), Steam Overlay launcher (`FNVSteamLauncher.c`), and app icons (`Assets/`).
+* `quick-install.sh` — Interactive & CLI builder/packager for all four games (`--game fnv|fallout3|skyrim|oblivion`).
+* `macos/` — AppKit/Metal window & input host (`FNVApp.m`), modular Options launchers (`FNVOptions.h`, `OptionsFallout.m`, `OptionsSkyrim.m`, `OptionsOblivion.m`), 2× Frame Generation (`FNVLSFG.h`, `FNVLSFG.m`), native audio/XAudio2 mixers (`FNVAudioMixer.c`, `FNVXAudioMixer.c`), AVFoundation video (`FNVNativeVideo.m`), `GameController` gamepad bridge (`FNVPad.c`), Steam Overlay launcher (`FNVSteamLauncher.c`), and app icons (`Assets/`).
 * `upstream/recomp/` — Static recompiler runtime (`rt_dispatch.c`), D3D9 → Metal renderer & SM 1–3 translator (`host/d3d9.c`, `host/d3d9_metal.m`, `host/d3dx9.c`, `host/sm2msl.c`), Win32/COM/XAudio2/GFWL/Steam/Winsock shims (`host/shims_*.c`, `host/xaudio2.c`), and Unicorn fallback (`host/fallback.c`).
-* `tools/` — Apple Clang bundle builder & icon/codec helpers (`build.py`, `app_icon.py`, `build_codecs.py`, `game_inputs.py`), P-code → C translator (`tools/translate/emit.py`), Ghidra scripts (`tools/ghidra/*.java`), and profiling harness (`tools/bench/`).
-* `symbols/` — Precomputed function & jump-table symbol maps (`fallout3/`, `fallout3-steam/`, `fnv/`, `fnv-steam/`, `skyrim/`).
+* `tools/` — Apple Clang bundle builder & icon/codec helpers (`build.py`, `app_icon.py`, `build_codecs.py`, `game_inputs.py`), P-code → C translator (`tools/translate/emit.py`), Ghidra scripts (`tools/ghidra/*.java`), the Oblivion SteamStub helper (`tools/steamless/OblivionUnpack.cs`), and profiling harness (`tools/bench/`).
+* `symbols/` — Precomputed function & jump-table symbol maps (`fallout3/`, `fallout3-steam/`, `fnv/`, `fnv-steam/`, `skyrim/`, `oblivion-steam/`).
 * `tests/` — Native host, media, allocator, case-folding, and video unit tests.
 * `docs/` — Game Mode icon-cache notes ([GAME-MODE-ICONS.md](docs/GAME-MODE-ICONS.md)), build/performance docs, and porting session logs.
 

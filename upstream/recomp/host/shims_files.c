@@ -74,6 +74,7 @@ void host_path(const char *win, char *out, size_t n) {
         for (const char *q=p;*q;q++) if (q==p||q[-1]=='\\'||q[-1]=='/') {
             if (!strncasecmp(q,"FalloutNV",9) && (!q[9]||q[9]=='\\'||q[9]=='/')) { game=q; glen=9; break; }
             if (!strncasecmp(q,"Fallout3",8) && (!q[8]||q[8]=='\\'||q[8]=='/')) { game=q; glen=8; break; }
+            if (!strncasecmp(q,"Oblivion",8) && (!q[8]||q[8]=='\\'||q[8]=='/')) { game=q; glen=8; break; }
             if (!strncasecmp(q,"Skyrim",6) && (!q[6]||q[6]=='\\'||q[6]=='/')) { game=q; glen=6; break; }
         }
         if (game) { p=game+glen; if (*p) p++; }
@@ -344,6 +345,29 @@ SHIM(GetFullPathNameW) {
     } else RET(c, l + 1, 4);
 }
 SHIM(GetDriveTypeA) { RET(c, 3, 1); }   // DRIVE_FIXED
+
+// Oblivion enumerates drive roots at startup to locate its install/save volumes. Report a single
+// fixed C: drive; returning an empty list makes the engine abort before creating its window.
+SHIM(GetLogicalDriveStringsA) {
+    uint32_t n = ARG(c, 0), buf = ARG(c, 1);
+    if (buf && n) MEM[buf] = 0;             // empty drive list: Oblivion skips its launcher probe
+    (void)n;
+    RET(c, 0, 2);
+}
+
+// DuplicateHandle is used by the save/load path. Return a new slot that keeps the same underlying
+// object alive (FILE handles carry a refcount; other handle kinds are shared by pointer).
+SHIM(DuplicateHandle) {
+    uint32_t src = ARG(c, 1), out = ARG(c, 3);
+    int type = handle_type(src);
+    void *obj = type ? handle_get(src, type) : NULL;
+    if (!obj || !out) { SETERR(6 /* ERROR_INVALID_HANDLE */); RET(c, 0, 7); return; }
+    if (type == H_FILE) file_ref(obj);
+    uint32_t dup = handle_new(type, obj);
+    if (!dup) { if (type == H_FILE) file_put(obj); SETERR(8 /* ERROR_NOT_ENOUGH_MEMORY */); RET(c, 0, 7); return; }
+    P32(out, dup);
+    RET(c, 1, 7);
+}
 SHIM(GetDriveTypeW) { RET(c, 3, 1); }   // DRIVE_FIXED
 SHIM(CompareFileTime) {
     uint64_t a, b; memcpy(&a, MEM + ARG(c, 0), 8); memcpy(&b, MEM + ARG(c, 1), 8);
@@ -541,4 +565,5 @@ SHIM_TABLE(file_shims,
     E(GetDiskFreeSpaceExA) E(GetCurrentDirectoryA) E(GetCurrentDirectoryW) E(GetFullPathNameA) E(GetFullPathNameW)
     E(GetDriveTypeA) E(GetDriveTypeW)
     E(CompareFileTime) E(FindFirstFileA) E(FindFirstFileExW) E(FindNextFileA) E(FindNextFileW) E(FindClose)
-    E(GetPrivateProfileStringA) E(GetPrivateProfileIntA) E(WritePrivateProfileStringA))
+    E(GetPrivateProfileStringA) E(GetPrivateProfileIntA) E(WritePrivateProfileStringA)
+    E(DuplicateHandle) E(GetLogicalDriveStringsA))

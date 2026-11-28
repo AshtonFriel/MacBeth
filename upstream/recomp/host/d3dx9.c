@@ -201,6 +201,23 @@ static uint32_t dds_load_bytes(uint32_t dev, const uint8_t *b, uint32_t n, int w
 static uint32_t dds_load(uint32_t dev, uint32_t src, uint32_t n, int want_cube, uint32_t caller) {
     return dds_load_bytes(dev, MEM + src, n, want_cube, caller, NULL);
 }
+// Oblivion imports the plain D3DXCreateTexture / D3DXCreateTextureFromFileA entry points.
+static void D3DXCreateTexture_(CPU *c) {
+    uint32_t t = d3d9_create_texture(ARG(c, 0), 0, ARG(c, 1), ARG(c, 2), ARG(c, 3), ARG(c, 4), ARG(c, 5), ARG(c, 6));
+    if (ARG(c, 7)) P32(ARG(c, 7), t);
+    RET(c, t ? 0 : E_FAIL, 8);
+}
+static void D3DXCreateTextureFromFileA_(CPU *c) {
+    uint32_t sz = 0;
+    uint8_t *buf = read_host_file(GSTR(ARG(c, 1)), &sz);
+    if (!buf) { RET(c, D3DXERR_INVALIDDATA, 3); return; }
+    DDSInfo d;
+    uint32_t t = dds_load_bytes(ARG(c, 0), buf, sz, 0, G32(REG(c, R_ESP)), &d);
+    free(buf);
+    if (!t) { RET(c, D3DXERR_INVALIDDATA, 3); return; }
+    if (ARG(c, 2)) P32(ARG(c, 2), t);
+    RET(c, 0, 3);
+}
 static void D3DXCreateTextureFromFileExA_(CPU *c) {
     uint32_t sz = 0; uint8_t *buf = read_host_file(GSTR(ARG(c, 1)), &sz);
     if (!buf) { RET(c, D3DXERR_INVALIDDATA, 14); return; }
@@ -242,9 +259,10 @@ const ShimTable d3dx_shims = { (const Shim[]){
     S(D3DXMatrixMultiply) S(D3DXMatrixTranspose) S(D3DXMatrixMultiplyTranspose) S(D3DXMatrixInverse)
     S(D3DXMatrixRotationYawPitchRoll) S(D3DXVec3TransformCoord) S(D3DXVec3TransformNormal) S(D3DXVec4Transform)
     S(D3DXVec3Normalize) S(D3DXPlaneTransform) S(D3DXPlaneNormalize) S(D3DXCreateBuffer) S(D3DXGetVertexShaderProfile)
-    S(D3DXGetPixelShaderProfile) S(D3DXCompileShader) S(D3DXCompileShaderFromFileA) S(D3DXAssembleShader)
+    S(D3DXGetPixelShaderProfile) S(D3DXCreateTexture) S(D3DXCreateTextureFromFileA)
+    S(D3DXCompileShader) S(D3DXCompileShaderFromFileA) S(D3DXAssembleShader)
     S(D3DXAssembleShaderFromFileA) S(D3DXGetShaderConstantTable) S(D3DXGetImageInfoFromFileInMemory)
     S(D3DXGetImageInfoFromFileA) S(D3DXCreateTextureFromFileExA) S(D3DXLoadSurfaceFromMemory)
     S(D3DXCreateTextureFromFileInMemory) S(D3DXCreateCubeTextureFromFileInMemory)
     S(D3DXCreateVolumeTextureFromFileInMemory) S(D3DXLoadSurfaceFromSurface) S(D3DXSaveTextureToFileA)
-}, 28 };
+}, 30 };

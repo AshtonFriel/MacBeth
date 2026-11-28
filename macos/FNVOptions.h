@@ -2,7 +2,16 @@
 
 #import <AppKit/AppKit.h>
 
-#ifdef FNV_GAME_SKYRIM
+#ifdef FNV_GAME_OBLIVION
+#define GAME_TITLE       @"The Elder Scrolls IV: Oblivion"
+#define GAME_EXE         @"Oblivion.exe"
+#define GAME_ESM         @"Data/Oblivion.esm"
+#define GAME_DIR         @"Oblivion"
+#define GAME_LOG         @"oblivion.log"
+#define GAME_ARGV0       "oblivion-macos"
+#define GAME_EXE_C       "Oblivion.exe"
+#define GAME_PREF_PREFIX @"Oblivion"
+#elif defined(FNV_GAME_SKYRIM)
 #define GAME_TITLE       @"The Elder Scrolls V: Skyrim"
 #define GAME_EXE         @"TESV.exe"
 #define GAME_ESM         @"Data/Skyrim.esm"

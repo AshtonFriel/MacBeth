@@ -1,17 +1,19 @@
 #!/bin/bash
-# Fallout 3, Fallout: New Vegas & Skyrim (32-bit LE) native macOS (Apple Silicon) quick builder & packager.
+# Fallout 3, Fallout: New Vegas, Skyrim (32-bit LE) & Oblivion native macOS (Apple Silicon) quick builder & packager.
 #
 # Recompiles your own PC copy of Fallout: New Vegas (Steam, GOG, or Epic),
-# Fallout 3 (GOG or Steam), or The Elder Scrolls V: Skyrim 32-bit LE (Steam)
-# into a standalone Apple Silicon macOS bundle ("Fallout New Vegas.app",
-# "Fallout 3.app", or "Skyrim.app").
+# Fallout 3 (GOG or Steam), The Elder Scrolls V: Skyrim 32-bit LE (Steam), or
+# The Elder Scrolls IV: Oblivion GOTY (Steam) into a standalone Apple Silicon
+# macOS bundle ("Fallout New Vegas.app", "Fallout 3.app", "Skyrim.app", or
+# "Oblivion.app").
 #
-# Usage: quick-install.sh [--game fnv|fallout3|skyrim] [--download|--download-steam|--download-gog] [--lang <code|name>] [--dmg] [--keep-cache] [--keep-ghidra] [--unpack-drm] [--no-steam] [--with-steam] [-h|--help] [game_path]
-#   --game <id>       select game explicitly: fnv, fallout3, or skyrim (default:
-#                     auto-detect; a numbered menu appears when several are found)
+# Usage: quick-install.sh [--game fnv|fallout3|skyrim|oblivion] [--download|--download-steam|--download-gog] [--lang <code|name>] [--dmg] [--keep-cache] [--keep-ghidra] [--unpack-drm] [--no-steam] [--with-steam] [-h|--help] [game_path]
+#   --game <id>       select game explicitly: fnv, fallout3, skyrim, or oblivion
+#                     (default: auto-detect; a numbered menu appears when several are found)
 #   --download        download your Windows copy interactively from Steam or GOG
 #   --download-steam  download directly from Steam via steamcmd
 #   --download-gog    download Fallout 3 / FNV directly from GOG via gogdl
+#                     (Oblivion is Steam-only in this port for now)
 #   --lang <lang>     language for Steam/GOG downloads: en (default), fr, de, es, it,
 #                     pl, cs/cz, ru, ja (varies by game/store; full English names also accepted)
 #   --dmg             also wrap the app in "<App Name>.dmg"
@@ -20,9 +22,10 @@
 #   --unpack-drm      unattended: allow downloading Steamless + Mono to strip SteamStub DRM
 #   --no-steam        keep Steam builds in offline mode (skip Steam launcher, overlay & libsteam_api.dylib; already default for Fallout 3)
 #   --with-steam      opt into Steam launcher & Overlay for Fallout 3 Steam builds (off by default)
+#                     (Oblivion has Steam Cloud but no achievements, so Steam is on by default)
 #   -h, --help        show help text and exit
 #   game_path         optional GOG installer (.exe), folder containing FalloutNV.exe,
-#                     Fallout3.exe, or TESV.exe + Data/, or an existing app bundle.
+#                     Fallout3.exe, TESV.exe, or Oblivion.exe + Data/, or an existing app bundle.
 set -euo pipefail
 
 main() {
@@ -31,6 +34,8 @@ STEAM_OG_EXE_SHA256="3a87f92f011e5dc9179ddf733cf08be2b39ea6e5b7a8a9e3a9a72dafcc1
 STEAM_UNPACKED_EXE_SHA256="19406942e48724d797300c4ea6be9ac69a32f670b8c35db09279a2258422739f"
 F3_GOG_EXE_SHA256="df9f0e1ec2c5413a9cef2db2dde6d926b99707d528049af4eb15538587d55f99"
 F3_STEAM_EXE_SHA256="c3f97c2255fa041a851c17cf372d69aaadd8694e2dc4230ba556001bbfbd2f3e"
+OBLIVION_STEAM_OG_EXE_SHA256="a8f313845c1545e9a60e1e995961eef4c033115da9443f6d756341df3c2b7dc6"
+OBLIVION_STEAM_UNPACKED_EXE_SHA256="f3a0ebe3593b971522159458e0affbd1bf58dd3601ce220953744c7a7fb646d3"
 SKYRIM_STEAM_OG_EXE_SHA256="69362f77bc56bf17570a33106d020b6c67fd8f32a294b82f8b687b9cf71efc72"
 SKYRIM_STEAM_UNPACKED_CLI_SHA256="d97eb0cc0ceef0923d2234d42b382c0d033853356528b271bc043542b1f5e605"
 SKYRIM_STEAM_UNPACKED_GUI_SHA256="124306c7ea4aa8c655e8d9b7b093ea30afa579e40ac0c56dee579a978f87899f"
@@ -45,6 +50,7 @@ GOGDL_SHA256="af167d29ca822f495ff677d03c40bb9d6dc5535dac1f30d71775c91fe844149c"
 GOG_AUTH_URL="https://auth.gog.com/auth?client_id=46899977096215655&redirect_uri=https%3A%2F%2Fembed.gog.com%2Fon_login_success%3Forigin%3Dclient&response_type=code&layout=client2"
 GOG_FNV_ID="1454587428"
 GOG_FO3_ID="1454315831"
+GOG_OBLIVION_ID="1458058109" # GOTY Deluxe (English); offline GOG is not wired for Oblivion yet
 HOMEBREW_INSTALL_URL="https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh"
 HOMEBREW_UNINSTALL_URL="https://raw.githubusercontent.com/Homebrew/install/HEAD/uninstall.sh"
 APP_NAME="Fallout New Vegas"
@@ -78,7 +84,7 @@ BAR_WIDTH=24
 banner() {
 	printf '\n'
 	printf '  %s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$G1" "$RESET"
-	printf '  %sFallout 3 · Fallout: New Vegas · Skyrim (32-bit LE)%s\n' "$G2$BOLD" "$RESET"
+	printf '  %sFallout 3 · Fallout: New Vegas · Skyrim (32-bit LE) · Oblivion%s\n' "$G2$BOLD" "$RESET"
 	printf '  %sNative ARM64 Static Recompiler · D3D9 → Metal · Apple Silicon%s\n' "$DIM" "$RESET"
 	printf '  %s━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━%s\n' "$G4" "$RESET"
 	printf '\n'
@@ -208,15 +214,17 @@ usage() {
 	cat <<'EOF'
 Usage: quick-install.sh [options] [game_path]
 
-Recompiles your PC copy of Fallout 3 (GOTY), Fallout: New Vegas, or
-The Elder Scrolls V: Skyrim (32-bit LE) into a standalone Apple Silicon
-macOS app bundle in ~/Applications.
+Recompiles your PC copy of Fallout 3 (GOTY), Fallout: New Vegas,
+The Elder Scrolls V: Skyrim (32-bit LE), or The Elder Scrolls IV: Oblivion
+(GOTY) into a standalone Apple Silicon macOS app bundle in ~/Applications.
 
 Options:
-  --game <fnv|fallout3|skyrim>  Select game explicitly (default: auto-detect)
+  --game <fnv|fallout3|skyrim|oblivion>
+                                Select game explicitly (default: auto-detect)
   --download                    Download game files interactively (Steam or GOG)
   --download-steam              Download Windows game files from Steam via steamcmd
   --download-gog                Download Fallout 3 / FNV from GOG via gogdl
+                                  (Oblivion is Steam-only in this port for now)
   --download-lossless           Download Lossless Scaling (AppID 993090) via steamcmd
                                   and install Lossless.dll for optional LSFG 3.1 frame gen
   --lang <code|name>            Language for Steam/GOG downloads (default: en)
@@ -225,12 +233,14 @@ Options:
                                   FNV (Steam PCR 22490): en, pl, cs, ru
                                   FNV (GOG): en, fr, de, es, it, pl, cs, ru
                                   Skyrim (Steam): en, fr, de, es, it, pl, cs, ru, ja
+                                  Oblivion (Steam 22330): en, fr, de, es, it
   --dmg                         Also wrap the built app in "<App Name>.dmg"
   --keep-cache                  Keep ~/Library/Caches/fnv-macos after building
   --keep-ghidra                 Keep Ghidra project & P-code JSONL (implies --keep-cache)
   --unpack-drm                  Unattended: strip SteamStub DRM with Steamless + Mono
   --no-steam                    Keep Steam builds offline (skip launcher & overlay)
   --with-steam                  Enable Steam launcher & Overlay for Fallout 3 Steam
+                                  (Oblivion enables Steam by default: Steam Cloud)
   -h, --help                    Show this help message and exit
 
 Arguments:
@@ -242,6 +252,7 @@ Examples:
   ./quick-install.sh --download-gog --game fnv --lang fr
   ./quick-install.sh --download-steam --game skyrim --lang de
   ./quick-install.sh --game fallout3
+  ./quick-install.sh --game oblivion
   ./quick-install.sh ~/Downloads/setup_fallout_3_*.exe
 EOF
 }
@@ -286,7 +297,7 @@ while [ $# -gt 0 ]; do
 		--with-steam) WITH_STEAM=yes ;;
 		--game)
 			shift
-			[ $# -gt 0 ] || die "--game requires an argument (fnv, fallout3, or skyrim)."
+			[ $# -gt 0 ] || die "--game requires an argument (fnv, fallout3, skyrim, or oblivion)."
 			GAME_ID="$1"
 			;;
 		--game=*) GAME_ID="${1#--game=}" ;;
@@ -312,8 +323,8 @@ while [ $# -gt 0 ]; do
 done
 
 case "$GAME_ID" in
-	""|fnv|fallout3|skyrim) ;;
-	*) die "Unsupported --game value '$GAME_ID' (expected fnv, fallout3, or skyrim)." ;;
+	""|fnv|fallout3|skyrim|oblivion) ;;
+	*) die "Unsupported --game value '$GAME_ID' (expected fnv, fallout3, skyrim, or oblivion)." ;;
 esac
 
 if [ "$LANG_EXPLICIT" = yes ]; then
@@ -389,6 +400,12 @@ validate_download_language() {
 				*) die "Skyrim (32-bit LE, Steam AppID 72850) does not support --lang $LANG_CODE ($LANG_NAME)." \
 					"Supported Steam languages for Skyrim: en, fr, de, es, it, pl, cs, ru, ja." ;;
 			esac
+		elif [ "$game" = oblivion ]; then
+			case "$LANG_CODE" in
+				en|fr|de|es|it) return 0 ;;
+				*) die "Oblivion (Steam AppID 22330) does not support --lang $LANG_CODE ($LANG_NAME)." \
+					"Supported Steam languages for Oblivion GOTY: en, fr, de, es, it." ;;
+			esac
 		fi
 	fi
 	return 0
@@ -400,6 +417,10 @@ fi
 if [ "$DOWNLOAD_MODE" = gog ] && [ "$GAME_ID" = skyrim ]; then
 	die "The Elder Scrolls V: Skyrim (32-bit LE) is only available on Steam (use --download-steam or --download)."
 fi
+if [ "$DOWNLOAD_MODE" = gog ] && [ "$GAME_ID" = oblivion ]; then
+	die "Oblivion is Steam-only in this port for now (use --download-steam or --download)." \
+		"The GOG release (ID $GOG_OBLIVION_ID) is documented for reference but has no precomputed symbol map yet."
+fi
 if [ "$DOWNLOAD_MODE" = gog ] && [ -n "$GAME_ID" ]; then
 	validate_download_language gog "$GAME_ID"
 fi
@@ -408,6 +429,9 @@ if [ "$DOWNLOAD_MODE" = steam ] && [ "$GAME_ID" = fallout3 ]; then
 fi
 if [ "$DOWNLOAD_MODE" = steam ] && [ "$GAME_ID" = skyrim ]; then
 	validate_download_language steam skyrim 72850
+fi
+if [ "$DOWNLOAD_MODE" = steam ] && [ "$GAME_ID" = oblivion ]; then
+	validate_download_language steam oblivion 22330
 fi
 if [ "$DOWNLOAD_MODE" = steam ] && [ "$GAME_ID" = fnv ] && [ "$LANG_CODE" = ja ]; then
 	validate_download_language steam fnv 22380
@@ -591,7 +615,7 @@ trap cleanup EXIT
 # ---------------------------------------------------------------------------
 # Step 1: Locate game files (Fallout 3, Fallout: New Vegas, or Skyrim)
 # ---------------------------------------------------------------------------
-step "Locating game files (Fallout 3, Fallout: New Vegas, or Skyrim)"
+step "Locating game files (Fallout 3, Fallout: New Vegas, Skyrim, or Oblivion)"
 
 MATCHES=()
 MATCH_KEYS=()
@@ -614,6 +638,7 @@ game_display_name() {
 		fallout3) echo "Fallout 3: Game of the Year Edition" ;;
 		fnv) echo "Fallout: New Vegas" ;;
 		skyrim) echo "The Elder Scrolls V: Skyrim (32-bit LE)" ;;
+		oblivion) echo "The Elder Scrolls IV: Oblivion (GOTY)" ;;
 		*) echo "Game (auto-detect)" ;;
 	esac
 }
@@ -621,7 +646,7 @@ game_display_name() {
 game_channel() {
 	local dir="${1%/}" app_root
 	case "$dir" in
-		*/steamapps/common/*|*/Steam/steamapps/*|*/steam-download/*|*/depots/22380*|*/depots/22490*|*/depots/22370*|*/depots/22300*|*/depots/72850*)
+		*/steamapps/common/*|*/Steam/steamapps/*|*/steam-download/*|*/depots/22380*|*/depots/22490*|*/depots/22370*|*/depots/22300*|*/depots/72850*|*/depots/22330*|*/depots/900883*)
 			echo "Steam"; return ;;
 	esac
 	case "$dir" in
@@ -679,6 +704,10 @@ scan_game_root() {
 			"$root/steamapps/common/Fallout 3" \
 			"$root/Skyrim" \
 			"$root/steamapps/common/Skyrim" \
+			"$root/Oblivion" \
+			"$root/Oblivion GOTY" \
+			"$root/Oblivion Game of the Year" \
+			"$root/steamapps/common/Oblivion" \
 			"$root/Contents/Resources/GameData"; do
 			[ -d "$dir" ] || continue
 			if { [ -z "$GAME_ID" ] || [ "$GAME_ID" = fnv ]; } && [ -f "$dir/FalloutNV.exe" ] && [ -f "$dir/Data/FalloutNV.esm" ]; then
@@ -689,6 +718,9 @@ scan_game_root() {
 			fi
 			if { [ -z "$GAME_ID" ] || [ "$GAME_ID" = skyrim ]; } && [ -f "$dir/TESV.exe" ] && [ -f "$dir/Data/Skyrim.esm" ]; then
 				add_match skyrim dir "$dir"
+			fi
+			if { [ -z "$GAME_ID" ] || [ "$GAME_ID" = oblivion ]; } && [ -f "$dir/Oblivion.exe" ] && [ -f "$dir/Data/Oblivion.esm" ]; then
+				add_match oblivion dir "$dir"
 			fi
 		done
 	done
@@ -721,7 +753,7 @@ scan_explicit_path() {
 	if [ -f "$target" ]; then
 		base_lc="$(basename "$target" | tr '[:upper:]' '[:lower:]')"
 		case "$base_lc" in
-			falloutnv.exe|fallout3.exe|tesv.exe)
+			falloutnv.exe|fallout3.exe|tesv.exe|oblivion.exe)
 				scan_game_root "$(dirname "$target")"
 				;;
 			*.exe)
@@ -730,6 +762,7 @@ scan_explicit_path() {
 					case "$base_lc" in
 						*fallout*3*) detected_game="fallout3" ;;
 						*new*vegas*|*fnv*) detected_game="fnv" ;;
+						*oblivion*) detected_game="oblivion" ;;
 						*) detected_game="auto" ;;
 					esac
 				fi
@@ -738,7 +771,7 @@ scan_explicit_path() {
 			*)
 				if [ "$mode" = fatal ]; then
 					die "Unsupported file: $target" \
-						"Pass a GOG setup_*.exe installer or a folder containing FalloutNV.exe, Fallout3.exe, or TESV.exe and Data/."
+						"Pass a GOG setup_*.exe installer or a folder containing FalloutNV.exe, Fallout3.exe, TESV.exe, or Oblivion.exe and Data/."
 				fi
 				warn "Unsupported file: $target"
 				return 1
@@ -749,16 +782,16 @@ scan_explicit_path() {
 		scan_gog_installers_in_dir "$target"
 	else
 		if [ "$mode" = fatal ]; then
-			die "Could not find a GOG installer or FalloutNV.exe/Fallout3.exe/TESV.exe + Data/ in: $target"
+			die "Could not find a GOG installer or FalloutNV.exe/Fallout3.exe/TESV.exe/Oblivion.exe + Data/ in: $target"
 		fi
 		warn "Path not found: $target"
 		return 1
 	fi
 	if [ ${#MATCHES[@]} -eq 0 ]; then
 		if [ "$mode" = fatal ]; then
-			die "Could not find a GOG installer or FalloutNV.exe/Fallout3.exe/TESV.exe + Data/ in: $target"
+			die "Could not find a GOG installer or FalloutNV.exe/Fallout3.exe/TESV.exe/Oblivion.exe + Data/ in: $target"
 		fi
-		warn "Could not find a GOG installer or FalloutNV.exe/Fallout3.exe/TESV.exe + Data/ in: $target"
+		warn "Could not find a GOG installer or FalloutNV.exe/Fallout3.exe/TESV.exe/Oblivion.exe + Data/ in: $target"
 		return 1
 	fi
 	return 0
@@ -801,36 +834,53 @@ select_steam_download_target() {
 		STEAM_DL_GAME="skyrim"
 		STEAM_DL_APPID="72850"
 		return 0
+	elif [ "$GAME_ID" = oblivion ]; then
+		while true; do
+			printf '\n%sSelect Oblivion Steam edition:%s\n' "$BOLD" "$RESET"
+			printf '  %s1)%s Game of the Year Edition (2009) (AppID 22330 — Shivering Isles + Knights of the Nine) [default]\n' "$GOLD" "$RESET"
+			printf '  %s2)%s Game of the Year Edition Deluxe (2009) (AppID 900883 — all DLC)\n' "$GOLD" "$RESET"
+			printf '  Select [1-2]: '
+			read -r choice || die "Aborted."
+			case "$choice" in
+				""|1) STEAM_DL_GAME="oblivion"; STEAM_DL_APPID="22330"; return 0 ;;
+				2)    STEAM_DL_GAME="oblivion"; STEAM_DL_APPID="900883"; return 0 ;;
+				*)    warn "Please enter 1 or 2." ;;
+			esac
+		done
 	else
 		while true; do
 			printf '\n%sWhich Steam game do you own and want to download?%s\n' "$BOLD" "$RESET"
 			printf '  %s1)%s Fallout: New Vegas (AppID 22380 — Global / Ultimate)\n' "$GOLD" "$RESET"
 			printf '  %s2)%s Fallout 3: Game of the Year Edition (AppID 22370 — includes all DLC)\n' "$GOLD" "$RESET"
 			printf '  %s3)%s The Elder Scrolls V: Skyrim (32-bit LE, AppID 72850)\n' "$GOLD" "$RESET"
-			printf '  %s4)%s Other Steam edition (FNV PCR 22490 / Fallout 3 original 22300)\n' "$GOLD" "$RESET"
-			printf '  Select [1-4]: '
+			printf '  %s4)%s The Elder Scrolls IV: Oblivion GOTY (AppID 22330)\n' "$GOLD" "$RESET"
+			printf '  %s5)%s Other Steam edition (FNV PCR 22490 / Fallout 3 original 22300 / Oblivion Deluxe 900883)\n' "$GOLD" "$RESET"
+			printf '  Select [1-5]: '
 			read -r choice || die "Aborted."
 			case "$choice" in
 				1) STEAM_DL_GAME="fnv"; STEAM_DL_APPID="22380"; return 0 ;;
 				2) STEAM_DL_GAME="fallout3"; STEAM_DL_APPID="22370"; return 0 ;;
 				3) STEAM_DL_GAME="skyrim"; STEAM_DL_APPID="72850"; return 0 ;;
-				4)
+				4) STEAM_DL_GAME="oblivion"; STEAM_DL_APPID="22330"; return 0 ;;
+				5)
 					while true; do
 						printf '\n%sSelect other Steam edition:%s\n' "$BOLD" "$RESET"
 						printf '  %s1)%s Fallout: New Vegas — PCR regional edition (AppID 22490)\n' "$GOLD" "$RESET"
 						printf '  %s2)%s Fallout 3 — original 2008 release (AppID 22300)\n' "$GOLD" "$RESET"
-						printf '  %s3)%s Back\n' "$GOLD" "$RESET"
-						printf '  Select [1-3]: '
+						printf '  %s3)%s Oblivion — Game of the Year Edition Deluxe (AppID 900883)\n' "$GOLD" "$RESET"
+						printf '  %s4)%s Back\n' "$GOLD" "$RESET"
+						printf '  Select [1-4]: '
 						read -r subchoice || die "Aborted."
 						case "$subchoice" in
 							1) STEAM_DL_GAME="fnv"; STEAM_DL_APPID="22490"; return 0 ;;
 							2) STEAM_DL_GAME="fallout3"; STEAM_DL_APPID="22300"; return 0 ;;
-							3) break ;;
-							*) warn "Please enter 1, 2, or 3." ;;
+							3) STEAM_DL_GAME="oblivion"; STEAM_DL_APPID="900883"; return 0 ;;
+							4) break ;;
+							*) warn "Please enter 1, 2, 3, or 4." ;;
 						esac
 					done
 					;;
-				*) warn "Please enter 1, 2, 3, or 4." ;;
+				*) warn "Please enter 1, 2, 3, 4, or 5." ;;
 			esac
 		done
 	fi
@@ -857,6 +907,8 @@ download_game_via_steamcmd() {
 	printf '\n  %sDownloading %s via SteamCMD (AppID %s, language: %s)%s\n' "$BOLD" "$(game_display_name "$STEAM_DL_GAME")" "$STEAM_DL_APPID" "$LANG_NAME" "$RESET"
 	if [ "$STEAM_DL_GAME" = skyrim ]; then
 		printf '    • Requires original 32-bit Skyrim (AppID 72850) on your Steam account — not Special/Anniversary Edition.\n'
+	elif [ "$STEAM_DL_GAME" = oblivion ]; then
+		printf '    • Requires Oblivion GOTY (AppID 22330) or GOTY Deluxe (AppID 900883) on your Steam account.\n'
 	fi
 	printf '    • Files will download into a temporary cache (~9-12 GB) and be moved into the app.\n'
 	printf '    • Enter your Steam account login name (not your public display name).\n'
@@ -904,6 +956,8 @@ download_game_via_steamcmd() {
 		elif [ "$STEAM_DL_GAME" = fallout3 ] && [ -f "$download_dir/Fallout3.exe" ] && [ -f "$download_dir/Data/Fallout3.esm" ]; then
 			files_ok=yes
 		elif [ "$STEAM_DL_GAME" = skyrim ] && [ -f "$download_dir/TESV.exe" ] && [ -f "$download_dir/Data/Skyrim.esm" ]; then
+			files_ok=yes
+		elif [ "$STEAM_DL_GAME" = oblivion ] && [ -f "$download_dir/Oblivion.exe" ] && [ -f "$download_dir/Data/Oblivion.esm" ]; then
 			files_ok=yes
 		fi
 
@@ -1321,7 +1375,7 @@ download_game_via_gogdl() {
 }
 
 download_game_interactive() {
-	if [ "$GAME_ID" = skyrim ]; then
+	if [ "$GAME_ID" = skyrim ] || [ "$GAME_ID" = oblivion ]; then
 		download_game_via_steamcmd
 		return
 	fi
@@ -1333,7 +1387,7 @@ download_game_interactive() {
 			printf '  %s2)%s GOG (via gogdl — isolated temporary browser login)\n' "$GOLD" "$RESET"
 		else
 			printf '\n%sWhich store would you like to download from?%s\n' "$BOLD" "$RESET"
-			printf '  %s1)%s Steam (Fallout 3, Fallout: New Vegas, or Skyrim — via steamcmd)\n' "$GOLD" "$RESET"
+			printf '  %s1)%s Steam (Fallout 3, Fallout: New Vegas, Skyrim, or Oblivion — via steamcmd)\n' "$GOLD" "$RESET"
 			printf '  %s2)%s GOG (Fallout 3 GOTY or Fallout: New Vegas — via gogdl)\n' "$GOLD" "$RESET"
 		fi
 		printf '  %s3)%s Lossless Scaling via Steam (optional LSFG 3.1, AppID 993090)\n' "$GOLD" "$RESET"
@@ -1451,6 +1505,32 @@ else
 		)
 		shopt -u nullglob
 	fi
+	if [ -z "$GAME_ID" ] || [ "$GAME_ID" = oblivion ]; then
+		CANDIDATES+=(
+			"/Applications/Oblivion.app"
+			"$HOME/Applications/Oblivion.app"
+			"$HOME/Downloads/Oblivion.app"
+			"$HOME/Downloads/Oblivion"
+			"$HOME/Downloads/Oblivion GOTY"
+			"$HOME/Downloads/Oblivion Game of the Year"
+			"$HOME/Games/Oblivion"
+			"$HOME/Library/Application Support/Steam/steamapps/common/Oblivion"
+			"$HOME/Steam/steamapps/common/Oblivion"
+			"$HOME/Documents/Oblivion"
+		)
+		shopt -s nullglob
+		for steam_dl in "$CACHE_ROOT/steam-download/22330" "$CACHE_ROOT/steam-download/22330-"* \
+		                "$CACHE_ROOT/steam-download/900883" "$CACHE_ROOT/steam-download/900883-"*; do
+			[ -f "$steam_dl/.steamcmd-complete" ] && CANDIDATES+=("$steam_dl")
+		done
+		CANDIDATES+=(
+			"$HOME"/Downloads/depots/22330/*
+			"$HOME"/depots/22330/*
+			"$HOME"/Downloads/depots/900883/*
+			"$HOME"/depots/900883/*
+		)
+		shopt -u nullglob
+	fi
 	for candidate in "${CANDIDATES[@]+"${CANDIDATES[@]}"}"; do
 		scan_game_root "$candidate"
 	done
@@ -1461,14 +1541,15 @@ fi
 
 if [ ${#MATCHES[@]} -eq 0 ]; then
 	if [ ! -t 0 ]; then
-		die "Game files or GOG installer not found (Fallout: New Vegas, Fallout 3, or Skyrim 32-bit LE)." \
+		die "Game files or GOG installer not found (Fallout: New Vegas, Fallout 3, Skyrim 32-bit LE, or Oblivion)." \
 			"Run interactively to download from Steam or GOG, or pass the path to your GOG setup_*.exe / game folder:" \
 			"  ./quick-install.sh --download" \
 			"  ./quick-install.sh --download-steam" \
 			"  ./quick-install.sh --download-gog" \
 			"  ./quick-install.sh ~/Downloads/setup_fallout_3_*.exe" \
 			"  ./quick-install.sh ~/Downloads/\"Fallout New Vegas\"" \
-			"  ./quick-install.sh \"\$HOME/Library/Application Support/Steam/steamapps/common/Skyrim\""
+			"  ./quick-install.sh \"\$HOME/Library/Application Support/Steam/steamapps/common/Skyrim\"" \
+			"  ./quick-install.sh \"\$HOME/Library/Application Support/Steam/steamapps/common/Oblivion\""
 	fi
 
 	while [ ${#MATCHES[@]} -eq 0 ]; do
@@ -1505,8 +1586,33 @@ if [ ${#MATCHES[@]} -eq 0 ]; then
 					warn "Please enter 1, 2, 3, or 4."
 					;;
 			esac
+		elif [ "$GAME_ID" = oblivion ]; then
+			printf '  %s1)%s Download from Steam (via steamcmd — installs steamcmd if needed)\n' "$GOLD" "$RESET"
+			printf '  %s2)%s Enter or drag-and-drop an Oblivion folder, Oblivion.exe, or Oblivion.app\n' "$GOLD" "$RESET"
+			printf '  %s3)%s Download Lossless Scaling from Steam (optional LSFG 3.1, AppID 993090)\n' "$GOLD" "$RESET"
+			printf '  %s4)%s Quit\n' "$GOLD" "$RESET"
+			printf '  Select [1-4]: '
+			read -r REPLY || die "Aborted."
+			case "$REPLY" in
+				1) download_game_via_steamcmd ;;
+				2)
+					printf '  %s?%s Drag and drop folder, .exe, or .app here (or type back): ' "$CYAN" "$RESET"
+					read -r USER_PATH || die "Aborted."
+					case "$USER_PATH" in
+						""|back|BACK|q|Q) continue ;;
+					esac
+					RESOLVED_INPUT="$(resolve_user_input_path "$USER_PATH")"
+					[ -n "$RESOLVED_INPUT" ] && scan_explicit_path "$RESOLVED_INPUT" interactive || true
+					;;
+				3) download_lossless_via_steamcmd ;;
+				4|[qQ]|[qQ][uU][iI][tT])
+					printf '\n  No problem. To download Oblivion from Steam next time, run ./quick-install.sh --download-steam --game oblivion.\n\n'
+					exit 0
+					;;
+				*) warn "Please enter 1, 2, 3, or 4." ;;
+			esac
 		else
-			printf '  %s1)%s Download from Steam (Fallout 3, Fallout: New Vegas, or Skyrim — via steamcmd)\n' "$GOLD" "$RESET"
+			printf '  %s1)%s Download from Steam (Fallout 3, Fallout: New Vegas, Skyrim, or Oblivion — via steamcmd)\n' "$GOLD" "$RESET"
 			printf '  %s2)%s Download from GOG (Fallout 3 GOTY or Fallout: New Vegas — via gogdl)\n' "$GOLD" "$RESET"
 			printf '  %s3)%s Enter or drag-and-drop a game folder, executable, or GOG setup_*.exe\n' "$GOLD" "$RESET"
 			printf '  %s4)%s Download Lossless Scaling from Steam (optional LSFG 3.1, AppID 993090)\n' "$GOLD" "$RESET"
@@ -1639,6 +1745,13 @@ elif [ "$GAME_ID" = skyrim ]; then
 	GAME_EXE_NAME="TESV.exe"
 	GAME_SUPPORT_DIR="Skyrim"
 	GHIDRA_PROJ_NAME="skyrim"
+elif [ "$GAME_ID" = oblivion ]; then
+	GAME_LABEL="The Elder Scrolls IV: Oblivion"
+	APP_NAME="Oblivion"
+	VOLNAME="Oblivion"
+	GAME_EXE_NAME="Oblivion.exe"
+	GAME_SUPPORT_DIR="Oblivion"
+	GHIDRA_PROJ_NAME="oblivion"
 else
 	GAME_LABEL="Fallout: New Vegas"
 	APP_NAME="Fallout New Vegas"
@@ -1669,6 +1782,7 @@ is_supported_skyrim_sha() {
 }
 
 unpack_steam_drm() {
+	local mode="${1:-standard}"
 	if ! command -v mono >/dev/null 2>&1; then
 		require_brew "to install Mono for Steamless"
 		brew_install_quiet "Installing Mono runtime via Homebrew" mono \
@@ -1715,11 +1829,42 @@ unpack_steam_drm() {
 	mkdir -p "$work_dir"
 	cp "$EXE_PATH" "$work_exe"
 
-	if ! run_task "Removing SteamStub DRM with Steamless CLI (Mono)" \
-		bash -c 'MONO_PATH="$1" "$2" "$3" "$4" >"$5" 2>&1' _ \
-		"$steamless_dir/Plugins" "$mono_bin" "$steamless_dir/Steamless.CLI.exe" "$work_exe" "$log_file"; then
-		cat "$log_file" >&2 || true
-		die "Steamless failed to unpack $GAME_EXE_NAME."
+	if [ "$mode" = oblivion ]; then
+		# Oblivion's 2009 SteamStub v2.1 build ships a SteamDRMP.dll whose offset table leaves the
+		# code-section pointer at zero. Steamless 3.1.0.5 then indexes SectionData[-1] and crashes.
+		# The helper below runs the same Steamless variant steps but pins the code section to .text.
+		local harness_src="$SCRIPT_DIR/tools/steamless/OblivionUnpack.cs"
+		local harness_exe="$steamless_dir/oblivion-unpack.exe"
+		[ -f "$harness_src" ] || die "Oblivion SteamStub helper not found at $harness_src"
+		if [ ! -f "$harness_exe" ] || [ "$harness_src" -nt "$harness_exe" ]; then
+			local csc_bin=""
+			local c
+			for c in mcs csc mono-csc; do
+				if command -v "$c" >/dev/null 2>&1; then csc_bin="$(command -v "$c")"; break; fi
+			done
+			[ -n "$csc_bin" ] || die "Mono C# compiler (mcs) not found; Homebrew's mono package includes it." \
+				"Install it with: brew install mono"
+			run_logged_task "Compiling Oblivion SteamStub helper" "$TMP/steamless-helper.log" \
+				"$csc_bin" -out:"$harness_exe" \
+				-r:"$steamless_dir/Plugins/Steamless.API.dll" \
+				-r:"$steamless_dir/Plugins/Steamless.Unpacker.Variant21.x86.dll" \
+				"$harness_src" \
+				|| { cat "$TMP/steamless-helper.log" >&2 2>/dev/null || true; die "Failed to compile the Oblivion SteamStub helper."; }
+		fi
+		if ! run_task "Removing SteamStub DRM with Steamless variant 2.1 (Oblivion helper)" \
+			bash -c 'MONO_PATH="$1" "$2" "$3" "$4" "$5" >"$6" 2>&1' _ \
+			"$steamless_dir/Plugins" "$mono_bin" "$harness_exe" "$work_exe" \
+			"$steamless_dir/Plugins/Steamless.Unpacker.Variant21.x86.dll" "$log_file"; then
+			cat "$log_file" >&2 || true
+			die "Steamless failed to unpack $GAME_EXE_NAME."
+		fi
+	else
+		if ! run_task "Removing SteamStub DRM with Steamless CLI (Mono)" \
+			bash -c 'MONO_PATH="$1" "$2" "$3" "$4" >"$5" 2>&1' _ \
+			"$steamless_dir/Plugins" "$mono_bin" "$steamless_dir/Steamless.CLI.exe" "$work_exe" "$log_file"; then
+			cat "$log_file" >&2 || true
+			die "Steamless failed to unpack $GAME_EXE_NAME."
+		fi
 	fi
 
 	local unpacked="$work_exe.unpacked.exe"
@@ -1779,6 +1924,42 @@ elif [ "$GAME_ID" = skyrim ]; then
 		fi
 	else
 		warn "$GAME_EXE_NAME SHA-256 differs from supported Skyrim 1.9.32.0.8 build ($ACTUAL_SHA)"
+	fi
+elif [ "$GAME_ID" = oblivion ]; then
+	if [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ] && [ "$HAS_BIND" = no ]; then
+		ok "Verified unpacked Steam Oblivion.exe (SHA-256 matches precomputed Steam symbols)"
+	elif [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_OG_EXE_SHA256" ] || [ "$HAS_BIND" = yes ]; then
+		if [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_OG_EXE_SHA256" ]; then
+			warn "Detected Steam Oblivion.exe 1.2.0416 with SteamStub DRM ($ACTUAL_SHA)"
+		else
+			warn "SteamStub DRM detected in Oblivion.exe (.bind section present, $ACTUAL_SHA)"
+		fi
+		printf '    The static recompiler requires an unencrypted executable.\n'
+		printf '    This script will install official Steamless (%s) + Mono (if missing),\n' "$STEAMLESS_VERSION"
+		printf '    back up %s to %s.og, and strip the DRM automatically.\n' "$GAME_EXE_NAME" "$GAME_EXE_NAME"
+		printf '    Oblivion 1.2.0416 uses a SteamDRMP offset quirk; a small repo helper drives\n'
+		printf '    Steamless variant 2.1 so the code section is linked correctly.\n'
+		if [ "$UNPACK_DRM" != yes ]; then
+			if [ -t 0 ]; then
+				printf '  %s?%s Remove SteamStub DRM now? [y/N] ' "$CYAN" "$RESET"
+				read -r REPLY
+				case "$REPLY" in
+					[yY]|[yY][eE][sS]|[sS]) UNPACK_DRM=yes ;;
+					*) die "Aborted. Cannot statically recompile a SteamStub-packed executable." ;;
+				esac
+			else
+				die "Non-interactive session: re-run interactively or pass --unpack-drm to strip SteamStub DRM."
+			fi
+		fi
+		unpack_steam_drm oblivion
+		ACTUAL_SHA="$(shasum -a 256 "$EXE_PATH" | awk '{print $1}')"
+		if [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ]; then
+			ok "Removed SteamStub DRM (SHA-256 matches precomputed Oblivion symbols)"
+		else
+			warn "Removed SteamStub DRM, but unpacked SHA-256 differs ($ACTUAL_SHA); full Ghidra analysis will run."
+		fi
+	else
+		warn "$GAME_EXE_NAME SHA-256 differs from the supported Steam build ($ACTUAL_SHA)"
 	fi
 elif [ "$ACTUAL_SHA" = "$GOG_EXE_SHA256" ] && [ "$HAS_BIND" = no ]; then
 	ok "Verified DRM-free GOG FalloutNV.exe (SHA-256 matches precomputed symbols)"
@@ -1909,7 +2090,11 @@ else
 	rm -rf "$GHIDRA_CONFIG"
 	mkdir -p "$GHIDRA_PROJ" "$GHIDRA_CONFIG" "$PASS_OUT"
 	SYM_DIR=""
-	if [ "$GAME_ID" = fallout3 ]; then
+	if [ "$GAME_ID" = oblivion ]; then
+		if [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ]; then
+			SYM_DIR="$SCRIPT_DIR/symbols/oblivion-steam"
+		fi
+	elif [ "$GAME_ID" = fallout3 ]; then
 		if [ "$ACTUAL_SHA" = "$F3_GOG_EXE_SHA256" ]; then
 			SYM_DIR="$SCRIPT_DIR/symbols/fallout3"
 		elif [ "$ACTUAL_SHA" = "$F3_STEAM_EXE_SHA256" ]; then
@@ -2049,6 +2234,14 @@ elif [ "$GAME_ID" = skyrim ]; then
 	if [ "$WANT_STEAM" = yes ] && { is_supported_skyrim_sha "$ACTUAL_SHA" || [ -f "$ASSET_SRC/steam_api.dll" ]; }; then
 		STEAM_ELIGIBLE=yes
 	fi
+elif [ "$GAME_ID" = oblivion ]; then
+	STEAM_DEFAULT_APPID="22330"
+	# Oblivion has no Steam achievements, but the Steam build exposes Steam Cloud. Keep the Steam
+	# launcher/overlay on by default (pass --no-steam for a fully offline standalone build).
+	[ "$NO_STEAM" != yes ] && WANT_STEAM=yes
+	if [ "$WANT_STEAM" = yes ] && { [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ] || [ "$(game_channel "$ASSET_SRC")" = Steam ]; }; then
+		STEAM_ELIGIBLE=yes
+	fi
 else
 	[ "$NO_STEAM" != yes ] && WANT_STEAM=yes
 	if [ "$WANT_STEAM" = yes ] && [ "$ACTUAL_SHA" != "$GOG_EXE_SHA256" ] && { [ "$ACTUAL_SHA" = "$STEAM_UNPACKED_EXE_SHA256" ] || [ -f "$ASSET_SRC/steam_api.dll" ]; }; then
@@ -2101,12 +2294,20 @@ if [ "$STEAM_ELIGIBLE" = yes ]; then
 					&& { [ -f "$ASSET_SRC/../../appmanifest_22300.acf" ] || [ -f "$ASSET_SRC/steamapps/appmanifest_22300.acf" ]; }; }; then
 				STEAM_APPID="22300"
 			fi
+		elif [ "$GAME_ID" = oblivion ]; then
+			if [[ "$ASSET_SRC" == *"/900883/"* ]] || [[ "$ASSET_SRC" == *"/900883" ]] \
+				|| [ -f "$ASSET_SRC/../../appmanifest_900883.acf" ] \
+				|| [ -f "$ASSET_SRC/steamapps/appmanifest_900883.acf" ]; then
+				STEAM_APPID="900883"
+			fi
 		fi
 		STEAM_BUILD_ARGS=(--steam-api-dylib "$SW_DYLIB" --steam-appid "$STEAM_APPID")
 		ok "Bundling Steam launcher, Overlay hook & libsteam_api.dylib (AppID $STEAM_APPID)"
 	fi
 elif [ "$GAME_ID" = fallout3 ] && [ "$NO_STEAM" != yes ] && [ "$ACTUAL_SHA" = "$F3_STEAM_EXE_SHA256" ]; then
 	ok "Building Fallout 3 standalone offline (default; pass --with-steam for Steam Overlay)"
+elif [ "$GAME_ID" = oblivion ] && [ "$NO_STEAM" = yes ]; then
+	ok "Building Oblivion standalone offline (--no-steam; pass --with-steam for Steam Cloud/Overlay)"
 fi
 
 printf '  %sCompiling translation units with Apple Clang (cached incrementally)...%s\n' "$DIM" "$RESET"
@@ -2143,6 +2344,13 @@ move_game_files() {
 	done
 	[ -d "$ASSET_SRC/Skyrim" ] && mv "$ASSET_SRC/Skyrim" "$GDATA/" || true
 	[ -d "$ASSET_SRC/NativeMedia" ] && mv "$ASSET_SRC/NativeMedia" "$GDATA/" || true
+	if [ "$GAME_ID" = oblivion ]; then
+		# Bink's DLL is shimmed, but keeping the original runtime files next to the exe preserves
+		# the retail layout (atimgpud / LauncherMusic) for diagnostics and future hooks.
+		for extra in "$ASSET_SRC"/*.dll "$ASSET_SRC"/*.wav; do
+			[ -e "$extra" ] && mv "$extra" "$GDATA/"
+		done
+	fi
 }
 
 if [ "$FANCY" = yes ]; then
@@ -2236,6 +2444,8 @@ cleanup_source_leftovers() {
 				appids="22370 22300"
 			elif [ "$GAME_ID" = skyrim ]; then
 				appids="72850"
+			elif [ "$GAME_ID" = oblivion ]; then
+				appids="22330 900883"
 			else
 				appids="22380 22490"
 			fi

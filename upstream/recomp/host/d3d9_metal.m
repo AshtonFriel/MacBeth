@@ -180,8 +180,9 @@ static Fmt fmt_map(uint32_t f) {
     case 114: r.pf = MTLPixelFormatR32Float; SW(Red, One, One, One); break;
     case 115: r.pf = MTLPixelFormatRG32Float; SW(Red, Green, One, One); break;
     case 116: r.pf = MTLPixelFormatRGBA32Float; break;
-    case 80: case 70: r.pf = MTLPixelFormatDepth16Unorm; break;
-    case 75: case 77: case 71: r.pf = MTLPixelFormatDepth32Float_Stencil8; break;
+    case 80: case 70: case 73: r.pf = MTLPixelFormatDepth16Unorm; break;
+    case 75: case 77: case 71: case 79: case 83: r.pf = MTLPixelFormatDepth32Float_Stencil8; break;
+    case 82: case 84: r.pf = MTLPixelFormatDepth32Float; break;
     default:
         if (f == FCC('D', 'X', 'T', '1')) r.pf = MTLPixelFormatBC1_RGBA;
         else if (f == FCC('D', 'X', 'T', '2') || f == FCC('D', 'X', 'T', '3')) r.pf = MTLPixelFormatBC2_RGBA;
@@ -628,17 +629,26 @@ static DssEnt dss_tab[4096];
 static NSMutableArray *dss_keep;
 static uint32_t last_vs_off, last_ps_off, last_vs_n, last_ps_n, last_ring_for_consts = 99;
 
-// The original movie renderer uses SetFVF(XYZRHW | TEX1), null shaders and
-// 24-byte screen-space vertices (EC0280). These vertices bypass vertex processing:
-// https://learn.microsoft.com/en-us/windows/win32/direct3d9/mapping-fvf-codes-to-a-directx-9-declaration
-// Support its single texture stage; retain explicit rejection of other fixed-function layouts.
-static int screen_fvf(D3DState *s) {
-    uint32_t color=s->tss[0][1], alpha=s->tss[0][4];
-    return !s->vs && !s->ps && !s->decl && s->fvf==0x104 && s->stream_stride[0]>=24 &&
-        s->tex[0] && OBJ_KIND(s->tex[0])==K_TEX &&
-        (color==2 || (color==4 && s->tss[0][3]<=1)) && s->tss[0][2]==2 &&
-        (alpha==2 || (alpha==4 && s->tss[0][6]<=1)) && s->tss[0][5]==2 &&
-        s->tss[1][1]<=1;
+// Fixed-function draws:
+//   0x104 XYZRHW|TEX1  - movie / screen-space quads (pre-transformed, 24-byte stride)
+//   0x102 XYZ|TEX1     - Oblivion UI quads (3D coordinates, 20-byte stride)
+//   0x152 XYZ|NORMAL|DIFFUSE|TEX1 - Oblivion UI/particles (3D, 36-byte stride)
+// The first used to bypass vertex processing; the latter two need the D3D world/view/projection
+// transforms that Oblivion sets for its interface. Fixed-function lighting is not needed for the UI
+// paths we accept; diffuse is passed through and the texture is modulated by it.
+static int screen_fvf_mode(D3DState *s) {
+    if (s->vs || s->ps || s->decl) return 0;
+    if (!s->tex[0] || OBJ_KIND(s->tex[0]) != K_TEX) return 0;
+    if (s->fvf == 0x104) {
+        uint32_t color=s->tss[0][1], alpha=s->tss[0][4];
+        return s->stream_stride[0]>=24 &&
+            (color==2 || (color==4 && s->tss[0][3]<=1)) && s->tss[0][2]==2 &&
+            (alpha==2 || (alpha==4 && s->tss[0][6]<=1)) && s->tss[0][5]==2 &&
+            s->tss[1][1]<=1;
+    }
+    if (s->fvf == 0x102 && s->stream_stride[0] >= 20) return 2;
+    if (s->fvf == 0x152 && s->stream_stride[0] >= 36) return 3;
+    return 0;
 }
 static HShader *screen_shader(int pixel) {
     static HShader *stages[2];
@@ -650,22 +660,56 @@ static HShader *screen_shader(int pixel) {
     }
     return stages[pixel];
 }
-static id<MTLFunction> screen_function(int pixel) {
+static id<MTLFunction> screen_function(int pixel, int mode) {
     static id<MTLLibrary> library;
     if(!library) {
         NSString *source=@"#include <metal_stdlib>\nusing namespace metal;\n"
-            "struct In { float4 p [[attribute(0)]]; float2 uv [[attribute(1)]]; };\n"
-            "struct Out { float4 p [[position]]; float2 uv; };\n"
+            "struct In1 { float4 p [[attribute(0)]]; float2 uv [[attribute(1)]]; };\n"
+            "struct In2 { float3 p [[attribute(0)]]; float2 uv [[attribute(1)]]; };\n"
+            "struct In3 { float3 p [[attribute(0)]]; float4 c [[attribute(2)]]; float2 uv [[attribute(1)]]; };\n"
+            "struct Out { float4 p [[position]]; float2 uv; float4 color; };\n"
             "struct ScreenSys { uint alpha_func; float alpha_ref; uint fog_mode,fog_enable; float4 fog_color,fog_params; uint fog_table,opaque,p1,p2; };\n"
-            "vertex Out screen_v(In v [[stage_in]], constant float4 &vp [[buffer(23)]]) {\n"
+            "vertex Out screen_v(In1 v [[stage_in]], constant float4 &vp [[buffer(23)]]) {\n"
             " float w=1.0/v.p.w; float2 q=(v.p.xy-vp.xy+0.5)/vp.zw;\n"
-            " Out o; o.p=float4((q*float2(2,-2)+float2(-1,1))*w,v.p.z*w,w); o.uv=v.uv; return o; }\n"
-            "fragment float4 screen_p(Out v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant ScreenSys &u [[buffer(3)]]) { float4 c=t.sample(s,v.uv); if(u.opaque)c.a=1; return c; }\n";
+            " Out o; o.p=float4((q*float2(2,-2)+float2(-1,1))*w,v.p.z*w,w); o.uv=v.uv; o.color=float4(1); return o; }\n"
+            "vertex Out ff2_v(In2 v [[stage_in]], constant float4x4 &m [[buffer(24)]]) {\n"
+            " float4 p=float4(v.p,1.0); Out o; o.p=float4(dot(p,m[0]),dot(p,m[1]),dot(p,m[2]),dot(p,m[3])); o.uv=v.uv; o.color=float4(1); return o; }\n"
+            "vertex Out ff3_v(In3 v [[stage_in]], constant float4x4 &m [[buffer(24)]]) {\n"
+            " float4 p=float4(v.p,1.0); Out o; o.p=float4(dot(p,m[0]),dot(p,m[1]),dot(p,m[2]),dot(p,m[3])); o.uv=v.uv; o.color=v.c; return o; }\n"
+            "fragment float4 screen_p(Out v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]], constant ScreenSys &u [[buffer(3)]]) { float4 c=t.sample(s,v.uv)*v.color; if(u.opaque)c.a=1; return c; }\n";
         NSError *error=nil;
         library=[dev newLibraryWithSource:source options:copts error:&error];
         if(!library)fprintf(stderr,"[metal] screen FVF shader failed: %s\n",error.localizedDescription.UTF8String);
     }
-    return [library newFunctionWithName:pixel?@"screen_p":@"screen_v"];
+    const char *name = pixel ? "screen_p" : (mode == 1 ? "screen_v" : mode == 2 ? "ff2_v" : "ff3_v");
+    return [library newFunctionWithName:[NSString stringWithUTF8String:name]];
+}
+
+// Concatenate row-vector D3D matrices (p * World * View * Projection) and store the result
+// column-major so the Metal shader can use dot(p, m[i]) to produce clip coordinates.
+static void ff_mvp(D3DState *s, float out[16]) {
+    const float *w = s->transform[256], *v = s->transform[2], *p = s->transform[3];
+    static const float ident[16] = {1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1};
+    int wn = 0, vn = 0, pn = 0;
+    for (int i = 0; i < 16; i++) { if (w[i] != 0) wn = 1; if (v[i] != 0) vn = 1; if (p[i] != 0) pn = 1; }
+    if (!wn) w = ident;
+    if (!vn) v = ident;
+    if (!pn) p = ident;
+    float wv[16], row[16];
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            float t = 0;
+            for (int k = 0; k < 4; k++) t += w[4*i+k] * v[4*k+j];
+            wv[4*i+j] = t;
+        }
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) {
+            float t = 0;
+            for (int k = 0; k < 4; k++) t += wv[4*i+k] * p[4*k+j];
+            row[4*i+j] = t;
+        }
+    for (int i = 0; i < 4; i++)
+        for (int j = 0; j < 4; j++) out[4*j+i] = row[4*i+j];
 }
 
 static uint32_t decl_streams(D3DState *s) {
@@ -689,7 +733,7 @@ static void occ_before_draw(void) {
 }
 
 static int setup_draw(D3DState *s) {
-    int screen=screen_fvf(s);
+    int screen=screen_fvf_mode(s);
     if ((!s->vs || !s->ps) && !screen) {
         if(ff_skipped++<8)fprintf(stderr,"[metal] unsupported fixed draw fvf=%#x stride=%u vs=%#x ps=%#x color=%u/%u/%u alpha=%u/%u/%u next=%u\n",
             s->fvf,s->stream_stride[0],s->vs,s->ps,s->tss[0][1],s->tss[0][2],s->tss[0][3],s->tss[0][4],s->tss[0][5],s->tss[0][6],s->tss[1][1]);
@@ -740,7 +784,7 @@ static int setup_draw(D3DState *s) {
             for (int j = 0; j < vs->info.n_io; j++) if (vs->info.io_keys[j] == ps->info.io_keys[i]) found = 1;
             if (!found && ne < 16) extra[ne++] = ps->info.io_keys[i];
         }
-        id<MTLFunction> vf = screen?screen_function(0):shader_fn(s->vs, vs, extra, ne, 0), pf = screen?screen_function(1):shader_fn(s->ps, ps, NULL, 0, k.depth_mask);
+        id<MTLFunction> vf = screen?screen_function(0, screen):shader_fn(s->vs, vs, extra, ne, 0), pf = screen?screen_function(1, screen):shader_fn(s->ps, ps, NULL, 0, k.depth_mask);
         if (!vf || !pf) return 0;
         NSMutableString *unused = [NSMutableString string];
         uint32_t streams;
@@ -748,8 +792,17 @@ static int setup_draw(D3DState *s) {
         MTLVertexDescriptor *vd;
         if(screen) {
             vd=[MTLVertexDescriptor vertexDescriptor]; streams=1;
-            vd.attributes[0].format=MTLVertexFormatFloat4; vd.attributes[0].offset=0; vd.attributes[0].bufferIndex=0;
-            vd.attributes[1].format=MTLVertexFormatFloat2; vd.attributes[1].offset=16; vd.attributes[1].bufferIndex=0;
+            if (screen == 1) {
+                vd.attributes[0].format=MTLVertexFormatFloat4; vd.attributes[0].offset=0; vd.attributes[0].bufferIndex=0;
+                vd.attributes[1].format=MTLVertexFormatFloat2; vd.attributes[1].offset=16; vd.attributes[1].bufferIndex=0;
+            } else if (screen == 2) {
+                vd.attributes[0].format=MTLVertexFormatFloat3; vd.attributes[0].offset=0; vd.attributes[0].bufferIndex=0;
+                vd.attributes[1].format=MTLVertexFormatFloat2; vd.attributes[1].offset=12; vd.attributes[1].bufferIndex=0;
+            } else {
+                vd.attributes[0].format=MTLVertexFormatFloat3; vd.attributes[0].offset=0; vd.attributes[0].bufferIndex=0;
+                vd.attributes[1].format=MTLVertexFormatFloat2; vd.attributes[1].offset=28; vd.attributes[1].bufferIndex=0;
+                vd.attributes[2].format=MTLVertexFormatUChar4Normalized; vd.attributes[2].offset=24; vd.attributes[2].bufferIndex=0;
+            }
             vd.layouts[0].stride=s->stream_stride[0];
         } else vd = vertex_desc(s, &vi, &streams, unused);
         if (!vd) return 0;
@@ -780,7 +833,7 @@ static int setup_draw(D3DState *s) {
         if (!pso) { fprintf(stderr, "[metal] pipeline failed: %s\n", e.localizedDescription.UTF8String); return 0; }
         [pipe_keep addObject:pso];
         pe->k = k; pe->pso = pso; pe->streams = streams; pipe_count++;
-        if(screen)fprintf(stderr,"[metal] screen FVF pipeline ready fvf=%#x stride=%u\n",s->fvf,s->stream_stride[0]);
+        if(screen)fprintf(stderr,"[metal] screen FVF pipeline ready mode=%d fvf=%#x stride=%u\n",screen,s->fvf,s->stream_stride[0]);
     }
     if (ec.pso != pe->pso) { [enc setRenderPipelineState:pe->pso]; ec.pso = pe->pso; }
 
@@ -814,7 +867,15 @@ static int setup_draw(D3DState *s) {
     uint32_t fill = s->rs[8] == 2 ? MTLTriangleFillModeLines : MTLTriangleFillModeFill;
     float bias, slope; memcpy(&bias, &s->rs[195], 4); memcpy(&slope, &s->rs[175], 4);
     float vpz0, vpz1; memcpy(&vpz0, &s->viewport[4], 4); memcpy(&vpz1, &s->viewport[5], 4);
-    MTLViewport vp = {s->viewport[0], s->viewport[1], s->viewport[2], s->viewport[3], vpz0, vpz1};
+    // Some Oblivion UI passes never call SetViewport and rely on D3D's default full-target
+    // viewport. The host device sets it at CreateDevice, but a later pass can clear it to zero.
+    uint32_t vpw = s->viewport[2], vph = s->viewport[3];
+    if (screen >= 2 && (!vpw || !vph)) {
+        NSUInteger lv0, sl0; id<MTLTexture> t0 = surf_target(s->rt[0], &lv0, &sl0);
+        vpw = t0 ? (uint32_t)MAX(1, t0.width >> lv0) : s->width;
+        vph = t0 ? (uint32_t)MAX(1, t0.height >> lv0) : s->height;
+    }
+    MTLViewport vp = {s->viewport[0], s->viewport[1], vpw, vph, vpz0, vpz1};
     if (!ec.fixed_valid) [enc setFrontFacingWinding:MTLWindingClockwise];
     if (!ec.fixed_valid || ec.sref != s->rs[57]) { [enc setStencilReferenceValue:s->rs[57]]; ec.sref = s->rs[57]; }
     if (!ec.fixed_valid || ec.cull != cull) { [enc setCullMode:(MTLCullMode)cull]; ec.cull = cull; }
@@ -854,8 +915,12 @@ static int setup_draw(D3DState *s) {
     ec_vbytes(s->vsi, sizeof s->vsi, 21);
     ec_vbytes(s->vsb, sizeof s->vsb, 22);
     float vsys[4] = {s->viewport[2] ? 1.0f / (float)s->viewport[2] : 0, s->viewport[3] ? -1.0f / (float)s->viewport[3] : 0, 0, 0};
-    if(screen)for(unsigned i=0;i<4;i++)vsys[i]=(float)s->viewport[i];
+    if(screen)for(unsigned i=0;i<4;i++)vsys[i]=(float)(i==2?vpw:i==3?vph:s->viewport[i]);
     ec_vbytes(vsys, sizeof vsys, 23);
+    if (screen >= 2) {
+        float mvp[16]; ff_mvp(s, mvp);
+        ec_vbytes(mvp, sizeof mvp, 24);
+    }
     ec_fbuf(ring[ring_idx], last_ps_off, 0);
     ec_fbytes(s->psi, sizeof s->psi, 1);
     ec_fbytes(s->psb, sizeof s->psb, 2);

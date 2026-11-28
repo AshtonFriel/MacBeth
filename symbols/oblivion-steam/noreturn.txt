@@ -1,0 +1,5 @@
+# Verified non-returning CRT routines
+00981b99 ___crtExitProcess
+00983f4c __CxxThrowException@8
+0098bc6b _abort
+0098c49c ___report_gsfailure

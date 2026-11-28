@@ -18,6 +18,9 @@ static uint32_t teb_main;
 #ifdef FNV_GAME_SKYRIM
 static char g_exe_name[128] = "TESV.exe";
 static char g_game_dir[64] = "Skyrim";
+#elif defined(FNV_GAME_OBLIVION)
+static char g_exe_name[128] = "Oblivion.exe";
+static char g_game_dir[64] = "Oblivion";
 #elif defined(FNV_GAME_FALLOUT3)
 static char g_exe_name[128] = "Fallout3.exe";
 static char g_game_dir[64] = "Fallout3";
@@ -38,6 +41,7 @@ void host_init_args(int argc, char **argv) {
         snprintf(g_game_dir, sizeof g_game_dir, "%s",
                  strcasecmp(g_exe_name, "Fallout3.exe") == 0 ? "Fallout3"
                  : strcasecmp(g_exe_name, "TESV.exe") == 0 ? "Skyrim"
+                 : strcasecmp(g_exe_name, "Oblivion.exe") == 0 ? "Oblivion"
                  : "FalloutNV");
     }
     char buf[4096];
@@ -126,8 +130,9 @@ static const char *known_mods[] = {"kernel32", "user32", "gdi32", "advapi32", "s
     "version", "mscoree", "msvcrt"};
 #else
 static const char *known_mods[] = {"kernel32", "user32", "gdi32", "advapi32", "shell32", "ole32",
-    "ntdll", "d3d9", "dinput8", "dsound", "xinput1_3", "winmm", "comctl32", "wsock32", "d3dx9_38", "d3dx9_42",
-    "binkw32", "libvorbisfile", "steam_api", "xlive", "shlwapi", "version", "mscoree", "msvcrt"};
+    "ntdll", "d3d9", "dinput8", "dsound", "xinput1_3", "winmm", "comctl32", "wsock32", "d3dx9_27",
+    "d3dx9_38", "d3dx9_42", "binkw32", "libvorbisfile", "steam_api", "xlive", "atimgpud", "shlwapi",
+    "version", "mscoree", "msvcrt"};
 #endif
 #define NMODS (sizeof known_mods / sizeof *known_mods)
 

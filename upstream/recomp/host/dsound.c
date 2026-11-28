@@ -213,7 +213,15 @@ static void DS_CreateSoundBuffer(CPU *c) {
     P32(ARG(c, 2), b);
     RET(c, 0, 4);
 }
-static void DS_GetCaps(CPU *c) { uint32_t p = ARG(c, 1), n = G32(p); memset(MEM + p + 4, 0, n > 4 ? n - 4 : 0); RET(c, 0, 2); }
+static void DS_GetCaps(CPU *c) {
+    uint32_t p = ARG(c, 1), n = p ? G32(p) : 0;
+    // Oblivion's second GetCaps call leaves dwSize uninitialised in some builds; trusting a
+    // garbage size here memset all of guest memory (including its IDirectSound8 pointer) to zero.
+    if (n > 128) n = 96;                    // DSCAPS / DSCAPS2
+    if (n > 4) memset(MEM + p + 4, 0, n - 4);
+    if (p) P32(p, n < 4 ? 96 : n);
+    RET(c, 0, 2);
+}
 static void DS_GetSpeakerConfig(CPU *c) { P32(ARG(c, 1), 4 /* stereo */); RET(c, 0, 2); }
 static void DS_Duplicate(CPU *c) {
     uint32_t src = ARG(c, 1), b = com_new(vt_buf, B_END);

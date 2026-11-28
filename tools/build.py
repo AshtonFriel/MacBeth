@@ -397,6 +397,18 @@ GAME_PROFILES = {
         'define': '-DFNV_GAME_FALLOUT3',
         'options_src': 'OptionsFallout.m',
     },
+    'oblivion': {
+        'app_name': 'Oblivion',
+        'probe_name': 'FNVProbe',
+        'exe_name': 'Oblivion',
+        'bundle_prefix': 'dev.oblivionmac.',
+        'fixed_bundle_id': None,
+        'icon': 'AppIcon-Oblivion.png',
+        'default_version': '1',
+        'steam_appid': '22330',
+        'define': '-DFNV_GAME_OBLIVION',
+        'options_src': 'OptionsOblivion.m',
+    },
     'skyrim': {
         'app_name': 'Skyrim',
         'probe_name': 'SkyrimProbe',
@@ -415,7 +427,7 @@ GAME_PROFILES = {
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument('target', choices=['probe', 'game', 'host-check'])
-    p.add_argument('--game', choices=['fnv', 'fallout3', 'skyrim'], default='fnv', help='target game profile')
+    p.add_argument('--game', choices=['fnv', 'fallout3', 'skyrim', 'oblivion'], default='fnv', help='target game profile')
     p.add_argument('--generated', type=Path, help='full-game emit.py output')
     p.add_argument('--exe', type=Path, help='exact executable used to generate these units')
     p.add_argument('--out', type=Path, default=Path('build'))

@@ -93,7 +93,7 @@ Every port/target must have its own identity:
 | Fallout 3 | `dev.fallout3mac.<target>` | `macos/Assets/AppIcon-Fallout3.png` |
 | Fallout: New Vegas | `dev.fnvmac.<target>` | `macos/Assets/AppIcon.png` |
 | Skyrim (32-bit LE) | `dev.skyrimmac.<target>` | `macos/Assets/AppIcon-Skyrim.png` |
-| Oblivion (future) | `dev.oblivionmac.<target>` (or `dev.f3mac.oblivion`) | `AppIcon-Oblivion.png` |
+| Oblivion | `dev.oblivionmac.<target>` | `macos/Assets/AppIcon-Oblivion.png` |
 
 Also set:
 
@@ -163,19 +163,18 @@ APP="/Applications/MyGame.app"
 Then launch the game, enter Game Mode, and inspect the notice/HUD icon. Do not
 treat Finder's icon or Get Info as proof that Game Mode is fixed.
 
-## Oblivion port checklist
+## Oblivion port checklist (done in the first build)
 
-- [ ] Choose a unique id before the first build, e.g.
-  `dev.oblivionmac.<target>` or `dev.f3mac.oblivion`. Never `dev.f3mac.game`.
-- [ ] Put `AppIcon-Oblivion.png` (>= 1024x1024, square, sRGB) in
-  `macos/Assets/`; let `tools/app_icon.py` produce `AppIcon.icns`.
-- [ ] Set `CFBundleIconFile = AppIcon` and
+- [x] Choose a unique id before the first build: `dev.oblivionmac.<target>`.
+- [x] Put `AppIcon-Oblivion.png` (1024x1024, square, sRGB) in
+  `macos/Assets/`; `tools/app_icon.py` produces `AppIcon.icns`.
+- [x] Set `CFBundleIconFile = AppIcon` and
   `LSApplicationCategoryType = public.app-category.games`.
-- [ ] Set unique `CFBundleName`, `CFBundleDisplayName`, and
-  `CFBundleExecutable` for Oblivion.
-- [ ] Start `CFBundleVersion` at 1; bump it for every icon/bundle-identity
+- [x] Set unique `CFBundleName`, `CFBundleDisplayName`, and
+  `CFBundleExecutable` for Oblivion (`OblivionLauncher` on Steam builds).
+- [x] Start `CFBundleVersion` at 1; bump it for every icon/bundle-identity
   change.
-- [ ] Rebuild and install to a stable path (e.g. `~/Applications/Oblivion.app`);
+- [x] Rebuild and install to a stable path (`~/Applications/Oblivion.app`);
   remove the previous bundle, then register with `lsregister -f`.
 - [ ] If the Game Mode icon is ever stale, change the id first; bump the
   version/re-register second; log out/in only as a last resort.

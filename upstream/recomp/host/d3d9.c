@@ -932,7 +932,9 @@ static void D3D_CreateDevice(CPU *c) {
     the_device = dev;
     g_d3d.backbuffer = new_surface(dev, g_d3d.width, g_d3d.height, G32(pp + 8) ? G32(pp + 8) : 21, 1, 0, G32(pp + 16), 0, 0, 0);
     g_d3d.swapchain = newobj(vt_swap, K_SWAP, dev, 0);
-    if (G32(pp + 40)) g_d3d.ds = new_surface(dev, g_d3d.width, g_d3d.height, G32(pp + 44), 2, 0, G32(pp + 16), 0, 0, 0);  // auto depth
+    // EnableAutoDepthStencil is at +36; +40 is its D3DFORMAT and +44 is Flags. Reading +44 here
+    // made Oblivion request a BGRA8 "depth" surface and Metal rejected the pipeline.
+    if (G32(pp + 36)) g_d3d.ds = new_surface(dev, g_d3d.width, g_d3d.height, G32(pp + 40), 2, 0, G32(pp + 16), 0, 0, 0);  // auto depth
     bind_resource(&g_d3d.rt[0], g_d3d.backbuffer);
     g_d3d.viewport[2] = g_d3d.width; g_d3d.viewport[3] = g_d3d.height; { float one = 1.0f; memcpy(&g_d3d.viewport[5], &one, 4); }
     for (int s = 0; s < 16; s++) g_d3d.stream_freq[s] = 1;
