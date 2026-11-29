@@ -11,7 +11,7 @@ All four titles share one unified recompiler, Metal backend, and `quick-install.
 2. **Your own PC copy** of at least one supported game:
    - **Fallout 3 GOTY / Fallout: New Vegas (Steam or GOG):** no manual pre-download needed — `./quick-install.sh` can fetch your **Steam** copy via `steamcmd` or your **GOG** copy directly via `gogdl` using a temporary browser login (`--download` / `--download-gog`), or extract an offline GOG backup (`setup_fallout_*.exe` + `.bin` parts) placed in `~/Downloads/`.
    - **The Elder Scrolls V: Skyrim 32-bit LE (Steam AppID `72850`, patch `1.9.32.0.8`):** Windows-only on Steam — *Special Edition* and *Anniversary Edition* are not supported. No manual pre-download needed (`--download` or `--download-steam` installs `steamcmd` and fetches it for you).
-   - **The Elder Scrolls IV: Oblivion GOTY / Deluxe (Steam AppID `22330`, patch `1.2.0416`):** Steam only for now. Both GOTY and GOTY Deluxe install through AppID `22330` (Deluxe owners automatically receive Depot `22333` with all 8 additional plug-ins). No manual pre-download needed (`--download` or `--download-steam` fetches it via `steamcmd`).
+   - **The Elder Scrolls IV: Oblivion GOTY / Deluxe (Steam AppID `22330`, GOG `1458058109`/`2038522517`, patch `1.2.0416`):** Steam or GOG. Both Steam GOTY variants install through AppID `22330` (Deluxe owners automatically receive Depot `22333` with all 8 additional plug-ins). On GOG, the **Deluxe** product is English and includes all DLC, while the standard **GOTY** product is localized (en/fr/de/es/it). `--download` / `--download-steam` / `--download-gog` fetch it for you.
 
 **Build & install:**
 
@@ -118,11 +118,12 @@ This repository adapts **[FNV-iOS-Shim](https://github.com/arjuk95-dot/FNV-iOS-S
 
 | Store | Executable | SHA-256 | Symbols |
 |---|---|---|---|
+| **GOG** (Deluxe or GOTY, DRM-free) | `Oblivion.exe` | `d4104a034281002916f5f3ff37a71ff517f126dd3452d37d640764fd0a57815b` | `symbols/oblivion-gog/` |
 | **Steam** (original, SteamStub v2.1) | `Oblivion.exe` | `a8f313845c1545e9a60e1e995961eef4c033115da9443f6d756341df3c2b7dc6` | strip first |
 | **Steam** (after Steamless helper) | `Oblivion.exe` | `f3a0ebe3593b971522159458e0affbd1bf58dd3601ce220953744c7a7fb646d3` | `symbols/oblivion-steam/` |
 
-* **Steam AppID:** Both 2009 **GOTY** and **GOTY Deluxe** install via Steam AppID `22330` (Shivering Isles + Knights of the Nine in the base depots; GOTY Deluxe accounts with Sub ID `1679` automatically receive Depot `22333` with all 8 additional DLC plug-ins). AppID `900883` is a storefront-only entry with no downloadable depots. GOG has two listings (`1458058109` GOTY Deluxe English and `2038522517` GOTY), but Oblivion is Steam-only in this port for now.
-* **Standalone offline by default:** Oblivion has no Steam achievements, and Steam Auto-Cloud does not sync standalone macOS bundles, so it builds standalone offline by default (pass `--with-steam` for the Steam Overlay `Shift+Tab` and playtime/status tracking).
+* **Steam AppID:** Both 2009 **GOTY** and **GOTY Deluxe** install via Steam AppID `22330` (Shivering Isles + Knights of the Nine in the base depots; GOTY Deluxe accounts with Sub ID `1679` automatically receive Depot `22333` with all 8 additional DLC plug-ins). AppID `900883` is a storefront-only entry with no downloadable depots. GOG has two listings (`1458058109` GOTY Deluxe English + all DLC and `2038522517` GOTY localized). Both GOG offline installers ship the **same** `Oblivion.exe` (verified byte-for-byte after innoextract); only the shipped DLC/language set differs, so both reuse `symbols/oblivion-gog/`.
+* **Standalone offline by default:** Oblivion has no Steam achievements, and Steam Auto-Cloud does not sync standalone macOS bundles, so it builds standalone offline by default (pass `--with-steam` for the Steam Overlay `Shift+Tab` and playtime/status tracking). GOG builds are always DRM-free/offline.
 * **SteamStub quirk:** Oblivion's 2009 SteamDRMP leaves the code-section pointer at zero; stock Steamless 3.1.0.5 crashes at `SectionData[-1]`. `tools/steamless/OblivionUnpack.cs` drives the same Steamless variant 2.1 steps, pins the section to `.text`, and is compiled on demand with Mono. `quick-install.sh` handles this automatically (or with `--unpack-drm`), backs up `Oblivion.exe.og`, and verifies the unpacked hash before translation.
 * **Launcher & High-FPS physics:** `macos/OptionsOblivion.m` mirrors `OblivionLauncher.exe` (5 quality presets, `Screen Effects`, `Distant Rendering`, Oblivion-specific `fDefaultFOV` presets — see [docs/PRESETS.md](docs/PRESETS.md)) alongside Render Scale, MetalFX/Bilinear, SMAA/FXAA, Frame Generation (LSFG 3.1 Perf/Quality + free Apple Vision 2×), and native Tick Fix + dynamic Havok `fMaxTime` Fix (ported from `ersh1/Oblivion-Display-Tweaks`).
 
@@ -176,7 +177,7 @@ depotdownloader -app 22330 -os windows -username <YOUR_STEAM_USERNAME> -dir "$HO
 2. Download the Windows base + DLC depots (`download_depot <APPID> <DEPOT_ID>`).
 3. Merge the downloaded `depot_*` folders from `~/Library/Application Support/Steam/steamapps/content/app_<APPID>/` into a single folder so the game `.exe` and `Data/` sit together.
 
-### Option 2: GOG (Fallout 3 GOTY & Fallout: New Vegas)
+### Option 2: GOG (Fallout 3 GOTY, Fallout: New Vegas & Oblivion)
 
 #### Method A — Automatic download via `gogdl` (easiest)
 
@@ -184,15 +185,17 @@ Run `./quick-install.sh --download` (or jump straight to GOG with `./quick-insta
 
 * Downloads the standalone Apple Silicon **[heroic-gogdl](https://github.com/Heroic-Games-Launcher/heroic-gogdl)** binary (`v1.4.0`, verified by SHA-256 — no extra Homebrew packages and no `innoextract` extraction step needed).
 * Opens the official GOG login page in your default browser (supporting 2FA/CAPTCHA naturally), asks you to paste the redirected `on_login_success?...` URL back into Terminal, and keeps the temporary OAuth session strictly inside a private temp directory deleted on exit (never touching Heroic or other apps).
-* Downloads the unpacked Windows build + DLCs directly from GOG (`1454315831` for *Fallout 3 GOTY*, `1454587428` for *Fallout: New Vegas Ultimate Edition*).
+* Downloads the unpacked Windows build + DLCs directly from GOG (`1454315831` for *Fallout 3 GOTY*, `1454587428` for *Fallout: New Vegas Ultimate Edition*, `1458058109` for *Oblivion GOTY Deluxe* (English, all DLC), or `2038522517` for *Oblivion GOTY* (localized)).
 
 #### Method B — GOG Offline Installer (optional local backup)
 
 Download the GOG offline backup installer files into `~/Downloads/`:
 * **Fallout 3 GOTY:** `setup_fallout_3_1.7.0.3_(12034).exe` plus its `.bin` parts.
 * **Fallout: New Vegas:** `setup_fallout_new_vegas_*.exe` plus its `.bin` parts.
+* **Oblivion GOTY Deluxe:** `setup_the_elder_scrolls_iv_oblivion_goty_deluxe_*.exe` plus its `.bin` parts.
+* **Oblivion GOTY:** `setup_the_elder_scrolls_iv_oblivion_goty_*.exe` plus its `.bin` parts.
 
-Run `./quick-install.sh` (or pass `./quick-install.sh ~/Downloads/setup_fallout_3_*.exe`). `innoextract` extracts only the playable files into a temporary directory, skipping ~350 MB of Windows redistributables.
+Run `./quick-install.sh` (or pass the installer path explicitly, e.g. `./quick-install.sh ~/Downloads/setup_the_elder_scrolls_iv_oblivion_goty_deluxe_*.exe`). `innoextract` extracts only the playable files into a temporary directory, skipping the Windows redistributables. The Deluxe and GOTY installers share the same `Oblivion.exe` hash, so either one reuses `symbols/oblivion-gog/`.
 
 ---
 
@@ -208,6 +211,7 @@ Run `./quick-install.sh` (or pass `./quick-install.sh ~/Downloads/setup_fallout_
 # Or jump straight to a specific store
 ./quick-install.sh --download-steam --game skyrim
 ./quick-install.sh --download-steam --game oblivion
+./quick-install.sh --download-gog --game oblivion
 ./quick-install.sh --download-gog --game fnv
 
 # Optional: download Lossless Scaling from Steam (AppID 993090) for LSFG 3.1 frame gen

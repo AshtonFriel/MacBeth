@@ -129,9 +129,13 @@ static uint32_t load_pe(const char *path) {
         memcpy(&vs, s + 8, 4); memcpy(&va, s + 12, 4); memcpy(&rs, s + 16, 4); memcpy(&rp, s + 20, 4); memcpy(&sc, s + 36, 4);
         uint32_t take = rs < vs || !vs ? rs : vs;
         memcpy(MEM + base + va, d + rp, take);
-        if (!memcmp(s, ".text", 5) || (host_text_start == 0x401000 && (sc & 0x20000000u))) {
-            host_text_start = base + va;
-            host_text_end = base + va + (vs ? vs : rs);
+        if (!memcmp(s, ".text", 5) || (sc & 0x20000000u)) {
+            // Some GOG builds append a second executable section (.text2). Keep the
+            // enclosing range instead of letting the last section shrink it, otherwise
+            // Unicorn fallback rejects normal .text addresses as "outside text".
+            uint32_t sec_start = base + va, sec_end = sec_start + (vs ? vs : rs);
+            if (sec_start < host_text_start) host_text_start = sec_start;
+            if (sec_end > host_text_end) host_text_end = sec_end;
         }
     }
     // static TLS (__declspec(thread)): snapshot the template; host_thread_init gives every thread its

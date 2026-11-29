@@ -12,8 +12,7 @@
 #                     (default: auto-detect; a numbered menu appears when several are found)
 #   --download        download your Windows copy interactively from Steam or GOG
 #   --download-steam  download directly from Steam via steamcmd
-#   --download-gog    download Fallout 3 / FNV directly from GOG via gogdl
-#                     (Oblivion is Steam-only in this port for now)
+#   --download-gog    download Fallout 3 / FNV / Oblivion directly from GOG via gogdl
 #   --lang <lang>     language for Steam/GOG downloads: en (default), fr, de, es, it,
 #                     pl, cs/cz, ru, ja (varies by game/store; full English names also accepted)
 #   --dmg             also wrap the app in "<App Name>.dmg"
@@ -35,6 +34,7 @@ F3_GOG_EXE_SHA256="df9f0e1ec2c5413a9cef2db2dde6d926b99707d528049af4eb15538587d55
 F3_STEAM_EXE_SHA256="c3f97c2255fa041a851c17cf372d69aaadd8694e2dc4230ba556001bbfbd2f3e"
 OBLIVION_STEAM_OG_EXE_SHA256="a8f313845c1545e9a60e1e995961eef4c033115da9443f6d756341df3c2b7dc6"
 OBLIVION_STEAM_UNPACKED_EXE_SHA256="f3a0ebe3593b971522159458e0affbd1bf58dd3601ce220953744c7a7fb646d3"
+OBLIVION_GOG_EXE_SHA256="d4104a034281002916f5f3ff37a71ff517f126dd3452d37d640764fd0a57815b"
 SKYRIM_STEAM_OG_EXE_SHA256="69362f77bc56bf17570a33106d020b6c67fd8f32a294b82f8b687b9cf71efc72"
 SKYRIM_STEAM_UNPACKED_CLI_SHA256="d97eb0cc0ceef0923d2234d42b382c0d033853356528b271bc043542b1f5e605"
 SKYRIM_STEAM_UNPACKED_GUI_SHA256="124306c7ea4aa8c655e8d9b7b093ea30afa579e40ac0c56dee579a978f87899f"
@@ -49,7 +49,8 @@ GOGDL_SHA256="af167d29ca822f495ff677d03c40bb9d6dc5535dac1f30d71775c91fe844149c"
 GOG_AUTH_URL="https://auth.gog.com/auth?client_id=46899977096215655&redirect_uri=https%3A%2F%2Fembed.gog.com%2Fon_login_success%3Forigin%3Dclient&response_type=code&layout=client2"
 GOG_FNV_ID="1454587428"
 GOG_FO3_ID="1454315831"
-GOG_OBLIVION_ID="1458058109" # GOTY Deluxe (English); offline GOG is not wired for Oblivion yet
+GOG_OBLIVION_DELUXE_ID="1458058109" # GOTY Deluxe (English, all DLC)
+GOG_OBLIVION_GOTY_ID="2038522517"   # GOTY (en/fr/de/es/it)
 HOMEBREW_INSTALL_URL="https://raw.githubusercontent.com/Homebrew/install/HEAD/install.sh"
 HOMEBREW_UNINSTALL_URL="https://raw.githubusercontent.com/Homebrew/install/HEAD/uninstall.sh"
 APP_NAME="Fallout New Vegas"
@@ -222,8 +223,7 @@ Options:
                                 Select game explicitly (default: auto-detect)
   --download                    Download game files interactively (Steam or GOG)
   --download-steam              Download Windows game files from Steam via steamcmd
-  --download-gog                Download Fallout 3 / FNV from GOG via gogdl
-                                  (Oblivion is Steam-only in this port for now)
+  --download-gog                Download Fallout 3 / FNV / Oblivion from GOG via gogdl
   --download-lossless           Download Lossless Scaling (AppID 993090) via steamcmd
                                   and install Lossless.dll for optional LSFG 3.1 frame gen
   --lang <code|name>            Language for Steam/GOG downloads (default: en)
@@ -367,6 +367,22 @@ validate_download_language() {
 				*) die "Fallout: New Vegas Ultimate Edition on GOG does not support --lang $LANG_CODE ($LANG_NAME)." \
 					"Supported GOG languages for Fallout: New Vegas: en, fr, de, es, it, pl, cs, ru." ;;
 			esac
+		elif [ "$game" = oblivion ]; then
+			# The GOTY Deluxe product is English-only; the standard GOTY product is localized.
+			# Before the product is selected appid is empty, so accept the GOTY language set.
+			if [ "$appid" = "$GOG_OBLIVION_DELUXE_ID" ]; then
+				case "$LANG_CODE" in
+					en) return 0 ;;
+					*) die "Oblivion GOTY Deluxe on GOG is English-only (--lang $LANG_CODE requested)." \
+						"Use the standard GOTY Edition (GOG ID $GOG_OBLIVION_GOTY_ID) for fr, de, es, or it." ;;
+				esac
+			else
+				case "$LANG_CODE" in
+					en|fr|de|es|it) return 0 ;;
+					*) die "Oblivion on GOG does not support --lang $LANG_CODE ($LANG_NAME)." \
+						"Supported GOG languages: en (Deluxe or GOTY), fr, de, es, it (GOTY)." ;;
+				esac
+			fi
 		fi
 	elif [ "$store" = steam ]; then
 		if [ "$game" = fallout3 ]; then
@@ -414,10 +430,6 @@ if [ -n "$DOWNLOAD_MODE" ] && [ -n "$GAME_ARG" ]; then
 fi
 if [ "$DOWNLOAD_MODE" = gog ] && [ "$GAME_ID" = skyrim ]; then
 	die "The Elder Scrolls V: Skyrim (32-bit LE) is only available on Steam (use --download-steam or --download)."
-fi
-if [ "$DOWNLOAD_MODE" = gog ] && [ "$GAME_ID" = oblivion ]; then
-	die "Oblivion is Steam-only in this port for now (use --download-steam or --download)." \
-		"The GOG release (ID $GOG_OBLIVION_ID) is documented for reference but has no precomputed symbol map yet."
 fi
 if [ "$DOWNLOAD_MODE" = gog ] && [ -n "$GAME_ID" ]; then
 	validate_download_language gog "$GAME_ID"
@@ -677,6 +689,11 @@ scan_gog_installers_in_dir() {
 	if [ -z "$GAME_ID" ] || [ "$GAME_ID" = fnv ]; then
 		for f in "$dir"/setup_fallout_new_vegas_*.exe; do
 			[ -f "$f" ] && add_match fnv gog_installer "$f"
+		done
+	fi
+	if [ -z "$GAME_ID" ] || [ "$GAME_ID" = oblivion ]; then
+		for f in "$dir"/setup_the_elder_scrolls_iv_oblivion_*.exe; do
+			[ -f "$f" ] && add_match oblivion gog_installer "$f"
 		done
 	fi
 	shopt -u nullglob nocaseglob
@@ -1108,18 +1125,36 @@ select_gog_download_target() {
 		GOG_DL_GAME="fallout3"
 		GOG_DL_ID="$GOG_FO3_ID"
 		return 0
+	elif [ "$GAME_ID" = oblivion ]; then
+		while true; do
+			printf '\n%sWhich Oblivion GOG edition do you own?%s\n' "$BOLD" "$RESET"
+			printf '  %s1)%s GOTY Edition Deluxe (GOG ID %s — English, all DLC) [default]\n' "$GOLD" "$RESET" "$GOG_OBLIVION_DELUXE_ID"
+			printf '  %s2)%s GOTY Edition (GOG ID %s — en/fr/de/es/it)\n' "$GOLD" "$RESET" "$GOG_OBLIVION_GOTY_ID"
+			printf '  Select [1-2] (or q to quit): '
+			read -r choice || die "Aborted."
+			case "$choice" in
+				""|1) GOG_DL_GAME="oblivion"; GOG_DL_ID="$GOG_OBLIVION_DELUXE_ID"; return 0 ;;
+				2)    GOG_DL_GAME="oblivion"; GOG_DL_ID="$GOG_OBLIVION_GOTY_ID"; return 0 ;;
+				[qQ]|[qQ][uU][iI][tT]) die "GOG download aborted." ;;
+				*) warn "Please enter 1 or 2 (or q to quit)." ;;
+			esac
+		done
 	else
 		while true; do
 			printf '\n%sWhich GOG game do you own and want to download?%s\n' "$BOLD" "$RESET"
 			printf '  %s1)%s Fallout: New Vegas Ultimate Edition (GOG ID %s)\n' "$GOLD" "$RESET" "$GOG_FNV_ID"
 			printf '  %s2)%s Fallout 3: Game of the Year Edition (GOG ID %s)\n' "$GOLD" "$RESET" "$GOG_FO3_ID"
-			printf '  Select [1-2] (or q to quit): '
+			printf '  %s3)%s Oblivion GOTY Edition Deluxe (GOG ID %s — English, all DLC)\n' "$GOLD" "$RESET" "$GOG_OBLIVION_DELUXE_ID"
+			printf '  %s4)%s Oblivion GOTY Edition (GOG ID %s — localized)\n' "$GOLD" "$RESET" "$GOG_OBLIVION_GOTY_ID"
+			printf '  Select [1-4] (or q to quit): '
 			read -r choice || die "Aborted."
 			case "$choice" in
 				1) GOG_DL_GAME="fnv"; GOG_DL_ID="$GOG_FNV_ID"; return 0 ;;
 				2) GOG_DL_GAME="fallout3"; GOG_DL_ID="$GOG_FO3_ID"; return 0 ;;
+				3) GOG_DL_GAME="oblivion"; GOG_DL_ID="$GOG_OBLIVION_DELUXE_ID"; return 0 ;;
+				4) GOG_DL_GAME="oblivion"; GOG_DL_ID="$GOG_OBLIVION_GOTY_ID"; return 0 ;;
 				[qQ]|[qQ][uU][iI][tT]) die "GOG download aborted." ;;
-				*) warn "Please enter 1 or 2 (or q to quit)." ;;
+				*) warn "Please enter 1, 2, 3, or 4 (or q to quit)." ;;
 			esac
 		done
 	fi
@@ -1269,6 +1304,8 @@ find_gogdl_game_dir() {
 	local game="$1" base="$2" d exe esm
 	if [ "$game" = fallout3 ]; then
 		exe="Fallout3.exe"; esm="Data/Fallout3.esm"
+	elif [ "$game" = oblivion ]; then
+		exe="Oblivion.exe"; esm="Data/Oblivion.esm"
 	else
 		exe="FalloutNV.exe"; esm="Data/FalloutNV.esm"
 	fi
@@ -1288,7 +1325,7 @@ find_gogdl_game_dir() {
 
 download_game_via_gogdl() {
 	select_gog_download_target
-	validate_download_language gog "$GOG_DL_GAME"
+	validate_download_language gog "$GOG_DL_GAME" "$GOG_DL_ID"
 	ensure_gogdl
 	authenticate_gog_isolated
 
@@ -1347,7 +1384,7 @@ download_game_via_gogdl() {
 					;;
 				[cC])
 					select_gog_download_target
-					validate_download_language gog "$GOG_DL_GAME"
+					validate_download_language gog "$GOG_DL_GAME" "$GOG_DL_ID"
 					break
 					;;
 				[qQ]|[qQ][uU][iI][tT])
@@ -1362,7 +1399,7 @@ download_game_via_gogdl() {
 }
 
 download_game_interactive() {
-	if [ "$GAME_ID" = skyrim ] || [ "$GAME_ID" = oblivion ]; then
+	if [ "$GAME_ID" = skyrim ]; then
 		download_game_via_steamcmd
 		return
 	fi
@@ -1375,7 +1412,7 @@ download_game_interactive() {
 		else
 			printf '\n%sWhich store would you like to download from?%s\n' "$BOLD" "$RESET"
 			printf '  %s1)%s Steam (Fallout 3, Fallout: New Vegas, Skyrim, or Oblivion — via steamcmd)\n' "$GOLD" "$RESET"
-			printf '  %s2)%s GOG (Fallout 3 GOTY or Fallout: New Vegas — via gogdl)\n' "$GOLD" "$RESET"
+			printf '  %s2)%s GOG (Fallout 3 GOTY, Fallout: New Vegas, or Oblivion — via gogdl)\n' "$GOLD" "$RESET"
 		fi
 		printf '  %s3)%s Lossless Scaling via Steam (optional LSFG 3.1, AppID 993090)\n' "$GOLD" "$RESET"
 		printf '  %s4)%s Quit\n' "$GOLD" "$RESET"
@@ -1506,12 +1543,21 @@ else
 			"$HOME/Documents/Oblivion"
 		)
 		shopt -s nullglob
-		for steam_dl in "$CACHE_ROOT/steam-download/22330" "$CACHE_ROOT/steam-download/22330-"*; do
+		for steam_dl in "$CACHE_ROOT/steam-download/22330" "$CACHE_ROOT/steam-download/22330-"* \
+		                "$CACHE_ROOT/steam-download/900883" "$CACHE_ROOT/steam-download/900883-"*; do
 			[ -f "$steam_dl/.steamcmd-complete" ] && CANDIDATES+=("$steam_dl")
+		done
+		for gog_dl in "$CACHE_ROOT/gog-download/$GOG_OBLIVION_DELUXE_ID" "$CACHE_ROOT/gog-download/$GOG_OBLIVION_DELUXE_ID-"* \
+		              "$CACHE_ROOT/gog-download/$GOG_OBLIVION_GOTY_ID" "$CACHE_ROOT/gog-download/$GOG_OBLIVION_GOTY_ID-"*; do
+			if [ -f "$gog_dl/.gogdl-complete" ]; then
+				CANDIDATES+=("$gog_dl" "$gog_dl"/*)
+			fi
 		done
 		CANDIDATES+=(
 			"$HOME"/Downloads/depots/22330/*
 			"$HOME"/depots/22330/*
+			"$HOME"/Downloads/oblivion-gog-*
+			"$HOME"/Downloads/Oblivion-gog-*
 		)
 		shopt -u nullglob
 	fi
@@ -1710,8 +1756,13 @@ if [ "$MATCH_KIND" = gog_installer ]; then
 			ASSET_SRC="$cand"
 			break
 		fi
+		if { [ "$GAME_ID" = auto ] || [ "$GAME_ID" = oblivion ]; } && [ -f "$cand/Oblivion.exe" ] && [ -f "$cand/Data/Oblivion.esm" ]; then
+			GAME_ID="oblivion"
+			ASSET_SRC="$cand"
+			break
+		fi
 	done
-	[ -n "$ASSET_SRC" ] || die "Extracted GOG installer did not contain Fallout3.exe or FalloutNV.exe + Data/."
+	[ -n "$ASSET_SRC" ] || die "Extracted GOG installer did not contain Fallout3.exe, FalloutNV.exe, or Oblivion.exe + Data/."
 	SOURCE_IS_TMP_EXTRACT=yes
 fi
 
@@ -1910,7 +1961,9 @@ elif [ "$GAME_ID" = skyrim ]; then
 		warn "$GAME_EXE_NAME SHA-256 differs from supported Skyrim 1.9.32.0.8 build ($ACTUAL_SHA)"
 	fi
 elif [ "$GAME_ID" = oblivion ]; then
-	if [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ] && [ "$HAS_BIND" = no ]; then
+	if [ "$ACTUAL_SHA" = "$OBLIVION_GOG_EXE_SHA256" ] && [ "$HAS_BIND" = no ]; then
+		ok "Verified DRM-free GOG Oblivion.exe (SHA-256 matches precomputed GOG symbols)"
+	elif [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ] && [ "$HAS_BIND" = no ]; then
 		ok "Verified unpacked Steam Oblivion.exe (SHA-256 matches precomputed Steam symbols)"
 	elif [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_OG_EXE_SHA256" ] || [ "$HAS_BIND" = yes ]; then
 		if [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_OG_EXE_SHA256" ]; then
@@ -2075,7 +2128,9 @@ else
 	mkdir -p "$GHIDRA_PROJ" "$GHIDRA_CONFIG" "$PASS_OUT"
 	SYM_DIR=""
 	if [ "$GAME_ID" = oblivion ]; then
-		if [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ]; then
+		if [ "$ACTUAL_SHA" = "$OBLIVION_GOG_EXE_SHA256" ]; then
+			SYM_DIR="$SCRIPT_DIR/symbols/oblivion-gog"
+		elif [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ]; then
 			SYM_DIR="$SCRIPT_DIR/symbols/oblivion-steam"
 		fi
 	elif [ "$GAME_ID" = fallout3 ]; then
