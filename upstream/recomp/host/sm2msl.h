@@ -17,6 +17,8 @@ typedef struct {
     int writes_depth, uses_relative, max_const;
     int n_color_out;             // ps: highest oC# + 1
     uint32_t depth_mask_in;      // INPUT to sm_translate: samplers bound to depth textures (hardware PCF)
+    uint32_t raw_depth_mask_in;  // INPUT to sm_translate: samplers bound to raw-depth textures (INTZ/DF24/DF16)
+    uint8_t  clip_planes_in;     // INPUT to sm_translate: VS D3DRS_CLIPPLANEENABLE bitmask (bits 0..5)
 } SMInfo;
 
 // Translate `tokens` (ending with 0x0000FFFF). `extra_out` (VS only) lists interpolant keys the

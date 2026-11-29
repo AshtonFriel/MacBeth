@@ -194,6 +194,8 @@ typedef struct {
     int uses_addr, uses_loop_aL, writes_depth, ncolor;
     uint16_t io[24]; int nio;
     uint32_t depth_mask;
+    uint32_t raw_depth_mask;
+    uint8_t  clip_planes;
     int labels[64];                        // instruction index of label l#
 } Ctx;
 
@@ -328,13 +330,16 @@ static void emit_tex(Ctx *c, const Insn *x) {
     int dim = c->samp_dim[s] ? c->samp_dim[s] : 2;
     c->samplers |= 1u << s;
     int depth = (c->depth_mask >> s) & 1;
-    const char *crd = dim == 2 ? "xy" : "xyz";
+    int raw_depth = (c->raw_depth_mask >> s) & 1;
 #ifdef FNV_GAME_SKYRIM
-    if (depth) {
+    if (depth) raw_depth = 1;
+#endif
+    const char *crd = dim == 2 ? "xy" : "xyz";
+    if (raw_depth) {
         if (x->op == OP_TEX && (x->ctrl & 1)) {
             snprintf(res, sizeof res, "float4(t%d.sample(s%d, (%s).xy / ((%s).w != 0.0f ? (%s).w : 1.0f)))", s, s, co, co, co);
         } else if (x->op == OP_TEX && (x->ctrl & 2)) {
-            snprintf(res, sizeof res, "float4(t%d.sample(s%d, (%s).xy, bias((%s).w)))", s, s, co, co);
+            snprintf(res, sizeof res, "float4(t%d.sample(s%d, (%s).xy))", s, s, co);
         } else if (x->op == OP_TEXLDL) {
             snprintf(res, sizeof res, "float4(t%d.sample(s%d, (%s).xy, level((%s).w)))", s, s, co, co);
         } else if (x->op == OP_TEXLDD) {
@@ -343,10 +348,24 @@ static void emit_tex(Ctx *c, const Insn *x) {
         } else {
             snprintf(res, sizeof res, "float4(t%d.sample(s%d, (%s).xy))", s, s, co);
         }
+    } else if (depth) {
+        if (x->op == OP_TEX && (x->ctrl & 1)) {          // texldp: projective
+            snprintf(res, sizeof res, "float4(t%d.sample_compare(sc%d, (%s).xy / (%s).w, saturate((%s).z / (%s).w)))", s, s, co, co, co, co);
+        } else if (x->op == OP_TEXLDL) {
+            snprintf(res, sizeof res, "float4(t%d.sample_compare(sc%d, (%s).xy, saturate((%s).z), level(0)))", s, s, co, co);
+        } else {
+            snprintf(res, sizeof res, "float4(t%d.sample_compare(sc%d, (%s).xy, saturate((%s).z)))", s, s, co, co);
+        }
     } else if (x->op == OP_TEX && (x->ctrl & 1)) {          // texldp: projective
-        snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s / (%s).w)", s, s, co, crd, co);
+        if (c->is_ps)
+            snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s / (%s).w, bias(sys.lod_bias[%d][%d]))", s, s, co, crd, co, s / 4, s % 4);
+        else
+            snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s / (%s).w)", s, s, co, crd, co);
     } else if (x->op == OP_TEX && (x->ctrl & 2)) {   // texldb: bias in .w
-        snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s, bias((%s).w))", s, s, co, crd, co);
+        if (c->is_ps)
+            snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s, bias((%s).w + sys.lod_bias[%d][%d]))", s, s, co, crd, co, s / 4, s % 4);
+        else
+            snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s, bias((%s).w))", s, s, co, crd, co);
     } else if (x->op == OP_TEXLDL) {
         snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s, level((%s).w))", s, s, co, crd, co);
     } else if (x->op == OP_TEXLDD) {
@@ -354,26 +373,11 @@ static void emit_tex(Ctx *c, const Insn *x) {
         snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s, %s((%s).%s, (%s).%s))", s, s, co, crd,
                  dim == 3 ? "gradientcube" : dim == 4 ? "gradient3d" : "gradient2d", dx, crd, dy, crd);
     } else {
-        snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s)", s, s, co, crd);
+        if (c->is_ps)
+            snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s, bias(sys.lod_bias[%d][%d]))", s, s, co, crd, s / 4, s % 4);
+        else
+            snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s)", s, s, co, crd);
     }
-#else
-    if (x->op == OP_TEX && (x->ctrl & 1)) {          // texldp: projective
-        if (depth) snprintf(res, sizeof res, "float4(t%d.sample_compare(sc%d, (%s).xy / (%s).w, (%s).z / (%s).w))", s, s, co, co, co, co);
-        else snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s / (%s).w)", s, s, co, crd, co);
-    } else if (x->op == OP_TEX && (x->ctrl & 2)) {   // texldb: bias in .w
-        snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s, bias((%s).w))", s, s, co, crd, co);
-    } else if (x->op == OP_TEXLDL) {
-        if (depth) snprintf(res, sizeof res, "float4(t%d.sample_compare(sc%d, (%s).xy, (%s).z, level(0)))", s, s, co, co);
-        else snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s, level((%s).w))", s, s, co, crd, co);
-    } else if (x->op == OP_TEXLDD) {
-        src_expr(c, dx, sizeof dx, &x->src[2]); src_expr(c, dy, sizeof dy, &x->src[3]);
-        snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s, %s((%s).%s, (%s).%s))", s, s, co, crd,
-                 dim == 3 ? "gradientcube" : dim == 4 ? "gradient3d" : "gradient2d", dx, crd, dy, crd);
-    } else {
-        if (depth) snprintf(res, sizeof res, "float4(t%d.sample_compare(sc%d, (%s).xy, (%s).z))", s, s, co, co);
-        else snprintf(res, sizeof res, "t%d.sample(s%d, (%s).%s)", s, s, co, crd);
-    }
-#endif
     if (!c->is_ps && x->op != OP_TEXLDL) fail(c->o, "vertex texture fetch without lod");
     write_dst(c, &x->dst, res);
 }
@@ -576,8 +580,8 @@ static const char *PRELUDE =
     "static inline float4 d3d_nrm(float4 s) { float l = dot(s.xyz, s.xyz); return l > 0.0 ? s * rsqrt(l) : float4(0.0); }\n"
     "static inline float4 d3d_expp(float x) { float f = floor(x); return float4(exp2(f), x - f, exp2(x), 1.0); }\n"
     "static inline float4 d3d_logp(float x) { float a = abs(x); if (a == 0.0) return float4(-INFINITY, 1.0, -INFINITY, 1.0); int e; float m = frexp(a, e); return float4(float(e - 1), m * 2.0, log2(a), 1.0); }\n"
-    "struct VSys { float4 halfpixel; };\n"
-    "struct PSys { uint alpha_func; float alpha_ref; uint fog_mode; uint fog_enable; float4 fog_color; float4 fog_params; uint fog_table; uint pad0, pad1, pad2; };\n";
+    "struct VSys { float4 halfpixel; float4 clip_planes[6]; };\n"
+    "struct PSys { uint alpha_func; float alpha_ref; uint fog_mode; uint fog_enable; float4 fog_color; float4 fog_params; uint fog_table; uint pad0, pad1, pad2; float4 lod_bias[4]; };\n";
 
 static void emit_const_helpers(Ctx *c) {
     // float constants: def'd registers are compile-time values, the rest come from the buffer
@@ -631,7 +635,11 @@ char *sm_translate(const uint32_t *tok, size_t n, SMInfo *info, const uint16_t *
     o.buf[0] = 0;
     Ctx c; memset(&c, 0, sizeof c);
     if (!run(&c, tok, n, &o)) { free(c.ins); free(o.buf); return NULL; }
-    if (info) c.depth_mask = info->depth_mask_in;
+    if (info) {
+        c.depth_mask = info->depth_mask_in;
+        c.raw_depth_mask = info->raw_depth_mask_in;
+        c.clip_planes = info->clip_planes_in & 0x3fu;
+    }
     if (!c.is_ps) for (int i = 0; i < n_extra; i++) add_io(&c, extra_out[i] >> 4, extra_out[i] & 15);
 
     emit(&o, "%s", PRELUDE);
@@ -650,12 +658,15 @@ char *sm_translate(const uint32_t *tok, size_t n, SMInfo *info, const uint16_t *
             for (int i = 0; i < c.nins; i++) if ((c.ins[i].op == OP_TEX || c.ins[i].op == OP_TEXLDL || c.ins[i].op == OP_TEXLDD) && c.ins[i].src[1].num == s) used = 1;
             if (!used) continue;
             int dim = c.samp_dim[s] ? c.samp_dim[s] : 2;
-            if ((c.depth_mask >> s) & 1)
+            int is_depth = (c.depth_mask >> s) & 1;
+            int is_raw_depth = (c.raw_depth_mask >> s) & 1;
 #ifdef FNV_GAME_SKYRIM
-                emit(&o, ",\n  depth2d<float> t%d [[texture(%d)]], sampler s%d [[sampler(%d)]]", s, s, s, s);
-#else
-                emit(&o, ",\n  depth2d<float> t%d [[texture(%d)]], sampler s%d [[sampler(%d)]], sampler sc%d [[sampler(%d)]]", s, s, s, s, s, s + 16);
+            if (is_depth) is_raw_depth = 1;
 #endif
+            if (is_raw_depth)
+                emit(&o, ",\n  depth2d<float> t%d [[texture(%d)]], sampler s%d [[sampler(%d)]]", s, s, s, s);
+            else if (is_depth)
+                emit(&o, ",\n  depth2d<float> t%d [[texture(%d)]], sampler s%d [[sampler(%d)]], sampler sc%d [[sampler(%d)]]", s, s, s, s, s, s + 16);
             else
                 emit(&o, ",\n  %s<float> t%d [[texture(%d)]], sampler s%d [[sampler(%d)]]", dim == 3 ? "texturecube" : dim == 4 ? "texture3d" : "texture2d", s, s, s, s);
         }
@@ -687,6 +698,7 @@ char *sm_translate(const uint32_t *tok, size_t n, SMInfo *info, const uint16_t *
         for (int i = 0; i < 16; i++) if (c.vin_usage[i] >= 0) emit(&o, "  float4 v%d [[attribute(%d)]];\n", i, i);
         emit(&o, "};\nstruct VOut {\n  float4 pos [[position]];\n");
         for (int i = 0; i < c.nio; i++) { char s[16]; sem_name(s, sizeof s, c.io[i] >> 4, c.io[i] & 15); emit(&o, "  float4 %s [[user(%s)]];\n", s, s); }
+        if (c.clip_planes) emit(&o, "  float clip_dist [[clip_distance]] [6];\n");
         emit(&o, "  float psize [[point_size]];\n};\n");
         emit(&o, "vertex VOut vmain(VIn vin [[stage_in]], constant float4 *cf [[buffer(20)]], constant int4 *ci [[buffer(21)]],\n"
                  "  constant uint *cb [[buffer(22)]], constant VSys &sys [[buffer(23)]]");
@@ -705,7 +717,20 @@ char *sm_translate(const uint32_t *tok, size_t n, SMInfo *info, const uint16_t *
         for (int i = 0; i < (c.max_temp > 32 ? 32 : c.max_temp); i++) emit(&o, "  float4 r%d = float4(0.0);\n", i);
         emit(&o, "  int4 a0 = int4(0); int aL = 0; bool4 p0 = false; (void)a0; (void)aL; (void)p0;\n");
         emit_body(&c, 0, c.nins, 0);
+        if (c.major < 3) {
+            emit(&o, "  vout.S%d_0 = saturate(vout.S%d_0);\n  vout.S%d_1 = saturate(vout.S%d_1);\n",
+                 SEM_COLOR, SEM_COLOR, SEM_COLOR, SEM_COLOR);
+        }
+        if (c.clip_planes) {
+            for (int i = 0; i < 6; i++) {
+                if ((c.clip_planes >> i) & 1)
+                    emit(&o, "  vout.clip_dist[%d] = dot(vout.pos, sys.clip_planes[%d]);\n", i, i);
+                else
+                    emit(&o, "  vout.clip_dist[%d] = 1.0f;\n", i);
+            }
+        }
         emit(&o, "  vout.pos.xy += sys.halfpixel.xy * vout.pos.w;     // D3D9 pixel centres\n");
+        emit(&o, "  vout.pos.z += (vout.pos.w != 0.0f) ? (sys.halfpixel.z * vout.pos.w) : sys.halfpixel.z;\n");
         emit(&o, "  vout.psize = vout_psize;\n  return vout;\n}\n");
     }
     if (info) fill_info(&c, info);

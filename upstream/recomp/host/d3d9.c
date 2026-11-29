@@ -596,10 +596,60 @@ static void Dev_GetDisplayMode(CPU *c) { uint32_t m = ARG(c, 2); P32(m, g_d3d.wi
 static void Dev_GetCreationParameters(CPU *c) { uint32_t p = ARG(c, 1); P32(p, 0); P32(p + 4, 1); P32(p + 8, g_d3d.hwnd); P32(p + 12, 0x40); RET(c, 0, 2); }
 static void Dev_GetSwapChain(CPU *c) { addref(g_d3d.swapchain); P32(ARG(c, 2), g_d3d.swapchain); RET(c, 0, 3); }
 static void Dev_GetNumberOfSwapChains(CPU *c) { RET(c, 1, 1); }
+static void d3d_init_defaults(int has_auto_ds) {
+    memset(g_d3d.rs, 0, sizeof(g_d3d.rs));
+    memset(g_d3d.ss, 0, sizeof(g_d3d.ss));
+    memset(g_d3d.clip_planes, 0, sizeof(g_d3d.clip_planes));
+    g_d3d.rs[7] = has_auto_ds ? 1 : 0;   // D3DRS_ZENABLE
+    g_d3d.rs[8] = 3;                     // D3DRS_FILLMODE = SOLID
+    g_d3d.rs[9] = 2;                     // D3DRS_SHADEMODE = GOURAUD
+    g_d3d.rs[14] = 1;                    // D3DRS_ZWRITEENABLE
+    g_d3d.rs[15] = 0;                    // D3DRS_ALPHATESTENABLE
+    g_d3d.rs[19] = 2;                    // D3DRS_SRCBLEND = ONE
+    g_d3d.rs[20] = 1;                    // D3DRS_DESTBLEND = ZERO
+    g_d3d.rs[22] = 3;                    // D3DRS_CULLMODE = CCW
+    g_d3d.rs[23] = 4;                    // D3DRS_ZFUNC = LESSEQUAL
+    g_d3d.rs[24] = 0;                    // D3DRS_ALPHAREF
+    g_d3d.rs[25] = 8;                    // D3DRS_ALPHAFUNC = ALWAYS
+    g_d3d.rs[27] = 0;                    // D3DRS_ALPHABLENDENABLE
+    g_d3d.rs[52] = 0;                    // D3DRS_STENCILENABLE
+    g_d3d.rs[53] = 1; g_d3d.rs[54] = 1; g_d3d.rs[55] = 1; // STENCILFAIL/ZFAIL/PASS = KEEP
+    g_d3d.rs[56] = 8;                    // D3DRS_STENCILFUNC = ALWAYS
+    g_d3d.rs[57] = 0;                    // D3DRS_STENCILREF
+    g_d3d.rs[58] = 0xFFFFFFFFu;          // D3DRS_STENCILMASK
+    g_d3d.rs[59] = 0xFFFFFFFFu;          // D3DRS_STENCILWRITEMASK
+    g_d3d.rs[136] = 1;                   // D3DRS_CLIPPING
+    g_d3d.rs[152] = 0;                   // D3DRS_CLIPPLANEENABLE
+    g_d3d.rs[168] = 0xFu;                // D3DRS_COLORWRITEENABLE
+    g_d3d.rs[171] = 1;                   // D3DRS_BLENDOP = ADD
+    g_d3d.rs[174] = 0;                   // D3DRS_SCISSORTESTENABLE
+    g_d3d.rs[185] = 0;                   // D3DRS_TWOSIDEDSTENCILMODE
+    g_d3d.rs[186] = 1; g_d3d.rs[187] = 1; g_d3d.rs[188] = 1; // CCW_STENCILFAIL/ZFAIL/PASS = KEEP
+    g_d3d.rs[189] = 8;                   // D3DRS_CCW_STENCILFUNC = ALWAYS
+    g_d3d.rs[190] = 0xFu; g_d3d.rs[191] = 0xFu; g_d3d.rs[192] = 0xFu; // COLORWRITEENABLE1..3
+    g_d3d.rs[193] = 0xFFFFFFFFu;         // D3DRS_BLENDFACTOR
+    g_d3d.rs[194] = 0;                   // D3DRS_SRGBWRITEENABLE
+    g_d3d.rs[206] = 0;                   // D3DRS_SEPARATEALPHABLENDENABLE
+    g_d3d.rs[207] = 2;                   // D3DRS_SRCBLENDALPHA = ONE
+    g_d3d.rs[208] = 1;                   // D3DRS_DESTBLENDALPHA = ZERO
+    g_d3d.rs[209] = 1;                   // D3DRS_BLENDOPALPHA = ADD
+    for (int s = 0; s < 32; s++) {
+        g_d3d.ss[s][1] = 1; g_d3d.ss[s][2] = 1; g_d3d.ss[s][3] = 1; // ADDRESSU/V/W = WRAP
+        g_d3d.ss[s][4] = 0;              // BORDERCOLOR
+        g_d3d.ss[s][5] = 1; g_d3d.ss[s][6] = 1; // MAGFILTER/MINFILTER = POINT
+        g_d3d.ss[s][7] = 0;              // MIPFILTER = NONE
+        g_d3d.ss[s][8] = 0;              // MIPMAPLODBIAS = 0.0f
+        g_d3d.ss[s][9] = 0;              // MAXMIPLEVEL = 0
+        g_d3d.ss[s][10] = 1;             // MAXANISOTROPY = 1
+        g_d3d.ss[s][11] = 0;             // SRGBTEXTURE = 0
+    }
+}
+
 static void Dev_Reset(CPU *c) {
     uint32_t pp = ARG(c, 1);
     memcpy(g_d3d.pp, MEM + pp, 56);
     if (G32(pp)) g_d3d.width = G32(pp); if (G32(pp + 4)) g_d3d.height = G32(pp + 4);
+    d3d_init_defaults(G32(pp + 36) != 0);
     fnv_display_client(g_d3d.width,g_d3d.height);
     fprintf(stderr, "[d3d9] Reset %ux%u\n", g_d3d.width, g_d3d.height);
     d3d_backend_resize(&g_d3d);
@@ -639,7 +689,13 @@ static void Dev_CreateOffscreenPlainSurface(CPU *c) {
 static void Dev_SetRenderTarget(CPU *c) {
     uint32_t i = ARG(c, 1), s = ARG(c, 2);
     if (i < 4) bind_resource(&g_d3d.rt[i], s);
-    if (i == 0 && s) { g_d3d.viewport[0] = 0; g_d3d.viewport[1] = 0; g_d3d.viewport[2] = G32(OBJ_F(s, S_W)); g_d3d.viewport[3] = G32(OBJ_F(s, S_H)); }
+    if (i == 0 && s) {
+        g_d3d.viewport[0] = 0; g_d3d.viewport[1] = 0;
+        g_d3d.viewport[2] = G32(OBJ_F(s, S_W)); g_d3d.viewport[3] = G32(OBJ_F(s, S_H));
+        float z0 = 0.0f, z1 = 1.0f;
+        memcpy(&g_d3d.viewport[4], &z0, 4);
+        memcpy(&g_d3d.viewport[5], &z1, 4);
+    }
     RET(c, 0, 3);
 }
 static void Dev_GetRenderTarget(CPU *c) { uint32_t i = ARG(c, 1), s = i < 4 ? g_d3d.rt[i] : 0; addref(s); P32(ARG(c, 2), s); RET(c, s ? 0 : D3DERR_NOTAVAILABLE, 3); }
@@ -671,6 +727,16 @@ static void Dev_SetRenderState(CPU *c) {
 static void Dev_GetRenderState(CPU *c) { uint32_t s = ARG(c, 1); P32(ARG(c, 2), s < 256 ? g_d3d.rs[s] : 0); RET(c, 0, 3); }
 static void Dev_CreateStateBlock(CPU *c) { P32(ARG(c, 2), newobj(vt_sb, K_SB, COM_THIS(c), 1)); RET(c, 0, 3); }
 static void Dev_EndStateBlock(CPU *c) { P32(ARG(c, 1), newobj(vt_sb, K_SB, COM_THIS(c), 1)); RET(c, 0, 2); }
+static void Dev_SetClipPlane(CPU *c) {
+    uint32_t idx = ARG(c, 1), p = ARG(c, 2);
+    if (idx < 6 && p) memcpy(g_d3d.clip_planes[idx], MEM + p, 16);
+    RET(c, 0, 3);
+}
+static void Dev_GetClipPlane(CPU *c) {
+    uint32_t idx = ARG(c, 1), p = ARG(c, 2);
+    if (idx < 6 && p) memcpy(MEM + p, g_d3d.clip_planes[idx], 16);
+    RET(c, 0, 3);
+}
 static void Dev_SetClipStatus(CPU *c) { RET(c, 0, 2); }
 static uint32_t texture_stage(uint32_t s) { return s >= 257 ? s - 257 + 16 : s; }
 static void Dev_GetTexture(CPU *c) { uint32_t s = texture_stage(ARG(c, 1)), t = s < 32 ? g_d3d.tex[s] : 0; addref(t); P32(ARG(c, 2), t); RET(c, 0, 3); }
@@ -823,7 +889,8 @@ static const Ov dev_ov[] = {
     {"SetTransform", Dev_SetTransform}, {"GetTransform", Dev_GetTransform},
     {"SetViewport", Dev_SetViewport}, {"GetViewport", Dev_GetViewport},
     {"SetRenderState", Dev_SetRenderState}, {"GetRenderState", Dev_GetRenderState},
-    {"CreateStateBlock", Dev_CreateStateBlock}, {"EndStateBlock", Dev_EndStateBlock}, {"SetClipStatus", Dev_SetClipStatus},
+    {"CreateStateBlock", Dev_CreateStateBlock}, {"EndStateBlock", Dev_EndStateBlock},
+    {"SetClipPlane", Dev_SetClipPlane}, {"GetClipPlane", Dev_GetClipPlane}, {"SetClipStatus", Dev_SetClipStatus},
     {"GetTexture", Dev_GetTexture}, {"SetTexture", Dev_SetTexture},
     {"GetTextureStageState", Dev_GetTextureStageState}, {"SetTextureStageState", Dev_SetTextureStageState},
     {"GetSamplerState", Dev_GetSamplerState}, {"SetSamplerState", Dev_SetSamplerState}, {"ValidateDevice", Dev_ValidateDevice},
@@ -941,6 +1008,7 @@ static void D3D_CreateDevice(CPU *c) {
     // EnableAutoDepthStencil is at +36; +40 is its D3DFORMAT and +44 is Flags. Reading +44 here
     // made Oblivion request a BGRA8 "depth" surface and Metal rejected the pipeline.
     if (G32(pp + 36)) g_d3d.ds = new_surface(dev, g_d3d.width, g_d3d.height, G32(pp + 40), 2, 0, G32(pp + 16), 0, 0, 0);  // auto depth
+    d3d_init_defaults(G32(pp + 36) != 0);
     bind_resource(&g_d3d.rt[0], g_d3d.backbuffer);
     g_d3d.viewport[2] = g_d3d.width; g_d3d.viewport[3] = g_d3d.height; { float one = 1.0f; memcpy(&g_d3d.viewport[5], &one, 4); }
     for (int s = 0; s < 16; s++) g_d3d.stream_freq[s] = 1;

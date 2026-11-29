@@ -24,6 +24,9 @@ void fnv_wait_active(void) {}
 void input_script_tick(uint64_t f) { (void)f; }
 void input_frame_draws(uint64_t n) { (void)n; }
 int input_take_dump_request(void) { return 0; }
+int fnv_lsfg_mode(void) { return 0; }
+id<MTLTexture> fnv_lsfg_encode(id<MTLDevice> d, id<MTLCommandBuffer> c, id<MTLTexture> s) { (void)d; (void)c; (void)s; return nil; }
+void fnv_lsfg_reset(void) {}
 void rt_trap(CPU *c, int kind, uint32_t address) { (void)c; fprintf(stderr, "unexpected trap %d at %#x\n", kind, address); abort(); }
 
 static void check(const char *name, int ok) { printf("%s: %s\n", ok ? "PASS" : "FAIL", name); failures += !ok; }
@@ -50,7 +53,7 @@ static void create_device(void) {
     assert(d3d);
     uint32_t pp = gmalloc(56), out = gmalloc(4); memset(MEM + pp, 0, 56);
     P32(pp, TEST_W); P32(pp + 4, TEST_H); P32(pp + 8, 21); P32(pp + 12, 1);
-    P32(pp + 32, 1); P32(pp + 40, 1); P32(pp + 44, 75); // EnableAutoDepthStencil + D24S8
+    P32(pp + 32, 1); P32(pp + 36, 1); P32(pp + 40, 75); // EnableAutoDepthStencil + D24S8
     HR(d3d, 16, 0, 1, 0, 0, pp, out); device = G32(out); assert(device);
     gfree(pp); gfree(out);
 
@@ -120,6 +123,10 @@ int main(void) { @autoreleasepool {
     check("CreateQuery rejects unsupported query type", COM(device, 118, 1, 0) == 0x8876086Au);
 
     uint32_t qout = gmalloc(4);
+    HR(device, 118, 9, qout); uint32_t q_unissued = G32(qout);
+    check("unissued occlusion query returns UINT32_MAX", poll_query(q_unissued) == UINT32_MAX);
+    COM(q_unissued, 2);
+
     HR(device, 118, 9, qout); uint32_t q_unocc = G32(qout);
     HR(device, 118, 9, qout); uint32_t q_full_occ = G32(qout);
     HR(device, 118, 9, qout); uint32_t q_half_occ = G32(qout);

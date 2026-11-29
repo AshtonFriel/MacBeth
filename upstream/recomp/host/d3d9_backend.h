@@ -8,6 +8,7 @@ typedef struct D3DState {
     uint32_t backbuffer, swapchain, ds, rt[4];
     uint32_t viewport[6];             // x, y, w, h, minZ(f32), maxZ(f32)
     uint32_t scissor[4];
+    float clip_planes[6][4];          // SetClipPlane (index 0..5), enabled by D3DRS_CLIPPLANEENABLE (rs[152])
     float transform[512][16];
     uint32_t rs[256];
     uint32_t tex[32];                 // 0-15 pixel samplers, 16-19 vertex samplers
