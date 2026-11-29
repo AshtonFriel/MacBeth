@@ -1643,7 +1643,7 @@ if [ ${#MATCHES[@]} -eq 0 ]; then
 			esac
 		else
 			printf '  %s1)%s Download from Steam (Fallout 3, Fallout: New Vegas, Skyrim, or Oblivion — via steamcmd)\n' "$GOLD" "$RESET"
-			printf '  %s2)%s Download from GOG (Fallout 3 GOTY or Fallout: New Vegas — via gogdl)\n' "$GOLD" "$RESET"
+			printf '  %s2)%s Download from GOG (Fallout 3 GOTY, Fallout: New Vegas, or Oblivion — via gogdl)\n' "$GOLD" "$RESET"
 			printf '  %s3)%s Enter or drag-and-drop a game folder, executable, or GOG setup_*.exe\n' "$GOLD" "$RESET"
 			printf '  %s4)%s Download Lossless Scaling from Steam (optional LSFG 3.1, AppID 993090)\n' "$GOLD" "$RESET"
 			printf '  %s5)%s Quit\n' "$GOLD" "$RESET"
@@ -1669,7 +1669,7 @@ if [ ${#MATCHES[@]} -eq 0 ]; then
 					download_lossless_via_steamcmd
 					;;
 				5|[qQ]|[qQ][uU][iI][tT])
-					printf '\n  No problem. To use an offline GOG installer, put setup_fallout_*.exe and its .bin parts in ~/Downloads/ and re-run.\n'
+					printf '\n  No problem. To use an offline GOG installer, put setup_fallout_*.exe or setup_the_elder_scrolls_iv_oblivion_*.exe and its .bin parts in ~/Downloads/ and re-run.\n'
 					printf '  To download directly from Steam or GOG next time, run ./quick-install.sh --download.\n\n'
 					exit 0
 					;;
