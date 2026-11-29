@@ -11,6 +11,23 @@
 #include "d3d9_backend.h"
 #include "gen/d3d9_methods.h"
 
+__attribute__((weak)) int d3d9_mtld3d_active(void) { return 0; }
+__attribute__((weak)) void d3d9_mtld3d_create9(CPU *c) { (void)c; }
+__attribute__((weak)) void d3d9_mtld3d_create9_ex(CPU *c) { (void)c; }
+__attribute__((weak)) uint32_t d3d9_mtld3d_create_texture(uint32_t dev, int cube, uint32_t w, uint32_t h, uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool) {
+    (void)dev; (void)cube; (void)w; (void)h; (void)levels; (void)usage; (void)fmt; (void)pool; return 0;
+}
+__attribute__((weak)) uint32_t d3d9_mtld3d_texture_level_data(uint32_t tex, uint32_t face, uint32_t level, uint32_t *pitch, uint32_t *size) {
+    (void)tex; (void)face; (void)level; (void)pitch; (void)size; return 0;
+}
+__attribute__((weak)) void d3d9_mtld3d_texture_dirty(uint32_t tex) { (void)tex; }
+__attribute__((weak)) int d3d9_mtld3d_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch, uint32_t w, uint32_t h) {
+    (void)s; (void)src; (void)src_pitch; (void)w; (void)h; return 0;
+}
+__attribute__((weak)) int d3d9_mtld3d_load_surface_from_surface(uint32_t dst, uint32_t drect, uint32_t src, uint32_t srect, uint32_t filter, uint32_t caller) {
+    (void)dst; (void)drect; (void)src; (void)srect; (void)filter; (void)caller; return 0;
+}
+
 #define D3D_OK 0
 #define D3DERR_NOTAVAILABLE 0x8876086Au
 #define D3DERR_INVALIDCALL 0x8876086Cu
@@ -270,6 +287,7 @@ static uint32_t new_texture(uint32_t dev, int kind, uint32_t w, uint32_t h, uint
     return t;
 }
 void d3d9_texture_check(uint32_t t,uint32_t caller,const char *stage){
+    if (d3d9_mtld3d_active()) return;
     const char *why=NULL;uint32_t bad=t,kind=OBJ_KIND(t),w=G32(OBJ_F(t,T_W)),h=G32(OBJ_F(t,T_H));
     uint32_t levels=G32(OBJ_F(t,T_LEVELS)),faces=G32(OBJ_F(t,T_FACES)),arr=G32(OBJ_F(t,T_SURFS)),fmt=G32(OBJ_F(t,T_FMT));
     if(gsize(t)<16+4*T_NF || (kind!=K_TEX&&kind!=K_CUBE)||G32(t)!=(kind==K_CUBE?vt_cube:vt_tex))why="texture-identity";
@@ -1030,20 +1048,27 @@ static const Ov d3d_ov[] = {
 };
 
 static void Direct3DCreate9_(CPU *c) {
+    if (d3d9_mtld3d_active()) { d3d9_mtld3d_create9(c); return; }
     if (!vt_d3d) vt_d3d = VT(IDirect3D9, d3d_ov);
     fprintf(stderr, "[d3d9] Direct3DCreate9(sdk %#x)\n", ARG(c, 0));
     RET(c, newobj(vt_d3d, 0, 0, 0), 1);
 }
+static void Direct3DCreate9Ex_(CPU *c) {
+    if (d3d9_mtld3d_active()) { d3d9_mtld3d_create9_ex(c); return; }
+    RET(c, D3DERR_NOTAVAILABLE, 2);
+}
 static void D3DPERF_SetOptions_(CPU *c) { RET(c, 0, 1); }
 
-const ShimTable d3d9_shims = { (const Shim[]){ {"Direct3DCreate9", Direct3DCreate9_}, {"D3DPERF_SetOptions", D3DPERF_SetOptions_} }, 2 };
+const ShimTable d3d9_shims = { (const Shim[]){ {"Direct3DCreate9", Direct3DCreate9_}, {"Direct3DCreate9Ex", Direct3DCreate9Ex_}, {"D3DPERF_SetOptions", D3DPERF_SetOptions_} }, 3 };
 
 // ---- entry points for d3dx9.c ------------------------------------------------------------------
 uint32_t d3d9_create_texture(uint32_t dev, int cube, uint32_t w, uint32_t h, uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool) {
+    if (d3d9_mtld3d_active()) return d3d9_mtld3d_create_texture(dev, cube, w, h, levels, usage, fmt, pool);
     make_vtables();
     return new_texture(dev, cube ? K_CUBE : K_TEX, w, h, levels, usage, fmt, pool);
 }
 uint32_t d3d9_texture_level_data(uint32_t tex, uint32_t face, uint32_t level, uint32_t *pitch, uint32_t *size) {
+    if (d3d9_mtld3d_active()) return d3d9_mtld3d_texture_level_data(tex, face, level, pitch, size);
     uint32_t s = tex_surf(tex, face, level);
     if (!s) return 0;
     *pitch = G32(OBJ_F(s, S_PITCH));
@@ -1052,11 +1077,13 @@ uint32_t d3d9_texture_level_data(uint32_t tex, uint32_t face, uint32_t level, ui
     return surf_pin(s);                               // unpinned by d3d9_texture_dirty
 }
 void d3d9_texture_dirty(uint32_t tex) {
+    if (d3d9_mtld3d_active()) { d3d9_mtld3d_texture_dirty(tex); return; }
     d3d9_texture_check(tex,0,"dirty-before");
     for (uint32_t f = 0; f < G32(OBJ_F(tex, T_FACES)); f++)
         for (uint32_t l = 0; l < G32(OBJ_F(tex, T_LEVELS)); l++) { surf_unpin(tex_surf(tex, f, l)); d3d_backend_dirty(tex_surf(tex, f, l)); }
 }
 int d3d9_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch, uint32_t w, uint32_t h) {
+    if (d3d9_mtld3d_active()) return d3d9_mtld3d_surface_load(s, src, src_pitch, w, h);
     if (!s || OBJ_KIND(s) != K_SURF || !src) return 0;
     uint32_t dst_w = G32(OBJ_F(s, S_W)), dst_h = G32(OBJ_F(s, S_H)), fmt = G32(OBJ_F(s, S_FMT));
     uint32_t dst_pitch = 0, dst_sz = 0;
@@ -1354,6 +1381,7 @@ static int unpack_cpu_surf_to_rgba(uint32_t src, uint32_t w, uint32_t h, uint8_t
 }
 
 int d3d9_load_surface_from_surface(uint32_t dst, uint32_t drect, uint32_t src, uint32_t srect, uint32_t filter, uint32_t caller) {
+    if (d3d9_mtld3d_active()) return d3d9_mtld3d_load_surface_from_surface(dst, drect, src, srect, filter, caller);
     if (!src || !dst || OBJ_KIND(src) != K_SURF || OBJ_KIND(dst) != K_SURF) return 0;
     if (src == dst) return 1;
     uint32_t sfmt = G32(OBJ_F(src, S_FMT)), dfmt = G32(OBJ_F(dst, S_FMT));

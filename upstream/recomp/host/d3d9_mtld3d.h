@@ -1,0 +1,18 @@
+#pragma once
+#include <stdint.h>
+#include "com.h"
+
+int d3d9_mtld3d_active(void);
+void d3d9_mtld3d_create9(CPU *c);
+void d3d9_mtld3d_create9_ex(CPU *c);
+
+// d3dx9.c helpers routed when FNV_RENDERER=mtld3d
+uint32_t d3d9_mtld3d_create_texture(uint32_t dev, int cube, uint32_t w, uint32_t h,
+                                    uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool);
+uint32_t d3d9_mtld3d_texture_level_data(uint32_t tex, uint32_t face, uint32_t level,
+                                        uint32_t *pitch, uint32_t *size);
+void d3d9_mtld3d_texture_dirty(uint32_t tex);
+int d3d9_mtld3d_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch,
+                             uint32_t w, uint32_t h);
+int d3d9_mtld3d_load_surface_from_surface(uint32_t dst, uint32_t drect, uint32_t src,
+                                          uint32_t srect, uint32_t filter, uint32_t caller);

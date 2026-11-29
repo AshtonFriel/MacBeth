@@ -440,6 +440,7 @@ def main():
     p.add_argument('--no-unicorn', action='store_true', help='disable Unicorn fallback interpreter')
     p.add_argument('--steam-api-dylib', type=Path, help='optional Valve ARM64 libsteam_api.dylib to bundle in Frameworks/')
     p.add_argument('--steam-appid', default=None, help='Steam AppID written to steam_appid.txt when bundling libsteam_api.dylib')
+    p.add_argument('--mtld3d-dylib', type=Path, help='optional native ARM64 mtld3d libd3d9.dylib to bundle as Frameworks/libmtld3d.dylib')
     p.add_argument('--no-call-trace', action='store_true', help='omit per-function diagnostic ring writes')
     p.add_argument('--deployment-target', default=None, help='macOS deployment target (default: host major.0, min 14.0)')
     p.add_argument('--version', default=None, help='positive numeric app build version')
@@ -496,7 +497,7 @@ def main():
     sources = [M / 'FNVApp.m', M / 'FNVGameView.m', M / 'FNVPad.c', M / 'FNVDisplay.c', M / 'FNVLSFG.m', H / 'd3d9_metal.m']
     if probe:
         sources += [M / 'FNVProbe.c', M / 'ProbeRuntime.c']
-        sources += [H / (s + '.c') for s in ['d3d9', 'dinput', 'com', 'gheap', 'input', 'sm2msl']]
+        sources += [H / (s + '.c') for s in ['d3d9', 'd3d9_mtld3d', 'dinput', 'com', 'gheap', 'input', 'sm2msl']]
     else:
         sources += [M / profile['options_src'], M / 'FNVAudioMixer.c', M / 'FNVNativeMedia.m', M / 'FNVNativeVideo.m']
         if args.game == 'skyrim':
@@ -632,12 +633,21 @@ def main():
             libraries.append(str(unicorn / 'lib/libunicorn.a'))
 
         link_flags = ['-Wl,-stack_size,0x4000000', '-Wl,-headerpad_max_install_names']
+        if ffmpeg or (args.mtld3d_dylib and args.mtld3d_dylib.is_file()):
+            link_flags.append('-Wl,-rpath,@executable_path/../Frameworks')
         if ffmpeg:
             libraries += ['-L' + str(ffmpeg / 'lib'), '-lavcodec', '-lswresample', '-lavutil']
-            link_flags.append('-Wl,-rpath,@executable_path/../Frameworks')
         run(base + objects + libraries + [v for f in frameworks for v in ('-framework', f)] + link_flags + ['-o', str(macos_dir / exe_name)])
         if ffmpeg:
             bundle_dylibs(macos_dir / exe_name, contents / 'Frameworks', extra_search_dirs=[ffmpeg / 'lib'])
+        if args.mtld3d_dylib and args.mtld3d_dylib.is_file():
+            frameworks_dir = contents / 'Frameworks'
+            frameworks_dir.mkdir(exist_ok=True)
+            mtld3d_dst = frameworks_dir / 'libmtld3d.dylib'
+            shutil.copy2(args.mtld3d_dylib, mtld3d_dst)
+            os.chmod(mtld3d_dst, 0o755)
+            run_quiet(['install_name_tool', '-id', '@rpath/libmtld3d.dylib', str(mtld3d_dst)])
+            run_quiet(['codesign', '--force', '--sign', '-', str(mtld3d_dst)])
 
         bundle_exe = exe_name
         if codec:

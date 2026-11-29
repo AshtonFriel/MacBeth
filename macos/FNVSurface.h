@@ -5,3 +5,4 @@
 CAMetalLayer *fnv_surface(id<MTLDevice> device, CGSize size);
 void fnv_resize_surface(CGSize size);
 void fnv_wait_active(void);
+void *fnv_host_view(void);

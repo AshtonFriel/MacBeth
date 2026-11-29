@@ -25,6 +25,7 @@
 #include <unistd.h>
 
 static CAMetalLayer *screenLayer;
+static NSView *hostMetalView;
 static CGSize lockedDrawableSize;
 
 extern void fnv_display_configure_scaled(unsigned out_w, unsigned out_h, unsigned scale_pct);
@@ -156,6 +157,24 @@ void fnv_resize_surface(CGSize size) {
         lockedDrawableSize = size;
         screenLayer.drawableSize = size;
     });
+}
+
+void *fnv_host_view(void) {
+    __block void *viewPtr = NULL;
+    onMain(^{
+        if (!hostMetalView) {
+            NSRect r = NSMakeRect(0, 0, 960, 540);
+            NSWindow *w = [[NSWindow alloc] initWithContentRect:r
+                                                      styleMask:NSWindowStyleMaskTitled
+                                                        backing:NSBackingStoreBuffered
+                                                          defer:NO];
+            NSView *v = [[NSView alloc] initWithFrame:r];
+            w.contentView = v;
+            hostMetalView = v;
+        }
+        viewPtr = (__bridge void *)hostMetalView;
+    });
+    return viewPtr;
 }
 
 // Query the physical panel pixel dimensions for the target NSScreen even when
@@ -955,6 +974,7 @@ static NSString *exeHash(NSURL *url) {
     [self.gameContainer addSubview:self.metalView];
     [self.gameContainer layoutGameView];
     self.window.contentView = self.gameContainer;
+    hostMetalView = self.metalView;
     screenLayer = (CAMetalLayer *)self.metalView.layer;
     screenLayer.contentsScale = scale;
 

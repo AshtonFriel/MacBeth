@@ -1,0 +1,83 @@
+# Handoff: Backend D3D9→Metal via `mtld3d` (Etapas 1 e 2)
+
+Data: 2026-11-29 · Branch: `feat/mtld3d-backend` · Status: **Etapas 1 e 2 concluídas e verificadas**
+
+## 1. Resumo da decisão arquitetural
+
+Em vez de rebasear o fork obsoleto `kanapitsas/mtld3d` (`feat/native-host`, 46 commits atrás) ou portar `com32`/`d3d9_bridge.cpp` em C++ do Recomp-Framework (como sugerido inicialmente na [análise comparativa](COMPARATIVE-RECOMP-ANALYSIS-2026-11-29.md)), adotamos um caminho mais direto e de menor manutenção:
+
+- **Base `mtld3d`:** PR #1276 (`athei/mtld3d`, branch `feat/native-d3d`, commit `da3caadedf820f0286e3480a8bf37952f41b3e38`), que já compila `libd3d9.dylib` nativo arm64 exportando `_Direct3DCreate9` e `_Direct3DCreate9Ex` e aceitando um `NSView*` diretamente em `hDeviceWindow`/`hFocusWindow`.
+- **Delta mínimo no `mtld3d`:** apenas 2 patches exportados em `patches/mtld3d/`.
+- **Ponte 32↔64-bit pura em C:** `upstream/recomp/host/d3d9_mtld3d.c` sobre o nosso `com.h`/`gheap.c`/`shims.h` existente, ativada por opt-in via `FNV_RENDERER=mtld3d` (o backend `legacy` continua sendo o padrão).
+- **Zero acoplamento com áudio (`SwARc`) e sem present hook ainda:** LSFG, SMAA/FXAA e gravação ficam no `legacy` até a Etapa 4.
+
+---
+
+## 2. O que foi implementado
+
+### 2.1 Patches no `mtld3d` (branch local `feat/native-d3d-port` em `/Users/pedro/git/mtld3d`)
+Exportados em `patches/mtld3d/`:
+- `patches/mtld3d/0001-config-add-shaderCache.dir-to-relocate-disk-shader-c.patch`: adiciona a chave `shaderCache.dir` ao `MTLD3D_CONFIG` (`windows/core/src/config.rs`, `windows/core/src/encoder_config.rs`, `windows/d3d9/src/encoder.rs`) para manter o cache de shaders fora do `.app`.
+- `patches/mtld3d/0002-metal-guard-setMathMode-for-macOS-14-Sonoma-compatib.patch`: protege `MTLCompileOptions::setMathMode:` com `respondsToSelector:` nos 6 call sites de produção (`unix/unix/src/metal/shader.rs` e shaders auxiliares) para compatibilidade com macOS 14 Sonoma.
+- `patches/mtld3d/README.md`: instruções exatas de build (`make WINE_SDK=/tmp native-d3d` e `make WINE_SDK=/tmp test-native-d3d`).
+
+### 2.2 Exposição do `NSView*` hospedeiro
+- `macos/FNVSurface.h`: declara `void *fnv_host_view(void);`.
+- `macos/FNVApp.m`: guarda `hostMetalView = self.metalView;` e implementa `fnv_host_view(void)` (com fallback offscreen em `NSWindow`+`NSView` ocultos na main thread para execuções headless). Isso preserva nossa janela borderless e compatibilidade com notch.
+
+### 2.3 Ponte COM 32-bit guest ↔ 64-bit nativo `mtld3d`
+- `upstream/recomp/host/d3d9_mtld3d.h` e `upstream/recomp/host/d3d9_mtld3d.c`:
+  - `dlopen` preguiçoso: `FNV_MTLD3D_DYLIB` → `@executable_path/../Frameworks/libmtld3d.dylib` → `@rpath/libmtld3d.dylib`.
+  - Configuração automática de `MTLD3D_CONFIG`:
+    - `adapter.spoof=amd` para Skyrim (`FNV_GAME_SKYRIM`), `nvidia` para FO3/FNV/Oblivion;
+    - `shaderCache.dir` (via `FNV_MTLD3D_CACHE_DIR` ou `~/Library/Caches/...`);
+    - `log.dir` (via `FNV_MTLD3D_LOG_DIR` ou `~/Library/Logs/...`);
+    - `color.hdr.enable=false`, limites de memória (`vbibRetentionCapMb`, `vramBudgetCapMb`, `pageboxPoolCapMb`), `present.maxFps` e `debug.presentOccluded`.
+  - Tabela de proxies COM (`Wrap`) + tabela de GUIDs + despachante genérico orientado a assinaturas (400 thunks estáticos).
+  - Handlers manuais para diferenças de ABI/layout 32↔64-bit:
+    - `IUnknown` (`QueryInterface`, `AddRef`, `Release`);
+    - `GetAdapterIdentifier` (1104B host → 1100B guest);
+    - `CreateDevice`/`Ex`, `Reset`/`Ex`, `CreateAdditionalSwapChain`, `GetPresentParameters` (`D3DPRESENT_PARAMETERS` 56B↔64B, forçando `Windowed=1`, `FullScreen_RefreshRateInHz=0`, `hDeviceWindow=fnv_host_view()` e default `SwapEffect=1` para callers sintéticos como `FNVProbe`);
+    - `GetCreationParameters` (24B host → 16B guest);
+    - `Clear`, `SetNPatchMode`, `GetNPatchMode` (ABI `float` ARM64);
+    - `Present`/`Ex`/`SwapChain::Present` (com hooks `input_script_tick` e `fnv_wait_active`);
+    - `Lock`/`Unlock`, `LockRect`/`UnlockRect`, `LockBox`/`UnlockBox` com staging transiente em memória guest;
+    - Delegação dos 5 helpers usados por `d3dx9.c` (`d3d9_mtld3d_create_texture`, `d3d9_mtld3d_texture_level_data`, `d3d9_mtld3d_texture_dirty`, `d3d9_mtld3d_surface_load`, `d3d9_mtld3d_load_surface_from_surface`).
+
+### 2.4 Integração em `d3d9.c` e `tools/build.py`
+- `upstream/recomp/host/d3d9.c`:
+  - Stubs `__attribute__((weak))` para `d3d9_mtld3d_*` (permite que testes C standalone que compilam apenas `d3d9.c` continuem linkando sem alterações).
+  - Despacho em `Direct3DCreate9_` e adição de `Direct3DCreate9Ex_` (mantendo `"Direct3DCreate9"` no índice 0 de `d3d9_shims`, como esperado por `FNVProbe.c`).
+  - Delegação dos 5 helpers do `d3dx9.c` e retorno antecipado em `d3d9_texture_check` quando `d3d9_mtld3d_active()` é verdadeiro.
+- `tools/build.py`:
+  - Adicionado `d3d9_mtld3d` aos fontes do target `probe`.
+  - Nova flag `--mtld3d-dylib <path>`: copia para `Contents/Frameworks/libmtld3d.dylib`, aplica `chmod 0o755`, `install_name_tool -id @rpath/libmtld3d.dylib`, `-Wl,-rpath,@executable_path/../Frameworks` e `codesign --force --sign -`.
+
+### 2.5 Teste end-to-end da ponte
+- `tests/mtld3d_bridge_test.m` e `tests/mtld3d_bridge_test.py`: exercita `Direct3DCreate9`, `GetAdapterIdentifier`, `GetDeviceCaps`, `CreateDevice` (com `Windowed=FALSE` reescrito para `TRUE`), `CreateTexture` + `LockRect` + `UnlockRect`, `CreateVertexBuffer` + `Lock` + `Unlock`, `Clear`, `Present` e `Release`.
+
+---
+
+## 3. Verificações executadas
+
+| Verificação | Resultado |
+|---|---|
+| `make -C /Users/pedro/git/mtld3d WINE_SDK=/tmp native-d3d && test-native-d3d` | **PASS** (53/53 testes, 0 falhas; `_Direct3DCreate9` e `_Direct3DCreate9Ex` exportados) |
+| `python3 tools/build.py host-check --game {fnv,fallout3,skyrim,oblivion}` | **PASS** nos 4 jogos |
+| `python3 tests/mtld3d_bridge_test.py` | **PASS** (todos os passos COM 32↔64-bit) |
+| `bash tests/run.sh` | **PASS** |
+| `python3 tests/occlusion_query_test.py` | **PASS** |
+| `python3 tests/d3d9_graphics_fixes_test.py` | **PASS** |
+| `python3 tests/texture_lifetime_test.py` | **PASS** |
+| `python3 tests/texture_copy_test.py` | **PASS** |
+| `FNVProbe.app` (`--mtld3d-dylib`, `codesign --verify --deep --strict`) em `FNV_RENDERER=legacy` e `FNV_RENDERER=mtld3d` | **PASS** (carregou `@executable_path/../Frameworks/libmtld3d.dylib`, renderizou 960×540, logs/cache fora do `.app`) |
+
+> **Nota sobre testes pré-existentes na `main`:** `tests/movie_draw_test.py` (`_fnv_lsfg_mode`) e `tests/texture_residency_test.py` (`_host_path`) falham no link por stubs ausentes que já existiam na `main`, sem relação com estas alterações.
+
+---
+
+## 4. Próximos passos (Etapa 3 — Bring-up em jogo real)
+
+1. Compilar um `.app` de jogo (ex.: Fallout 3 ou FNV) passando `--mtld3d-dylib /Users/pedro/git/mtld3d/windows/target/native/aarch64-apple-darwin/release/libd3d9.dylib` ao `tools/build.py game`.
+2. Executar com `FNV_RENDERER=mtld3d` e validar: boot → menu principal → load de save → gameplay, conferindo logs de métodos D3D9 não mapeados, shaders, queries, `Reset`/resize e performance de `Lock`/`LockRect` staging.
+3. Comparar A/B contra `FNV_RENDERER=legacy` nos 4 jogos (FO3, FNV, Oblivion, Skyrim) e decidir quais jogos promovem `mtld3d` e se há demanda para o present hook (Etapa 4: LSFG/SMAA/FXAA/gravação).

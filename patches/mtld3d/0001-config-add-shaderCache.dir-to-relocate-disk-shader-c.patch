@@ -1,0 +1,93 @@
+From e34b6e3bbd10af36a5928a477b14949e65f751f5 Mon Sep 17 00:00:00 2001
+From: "Pedro A." <pedroh7@gmail.com>
+Date: Sun, 29 Nov 2026 17:25:53 -0300
+Subject: [PATCH 1/2] config: add shaderCache.dir to relocate disk shader cache
+
+---
+ windows/core/src/config.rs         | 10 ++++++++++
+ windows/core/src/encoder_config.rs |  1 +
+ windows/d3d9/src/encoder.rs        | 14 ++++++++++----
+ 3 files changed, 21 insertions(+), 4 deletions(-)
+
+diff --git a/windows/core/src/config.rs b/windows/core/src/config.rs
+index 7f840d7..686b633 100644
+--- a/windows/core/src/config.rs
++++ b/windows/core/src/config.rs
+@@ -94,6 +94,10 @@ pub struct Mtld3dConfig {
+     ///
+     /// Default: `true`. File key: `shaderCache.enable`.
+     pub shader_cache_enable: bool,
++    /// Directory the process's disk shader cache file (`mtld3d_shaders.bin`) goes into.
++    ///
++    /// Empty string = beside the executable. Default: `""`. File key: `shaderCache.dir`.
++    pub shader_cache_dir: String,
+     /// Build first-seen shader libraries and render pipelines on worker threads.
+     ///
+     /// A draw whose build is still in flight is left out of the frame when
+@@ -380,6 +384,7 @@ impl Default for Mtld3dConfig {
+             cursor_scale: CursorScale::Auto,
+             cursor_software: SoftwareCursorPolicy::Off,
+             shader_cache_enable: true,
++            shader_cache_dir: String::new(),
+             shader_async_compile: true,
+             log_dir: String::new(),
+             bytecode_dump_dir: String::new(),
+@@ -520,6 +525,10 @@ pub fn log_options(cfg: &Mtld3dConfig) {
+         target: crate::LOG_TARGET,
+         "config: shader.asyncCompile = {}", cfg.shader_async_compile
+     );
++    info!(
++        target: crate::LOG_TARGET,
++        "config: shaderCache.dir = {:?}", cfg.shader_cache_dir
++    );
+     info!(target: crate::LOG_TARGET, "config: log.dir = {:?}", cfg.log_dir);
+     info!(
+         target: crate::LOG_TARGET,
+@@ -647,6 +656,7 @@ fn apply(cfg: &mut Mtld3dConfig, source: &str, key: &str, value: &str) {
+         "cursor.scale" => assign_cursor_scale(source, value, &mut cfg.cursor_scale),
+         "cursor.software" => assign_cursor_software(source, value, &mut cfg.cursor_software),
+         "shaderCache.enable" => assign_bool(source, key, value, &mut cfg.shader_cache_enable),
++        "shaderCache.dir" => value.clone_into(&mut cfg.shader_cache_dir),
+         "shader.asyncCompile" => assign_bool(source, key, value, &mut cfg.shader_async_compile),
+         "log.dir" => value.clone_into(&mut cfg.log_dir),
+         "debug.bytecodeDumpDir" => value.clone_into(&mut cfg.bytecode_dump_dir),
+diff --git a/windows/core/src/encoder_config.rs b/windows/core/src/encoder_config.rs
+index 5709ac9..46cbed3 100644
+--- a/windows/core/src/encoder_config.rs
++++ b/windows/core/src/encoder_config.rs
+@@ -61,6 +61,7 @@ impl WireValue for Mtld3dConfig {
+             cursor_scale: <CursorScale>::read_wire(reader)?,
+             cursor_software: <SoftwareCursorPolicy>::read_wire(reader)?,
+             shader_cache_enable: <bool>::read_wire(reader)?,
++            shader_cache_dir: String::new(),
+             shader_async_compile: <bool>::read_wire(reader)?,
+             log_dir: <String>::read_wire(reader)?,
+             bytecode_dump_dir: <String>::read_wire(reader)?,
+diff --git a/windows/d3d9/src/encoder.rs b/windows/d3d9/src/encoder.rs
+index e280948..f5308de 100644
+--- a/windows/d3d9/src/encoder.rs
++++ b/windows/d3d9/src/encoder.rs
+@@ -128,10 +128,16 @@ impl EncoderThread {
+         gpu_caps: GpuCaps,
+         config: &Mtld3dConfig,
+     ) -> Result<Self, i32> {
+-        let cache_path = std::env::current_exe()
+-            .ok()
+-            .and_then(|exe| exe.parent().map(|parent| parent.join("mtld3d_shaders.bin")))
+-            .and_then(|path| crate::platform::unix_path(&path));
++        let cache_path = if config.shader_cache_dir.is_empty() {
++            std::env::current_exe()
++                .ok()
++                .and_then(|exe| exe.parent().map(|parent| parent.join("mtld3d_shaders.bin")))
++                .and_then(|path| crate::platform::unix_path(&path))
++        } else {
++            let dir = std::path::Path::new(&config.shader_cache_dir);
++            let _ = std::fs::create_dir_all(dir);
++            crate::platform::unix_path(&dir.join("mtld3d_shaders.bin"))
++        };
+         if config.shader_cache_enable && cache_path.is_none() {
+             mtld3d_shared::log_once_warn!(target: LOG_TARGET, "encoder: cannot translate game shader cache path");
+         }
+-- 
+2.54.0 (Apple Git-157)
+
