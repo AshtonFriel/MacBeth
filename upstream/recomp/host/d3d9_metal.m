@@ -1175,8 +1175,10 @@ static void d3d_backend_readback_impl(D3DState *s, uint32_t rt, uint32_t dst) {
     (void)s;
     if (!rt || !dst || OBJ_KIND(rt) != K_SURF || OBJ_KIND(dst) != K_SURF) return;
     NSUInteger sl = 0, ss = 0;
+    HTex *st = host_tex(rt);
     id<MTLTexture> src = surf_target(rt, &sl, &ss);
     if (!src) return;
+    uint32_t sfmt = G32(OBJ_F(rt, S_FMT));
     uint32_t dw = G32(OBJ_F(dst, S_W)), dh = G32(OBJ_F(dst, S_H)), dfmt = G32(OBJ_F(dst, S_FMT));
     if (!dw || !dh || d3d_fmt_block(dfmt)) return;
     Fmt f = fmt_map(dfmt);
@@ -1188,13 +1190,18 @@ static void d3d_backend_readback_impl(D3DState *s, uint32_t rt, uint32_t dst) {
     if (!staging) return;
     end_pass(); ensure_cmd();
     NSUInteger sw = MAX((NSUInteger)1, src.width >> sl), sh = MAX((NSUInteger)1, src.height >> sl);
-    if (src.sampleCount == 1 && sw == dw && sh == dh && src.pixelFormat == pf) {
+    if (src.sampleCount == 1 && sw == dw && sh == dh && src.pixelFormat == pf && sfmt == dfmt) {
         id<MTLBlitCommandEncoder> b = [cmd blitCommandEncoder];
         [b copyFromTexture:src sourceSlice:ss sourceLevel:sl sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(dw, dh, 1)
                  toTexture:staging destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
         [b endEncoding];
     } else {
-        blit(src, staging, 0, 0, 1);
+        id<MTLTexture> sview = st ? st.view : src;
+        if (sview.sampleCount == 1 && (sl > 0 || ss > 0 || sview.textureType == MTLTextureTypeCube)) {
+            sview = [sview newTextureViewWithPixelFormat:sview.pixelFormat textureType:MTLTextureType2D
+                                                  levels:NSMakeRange(sl, 1) slices:NSMakeRange(ss, 1)];
+        }
+        blit(sview, staging, 0, 0, 1);
     }
     flush_cmd(1, 0);
     uint32_t pitch = 0, sz = 0;

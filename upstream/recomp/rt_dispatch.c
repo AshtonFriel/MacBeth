@@ -48,8 +48,6 @@ static inline int fn_index(uint32_t a) {
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
-static int rt_trace_voice(void) { static int on = -1; if (on < 0) on = getenv("FNV_TRACE_VOICE") != NULL; return on; }
-static uint64_t rt_trace_ms(void) { static uint64_t t0; uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = t; return (t - t0) / 1000000ull; }
 
 // Native Tick Fix & High FPS Physics Fix (ported from carxt/New-Vegas-Tick-Fix and c6-dev/fose-fps-fix).
 // Runs at all frame rates (including 60 FPS) to eliminate 1 ms GetTickCount micro-stutter and keep
@@ -75,6 +73,10 @@ static inline void rt_mem_write_f32(uint32_t addr, float v) {
     memcpy(&bits, &v, 4);
     STM(addr, bits, 4);
 }
+
+#ifndef FNV_GAME_OBLIVION
+static int rt_trace_voice(void) { static int on = -1; if (on < 0) on = getenv("FNV_TRACE_VOICE") != NULL; return on; }
+static uint64_t rt_trace_ms(void) { static uint64_t t0; uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = t; return (t - t0) / 1000000ull; }
 
 static void rt_tickfix_update(uint32_t timer_addr, uint32_t fmaxtime_addr,
                               uint32_t saveload_ptr_addr, uint32_t pause_fade_addr,
@@ -143,12 +145,101 @@ static void rt_tickfix_update(uint32_t timer_addr, uint32_t fmaxtime_addr,
         fprintf(stderr, "[tickfix] High FPS Physics Fix active (default fMaxTime=%.6f)\n", fMaxTimeDefault);
     }
 }
+#else
+static inline int rt_oblivion_havokfix_enabled(void) {
+    static int enabled = -1;
+    if (__builtin_expect(enabled < 0, 0)) {
+        const char *env = getenv("FNV_NO_HAVOK_FIX");
+        enabled = !(env && env[0] && env[0] != '0');
+    }
+    return enabled;
+}
+
+// Native Oblivion Tick Fix & High FPS Physics Fix (ported from ersh1/Oblivion-Display-Tweaks).
+// Updates Havok fMaxTime (0x00B097C0) and TimeGlobal::fClamp (0x00B33E94) from monotonic wall time
+// right before TimeGlobal::Update (0x0047D170) runs in the main loop.
+static void rt_oblivion_tickfix_update(void) {
+    const uint32_t fmaxtime_addr = 0x00B097C0u;
+    const uint32_t timeglobal_addr = 0x00B33E90u;
+    static uint64_t last_ns = 0;
+    static float fMaxTimeDefault = 0.0f;
+    static int logged = 0;
+
+    if (fMaxTimeDefault == 0.0f) {
+        float cur = rt_mem_read_f32(fmaxtime_addr);
+        if (!(cur > 0.001f && cur < 0.1f)) return;
+        fMaxTimeDefault = cur;
+    }
+
+    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    double dDelta = 0.0;
+    if (last_ns != 0 && now_ns > last_ns) {
+        dDelta = (double)(now_ns - last_ns) / 1e6; // milliseconds
+    }
+    last_ns = now_ns;
+
+    const double dMinMS = 1000.0 / 300.0; // 300 FPS upper tolerance
+    const double dMaxMS = 1000.0 / 20.0;  // 20 FPS lower tolerance
+    const float fMaxTimeLowerBoundaryS = 0.016f;
+    const float fTimerOffsetMult = 0.9875f;
+
+    float fMaxTime = fMaxTimeLowerBoundaryS;
+    if (dDelta > (double)FLT_EPSILON) {
+        if (dDelta < dMaxMS)
+            fMaxTime = (float)((dDelta > dMinMS ? dDelta : dMinMS) / 1000.0);
+        else
+            fMaxTime = (float)(dMaxMS / 1000.0);
+    }
+
+    int bDisableClamp = (MEM[timeglobal_addr] != 0);
+    float fClamp = 0.0f;
+    if (!bDisableClamp && dDelta > 0.0) {
+        if (dDelta < dMaxMS)
+            fClamp = (float)(dDelta > dMinMS ? dDelta : dMinMS);
+        else
+            fClamp = (float)dMaxMS;
+    }
+
+    if (fClamp > FLT_EPSILON) {
+        fClamp = 1000.0f / ((1000.0f / fClamp) * fTimerOffsetMult);
+        fMaxTime = 1000.0f / ((1000.0f / fMaxTime) * fTimerOffsetMult);
+        if (fMaxTime < FLT_EPSILON) fMaxTime = FLT_EPSILON;
+    }
+
+    if (bDisableClamp || (fClamp / 1000.0f) < FLT_EPSILON) {
+        fMaxTime = fMaxTimeDefault;
+    } else if (fMaxTime > fMaxTimeLowerBoundaryS) {
+        fMaxTime = fMaxTimeLowerBoundaryS;
+    }
+
+    if (rt_oblivion_havokfix_enabled()) {
+        rt_mem_write_f32(fmaxtime_addr, fMaxTime);
+    }
+    rt_mem_write_f32(timeglobal_addr + 4u, fClamp);
+
+    if (!logged) {
+        logged = 1;
+        fprintf(stderr, "[tickfix] Oblivion High FPS Physics Fix active (default fMaxTime=%.6f)\n", fMaxTimeDefault);
+    }
+}
+#endif
 #endif
 
 void rt_call(CPU *c, uint32_t a) {
-    if (a >= 0xFEE00000u && a < 0xFEE10000u) { rt_import_call(c, a); return; }
+    if (a >= 0xFEE00000u && a < 0xFEE10000u) {
+#ifdef FNV_GAME_OBLIVION
+        if (rt_tickfix_enabled()) {
+            uint32_t esp = (uint32_t)LD(c->r + 16, 4);
+            if ((uint32_t)LDM(esp, 4) == 0x0040D8A5u) {
+                rt_oblivion_tickfix_update();
+            }
+        }
+#endif
+        rt_import_call(c, a);
+        return;
+    }
     if (a >= 0xFEE20000u && a < 0xFEE30000u) { rt_script_call(c, a); return; }
-#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_FALLOUT3)
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_FALLOUT3) && !defined(FNV_GAME_OBLIVION)
     if (__builtin_expect(a == 0x00AA4EE0u, 0) && rt_tickfix_enabled()) {
         uint32_t ecx = (uint32_t)LD(c->r + 4, 4);
         if (ecx == 0x011F6394u) {
@@ -165,7 +256,7 @@ void rt_call(CPU *c, uint32_t a) {
         }
     }
 #endif
-#ifndef FNV_GAME_SKYRIM
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION)
     if (__builtin_expect(a == 0x7664d0u || a == 0x766430u || a == 0x7664a0u || a == 0x766510u || a == 0x767660u, 0) && rt_trace_voice()) {
         uint32_t esp = (uint32_t)LD(c->r + 16, 4);
         if (a == 0x767660u) {

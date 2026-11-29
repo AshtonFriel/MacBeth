@@ -748,12 +748,11 @@ static void Dev_CreateQuery(CPU *c) {
     P32(out, q); RET(c, 0, 3);
 }
 static void Dev_StretchRect(CPU *c) { d3d_backend_stretch(&g_d3d, ARG(c, 1), ARG(c, 2), ARG(c, 3), ARG(c, 4), ARG(c, 5)); RET(c, 0, 6); }
-static int copy_surface(uint32_t src, uint32_t rect, uint32_t dst, uint32_t point, uint32_t caller) {
+static int copy_surface_rects(uint32_t src, uint32_t x, uint32_t y, uint32_t right, uint32_t bottom,
+                              uint32_t dst, uint32_t dx, uint32_t dy, uint32_t caller) {
     if (!src || !dst || src == dst || OBJ_KIND(src) != K_SURF || OBJ_KIND(dst) != K_SURF) return 0;
     uint32_t sw=G32(OBJ_F(src,S_W)),sh=G32(OBJ_F(src,S_H)),dw=G32(OBJ_F(dst,S_W)),dh=G32(OBJ_F(dst,S_H));
     uint32_t fmt=G32(OBJ_F(src,S_FMT)),sp=G32(OBJ_F(src,S_PITCH)),dp=G32(OBJ_F(dst,S_PITCH));
-    uint32_t x=rect?G32(rect):0,y=rect?G32(rect+4):0,right=rect?G32(rect+8):sw,bottom=rect?G32(rect+12):sh;
-    uint32_t dx=point?G32(point):0,dy=point?G32(point+4):0;
     if(fmt!=G32(OBJ_F(dst,S_FMT))||x>=right||y>=bottom||right>sw||bottom>sh||dx>dw||dy>dh||right-x>dw-dx||bottom-y>dh-dy)return 0;
     uint32_t width=right-x,height=bottom-y,block=(uint32_t)d3d_fmt_block(fmt),unit=block?block:(uint32_t)d3d_fmt_bpp(fmt);
     if(block && ((x|y|dx|dy)&3 || ((right&3)&&right!=sw) || ((bottom&3)&&bottom!=sh) || ((width&3)&&dx+width!=dw) || ((height&3)&&dy+height!=dh)))return 0;
@@ -770,6 +769,13 @@ static int copy_surface(uint32_t src, uint32_t rect, uint32_t dst, uint32_t poin
     if(ok && block && __atomic_fetch_add(&traced,1,__ATOMIC_RELAXED)<16)
         fprintf(stderr,"[d3d-copy] compressed fmt=%#x %ux%u rows=%llu row_bytes=%llu src=%#x dst=%#x caller=%#x\n",fmt,width,height,(unsigned long long)rows,(unsigned long long)row_bytes,src,dst,caller);
     surf_unpin(src);surf_unpin(dst);if(ok)d3d_backend_dirty(dst);return ok;
+}
+static int copy_surface(uint32_t src, uint32_t rect, uint32_t dst, uint32_t point, uint32_t caller) {
+    if (!src || !dst || src == dst || OBJ_KIND(src) != K_SURF || OBJ_KIND(dst) != K_SURF) return 0;
+    uint32_t sw=G32(OBJ_F(src,S_W)),sh=G32(OBJ_F(src,S_H));
+    uint32_t x=rect?G32(rect):0,y=rect?G32(rect+4):0,right=rect?G32(rect+8):sw,bottom=rect?G32(rect+12):sh;
+    uint32_t dx=point?G32(point):0,dy=point?G32(point+4):0;
+    return copy_surface_rects(src, x, y, right, bottom, dst, dx, dy, caller);
 }
 static void Dev_UpdateSurface(CPU *c) {
     int ok=copy_surface(ARG(c,1),ARG(c,2),ARG(c,3),ARG(c,4),G32(REG(c,R_ESP)));
@@ -1000,4 +1006,342 @@ int d3d9_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch, uint32
     surf_unpin(s);
     d3d_backend_dirty(s);
     return 1;
+}
+static int clamp_u8(int v) { return v < 0 ? 0 : (v > 255 ? 255 : v); }
+
+static uint16_t pack_rgb565(int r, int g, int b) {
+    int r5 = (clamp_u8(r) * 31 + 127) / 255;
+    int g6 = (clamp_u8(g) * 63 + 127) / 255;
+    int b5 = (clamp_u8(b) * 31 + 127) / 255;
+    return (uint16_t)((r5 << 11) | (g6 << 5) | b5);
+}
+
+static void unpack_rgb565(uint16_t c, int *r, int *g, int *b) {
+    int r5 = (c >> 11) & 31, g6 = (c >> 5) & 63, b5 = c & 31;
+    *r = (r5 << 3) | (r5 >> 2);
+    *g = (g6 << 2) | (g6 >> 4);
+    *b = (b5 << 3) | (b5 >> 2);
+}
+
+static int dxt_kind(uint32_t fmt) {
+    if (fmt == FOURCC('D', 'X', 'T', '1')) return 1;
+    if (fmt == FOURCC('D', 'X', 'T', '2')) return 2;
+    if (fmt == FOURCC('D', 'X', 'T', '3')) return 3;
+    if (fmt == FOURCC('D', 'X', 'T', '4')) return 4;
+    if (fmt == FOURCC('D', 'X', 'T', '5')) return 5;
+    return 0;
+}
+
+static void encode_bc1_block(const uint8_t rgba[16][4], uint8_t out[8], int allow_1bit_alpha) {
+    int has_trans = 0;
+    if (allow_1bit_alpha) {
+        for (int i = 0; i < 16; i++) {
+            if (rgba[i][3] < 128) { has_trans = 1; break; }
+        }
+    }
+    int active[16], nact = 0;
+    int minc[3] = {255, 255, 255}, maxc[3] = {0, 0, 0};
+    double mean[3] = {0.0, 0.0, 0.0};
+    for (int i = 0; i < 16; i++) {
+        active[i] = !has_trans || rgba[i][3] >= 128;
+        if (!active[i]) continue;
+        nact++;
+        for (int c = 0; c < 3; c++) {
+            int v = rgba[i][c];
+            if (v < minc[c]) minc[c] = v;
+            if (v > maxc[c]) maxc[c] = v;
+            mean[c] += (double)v;
+        }
+    }
+    if (nact == 0) {
+        memset(out, 0, 4);
+        memset(out + 4, 0xFF, 4);
+        return;
+    }
+    for (int c = 0; c < 3; c++) mean[c] /= (double)nact;
+
+    double vx = (double)(maxc[0] - minc[0]);
+    double vy = (double)(maxc[1] - minc[1]);
+    double vz = (double)(maxc[2] - minc[2]);
+    uint16_t c0, c1;
+    if (vx == 0.0 && vy == 0.0 && vz == 0.0) {
+        c0 = c1 = pack_rgb565(minc[0], minc[1], minc[2]);
+    } else {
+        for (int it = 0; it < 4; it++) {
+            double len = sqrt(vx * vx + vy * vy + vz * vz);
+            if (len > 1e-9) { vx /= len; vy /= len; vz /= len; }
+            double nx = 0.0, ny = 0.0, nz = 0.0;
+            for (int i = 0; i < 16; i++) {
+                if (!active[i]) continue;
+                double dx = (double)rgba[i][0] - mean[0];
+                double dy = (double)rgba[i][1] - mean[1];
+                double dz = (double)rgba[i][2] - mean[2];
+                double d = dx * vx + dy * vy + dz * vz;
+                nx += dx * d; ny += dy * d; nz += dz * d;
+            }
+            if (nx * nx + ny * ny + nz * nz > 1e-9) { vx = nx; vy = ny; vz = nz; }
+        }
+        double len = sqrt(vx * vx + vy * vy + vz * vz);
+        if (len > 1e-9) { vx /= len; vy /= len; vz /= len; }
+        double tmin = 1e9, tmax = -1e9;
+        int i_min = -1, i_max = -1;
+        for (int i = 0; i < 16; i++) {
+            if (!active[i]) continue;
+            double d = ((double)rgba[i][0] - mean[0]) * vx +
+                       ((double)rgba[i][1] - mean[1]) * vy +
+                       ((double)rgba[i][2] - mean[2]) * vz;
+            if (d < tmin) { tmin = d; i_min = i; }
+            if (d > tmax) { tmax = d; i_max = i; }
+        }
+        c0 = pack_rgb565(rgba[i_max][0], rgba[i_max][1], rgba[i_max][2]);
+        c1 = pack_rgb565(rgba[i_min][0], rgba[i_min][1], rgba[i_min][2]);
+    }
+
+    if (has_trans) {
+        if (c0 > c1) { uint16_t tmp = c0; c0 = c1; c1 = tmp; }
+    } else {
+        if (c0 < c1) { uint16_t tmp = c0; c0 = c1; c1 = tmp; }
+    }
+
+    int p[4][3];
+    unpack_rgb565(c0, &p[0][0], &p[0][1], &p[0][2]);
+    unpack_rgb565(c1, &p[1][0], &p[1][1], &p[1][2]);
+    int n_opaque = has_trans ? 3 : 4;
+    if (has_trans) {
+        for (int c = 0; c < 3; c++) p[2][c] = (p[0][c] + p[1][c]) / 2;
+    } else if (c0 != c1) {
+        for (int c = 0; c < 3; c++) {
+            p[2][c] = (2 * p[0][c] + p[1][c]) / 3;
+            p[3][c] = (p[0][c] + 2 * p[1][c]) / 3;
+        }
+    } else {
+        for (int c = 0; c < 3; c++) p[2][c] = p[3][c] = p[0][c];
+    }
+
+    uint32_t bits = 0;
+    if (c0 == c1 && !has_trans) {
+        bits = 0;
+    } else {
+        for (int i = 0; i < 16; i++) {
+            uint32_t best = 3;
+            if (!has_trans || rgba[i][3] >= 128) {
+                int best_err = 0x7fffffff;
+                best = 0;
+                for (int k = 0; k < n_opaque; k++) {
+                    int dr = (int)rgba[i][0] - p[k][0];
+                    int dg = (int)rgba[i][1] - p[k][1];
+                    int db = (int)rgba[i][2] - p[k][2];
+                    int err = dr * dr + dg * dg + db * db;
+                    if (err < best_err) { best_err = err; best = (uint32_t)k; }
+                }
+            }
+            bits |= best << (2 * i);
+        }
+    }
+
+    out[0] = (uint8_t)(c0 & 0xff); out[1] = (uint8_t)(c0 >> 8);
+    out[2] = (uint8_t)(c1 & 0xff); out[3] = (uint8_t)(c1 >> 8);
+    out[4] = (uint8_t)(bits & 0xff); out[5] = (uint8_t)((bits >> 8) & 0xff);
+    out[6] = (uint8_t)((bits >> 16) & 0xff); out[7] = (uint8_t)((bits >> 24) & 0xff);
+}
+
+static void encode_bc2_alpha(const uint8_t rgba[16][4], uint8_t out[8]) {
+    uint64_t bits = 0;
+    for (int i = 0; i < 16; i++) {
+        uint64_t a4 = (uint64_t)((rgba[i][3] * 15 + 127) / 255);
+        bits |= (a4 & 0xfu) << (4 * i);
+    }
+    for (int i = 0; i < 8; i++) out[i] = (uint8_t)((bits >> (8 * i)) & 0xffu);
+}
+
+static uint64_t eval_bc3_alpha(const uint8_t rgba[16][4], uint8_t a0, uint8_t a1, uint64_t *out_err) {
+    int pal[8];
+    pal[0] = a0; pal[1] = a1;
+    if (a0 > a1) {
+        for (int k = 1; k <= 6; k++) pal[k + 1] = ((7 - k) * a0 + k * a1) / 7;
+    } else {
+        for (int k = 1; k <= 4; k++) pal[k + 1] = ((5 - k) * a0 + k * a1) / 5;
+        pal[6] = 0;
+        pal[7] = 255;
+    }
+    uint64_t bits = 0, err = 0;
+    for (int i = 0; i < 16; i++) {
+        int a = rgba[i][3], best_k = 0, best_d = 256;
+        for (int k = 0; k < 8; k++) {
+            int d = abs(a - pal[k]);
+            if (d < best_d) { best_d = d; best_k = k; }
+        }
+        err += (uint64_t)(best_d * best_d);
+        bits |= ((uint64_t)best_k) << (3 * i);
+    }
+    *out_err = err;
+    return bits;
+}
+
+static void encode_bc3_alpha(const uint8_t rgba[16][4], uint8_t out[8]) {
+    uint8_t amin = 255, amax = 0, in_min = 255, in_max = 0;
+    for (int i = 0; i < 16; i++) {
+        uint8_t a = rgba[i][3];
+        if (a < amin) amin = a;
+        if (a > amax) amax = a;
+        if (a > 0 && a < 255) {
+            if (a < in_min) in_min = a;
+            if (a > in_max) in_max = a;
+        }
+    }
+    if (amin == amax) {
+        out[0] = amax; out[1] = amin;
+        memset(out + 2, 0, 6);
+        return;
+    }
+    uint8_t best_a0 = amax, best_a1 = amin;
+    uint64_t best_err = 0;
+    uint64_t best_bits = eval_bc3_alpha(rgba, best_a0, best_a1, &best_err);
+    if ((amin == 0 || amax == 255) && in_min <= in_max) {
+        uint64_t err6 = 0;
+        uint64_t bits6 = eval_bc3_alpha(rgba, in_min, in_max, &err6);
+        if (err6 < best_err) { best_a0 = in_min; best_a1 = in_max; best_bits = bits6; }
+    }
+    out[0] = best_a0;
+    out[1] = best_a1;
+    for (int i = 0; i < 6; i++) out[2 + i] = (uint8_t)((best_bits >> (8 * i)) & 0xffu);
+}
+
+static void compress_rgba_to_dxt(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t dfmt,
+                                 uint8_t *dst_mem, uint32_t dst_pitch) {
+    int kind = dxt_kind(dfmt);
+    int premul = (kind == 2 || kind == 4);
+    uint32_t bx_n = (w + 3) / 4, by_n = (h + 3) / 4;
+    uint32_t bsz = (kind == 1) ? 8u : 16u;
+    for (uint32_t by = 0; by < by_n; by++) {
+        for (uint32_t bx = 0; bx < bx_n; bx++) {
+            uint8_t block[16][4];
+            for (uint32_t y = 0; y < 4; y++) {
+                uint32_t py = (by * 4 + y < h) ? (by * 4 + y) : (h - 1);
+                for (uint32_t x = 0; x < 4; x++) {
+                    uint32_t px = (bx * 4 + x < w) ? (bx * 4 + x) : (w - 1);
+                    const uint8_t *sp = rgba + ((size_t)py * w + px) * 4;
+                    uint8_t *dp = block[y * 4 + x];
+                    if (premul) {
+                        uint32_t a = sp[3];
+                        dp[0] = (uint8_t)((sp[0] * a + 127) / 255);
+                        dp[1] = (uint8_t)((sp[1] * a + 127) / 255);
+                        dp[2] = (uint8_t)((sp[2] * a + 127) / 255);
+                        dp[3] = (uint8_t)a;
+                    } else {
+                        dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = sp[3];
+                    }
+                }
+            }
+            uint8_t *out = dst_mem + (size_t)by * dst_pitch + (size_t)bx * bsz;
+            if (kind == 1) {
+                encode_bc1_block(block, out, 1);
+            } else if (kind == 2 || kind == 3) {
+                encode_bc2_alpha(block, out);
+                encode_bc1_block(block, out + 8, 0);
+            } else {
+                encode_bc3_alpha(block, out);
+                encode_bc1_block(block, out + 8, 0);
+            }
+        }
+    }
+}
+
+static int unpack_cpu_surf_to_rgba(uint32_t src, uint32_t w, uint32_t h, uint8_t *rgba) {
+    uint32_t fmt = G32(OBJ_F(src, S_FMT));
+    if (fmt != 20 && fmt != 21 && fmt != 22 && fmt != 32 && fmt != 33) return 0;
+    uint32_t bpp = (uint32_t)d3d_fmt_bpp(fmt), spitch = G32(OBJ_F(src, S_PITCH));
+    uint32_t sptr = surf_pin(src);
+    if (!sptr) return 0;
+    uint64_t need = (uint64_t)(h - 1) * spitch + (uint64_t)w * bpp;
+    int ok = need <= gsize(sptr);
+    if (ok) {
+        const uint8_t *base = MEM + sptr;
+        for (uint32_t y = 0; y < h; y++) {
+            const uint8_t *sp = base + (size_t)y * spitch;
+            uint8_t *dp = rgba + (size_t)y * w * 4;
+            if (fmt == 32) {
+                memcpy(dp, sp, (size_t)w * 4);
+            } else if (fmt == 33) {
+                for (uint32_t x = 0; x < w; x++, sp += 4, dp += 4) {
+                    dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+                }
+            } else if (fmt == 21) {
+                for (uint32_t x = 0; x < w; x++, sp += 4, dp += 4) {
+                    dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = sp[3];
+                }
+            } else if (fmt == 22) {
+                for (uint32_t x = 0; x < w; x++, sp += 4, dp += 4) {
+                    dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = 255;
+                }
+            } else {
+                for (uint32_t x = 0; x < w; x++, sp += 3, dp += 4) {
+                    dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = 255;
+                }
+            }
+        }
+    }
+    surf_unpin(src);
+    return ok;
+}
+
+int d3d9_load_surface_from_surface(uint32_t dst, uint32_t drect, uint32_t src, uint32_t srect, uint32_t filter, uint32_t caller) {
+    if (!src || !dst || OBJ_KIND(src) != K_SURF || OBJ_KIND(dst) != K_SURF) return 0;
+    if (src == dst) return 1;
+    uint32_t sfmt = G32(OBJ_F(src, S_FMT)), dfmt = G32(OBJ_F(dst, S_FMT));
+    uint32_t sw = G32(OBJ_F(src, S_W)), sh = G32(OBJ_F(src, S_H));
+    uint32_t dw = G32(OBJ_F(dst, S_W)), dh = G32(OBJ_F(dst, S_H));
+    uint32_t susage = G32(OBJ_F(src, S_USAGE)), dusage = G32(OBJ_F(dst, S_USAGE));
+    if (dusage & 1) {
+        d3d_backend_stretch(&g_d3d, src, srect, dst, drect, filter);
+        return 1;
+    }
+    uint32_t sx0 = srect ? G32(srect) : 0, sy0 = srect ? G32(srect + 4) : 0;
+    uint32_t sx1 = srect ? G32(srect + 8) : sw, sy1 = srect ? G32(srect + 12) : sh;
+    uint32_t dx0 = drect ? G32(drect) : 0, dy0 = drect ? G32(drect + 4) : 0;
+    uint32_t dx1 = drect ? G32(drect + 8) : dw, dy1 = drect ? G32(drect + 12) : dh;
+    if (!(susage & 1) && sfmt == dfmt && sx1 > sx0 && sy1 > sy0 && (sx1 - sx0) == (dx1 - dx0) && (sy1 - sy0) == (dy1 - dy0)) {
+        return copy_surface_rects(src, sx0, sy0, sx1, sy1, dst, dx0, dy0, caller);
+    }
+    if (!d3d_fmt_block(dfmt)) {
+        d3d_backend_readback(&g_d3d, src, dst);
+        d3d_backend_dirty(dst);
+        return 1;
+    }
+    if (dxt_kind(dfmt) && dw > 0 && dh > 0) {
+        uint8_t *rgba = malloc((size_t)dw * dh * 4);
+        if (!rgba) return 0;
+        int have_rgba = 0;
+        if (!(susage & 1) && sw == dw && sh == dh &&
+            sx0 == 0 && sy0 == 0 && sx1 == sw && sy1 == sh &&
+            dx0 == 0 && dy0 == 0 && dx1 == dw && dy1 == dh) {
+            have_rgba = unpack_cpu_surf_to_rgba(src, dw, dh, rgba);
+        }
+        if (!have_rgba) {
+            uint32_t tmp = new_surface(OBJ_DEV(dst), dw, dh, 32, 0, 2, 0, 0, 0, 0);
+            if (tmp) {
+                d3d_backend_readback(&g_d3d, src, tmp);
+                have_rgba = unpack_cpu_surf_to_rgba(tmp, dw, dh, rgba);
+                d3d_backend_release(tmp);
+                free_obj(tmp);
+            }
+        }
+        int ok = 0;
+        if (have_rgba) {
+            uint32_t dptr = surf_pin(dst), dpitch = G32(OBJ_F(dst, S_PITCH));
+            uint64_t need = (uint64_t)(((dh + 3) / 4) - 1) * dpitch + (uint64_t)((dw + 3) / 4) * (uint32_t)d3d_fmt_block(dfmt);
+            if (dptr && need <= gsize(dptr)) {
+                compress_rgba_to_dxt(rgba, dw, dh, dfmt, MEM + dptr, dpitch);
+                static unsigned ctraced;
+                if (__atomic_fetch_add(&ctraced, 1, __ATOMIC_RELAXED) < 16)
+                    fprintf(stderr, "[d3d-load] compress fmt=%#x <- %#x %ux%u caller=%#x\n", dfmt, sfmt, dw, dh, caller);
+                ok = 1;
+            }
+            if (dptr) surf_unpin(dst);
+            if (ok) d3d_backend_dirty(dst);
+        }
+        free(rgba);
+        return ok;
+    }
+    return 0;
 }

@@ -11,9 +11,13 @@ with tempfile.TemporaryDirectory() as temp:
         str(root/'tests/texture_copy_test.c'),str(root/'macos/FNVDisplay.c'),
         *[str(host/(n+'.c')) for n in ['d3d9_null','gheap','com']],*LIBRARIES,'-o',str(binary)],check=True)
     failed=[]
-    for mode in (['surface','texture'] if args.reference else ['surface','texture','cube-chain','rectangle']):
+    for mode in (['surface','texture'] if args.reference else ['surface','texture','cube-chain','rectangle','load-surface']):
         for fmt in [int.from_bytes(n.encode(),'little') for n in ['DXT1','DXT3','DXT5','ATI1','ATI2']]+[21]:
             result=subprocess.run([str(binary),mode,str(fmt)],timeout=20)
             if result.returncode:failed.append((mode,fmt))
+    if not args.reference:
+        for fmt in [int.from_bytes(n.encode(),'little') for n in ['DXT1','DXT3','DXT5']]:
+            result=subprocess.run([str(binary),'compress-dxt',str(fmt)],timeout=20)
+            if result.returncode:failed.append(('compress-dxt',fmt))
     if args.reference:assert len(failed)==10,failed;print('Historical compressed-copy overwrites reproduced:',len(failed))
     elif failed:raise SystemExit('Copy regressions: '+str(failed))

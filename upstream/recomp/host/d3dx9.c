@@ -10,6 +10,7 @@ uint32_t d3d9_texture_level_data(uint32_t tex, uint32_t face, uint32_t level, ui
 void d3d9_texture_dirty(uint32_t tex);
 void d3d9_texture_check(uint32_t tex,uint32_t caller,const char *stage);
 int d3d9_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch, uint32_t w, uint32_t h);
+int d3d9_load_surface_from_surface(uint32_t dst, uint32_t drect, uint32_t src, uint32_t srect, uint32_t filter, uint32_t caller);
 void host_path(const char *win, char *out, size_t n);
 
 static float *M(uint32_t a) { return (float *)(void *)(MEM + a); }
@@ -251,7 +252,10 @@ static void D3DXLoadSurfaceFromMemory_(CPU *c) {
     int ok = src ? d3d9_surface_load(surf, MEM + src, pitch, w, h) : 0;
     RET(c, ok ? 0 : D3DXERR_INVALIDDATA, 10);
 }
-static void D3DXLoadSurfaceFromSurface_(CPU *c) { RET(c, 0, 8); }    // TODO(M3): blit through the backend
+static void D3DXLoadSurfaceFromSurface_(CPU *c) {
+    int ok = d3d9_load_surface_from_surface(ARG(c, 0), ARG(c, 2), ARG(c, 3), ARG(c, 5), ARG(c, 6), G32(REG(c, R_ESP)));
+    RET(c, ok ? 0 : D3DXERR_INVALIDDATA, 8);
+}
 static void D3DXSaveTextureToFileA_(CPU *c) { fprintf(stderr, "[d3dx] SaveTextureToFile(%s) ignored\n", GSTR(ARG(c, 0))); RET(c, 0, 4); }
 
 #define S(n) {#n, n##_},
