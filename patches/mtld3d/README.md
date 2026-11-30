@@ -19,6 +19,9 @@ cd mtld3d
 git fetch origin pull/1276/head:feat/native-d3d
 git checkout -b feat/native-d3d-port feat/native-d3d
 git am /path/to/Fallout-ElderScrolls-macOS-Port/patches/mtld3d/*.patch
-make native-d3d
-make test-native-d3d
+# The workspace pins MACOSX_DEPLOYMENT_TARGET=26.0 for Wine; override it so the
+# native dylib runs on the port's macOS 14 floor.
+MACOSX_DEPLOYMENT_TARGET=14.0 make native-d3d
+MACOSX_DEPLOYMENT_TARGET=14.0 make test-native-d3d
+vtool -show-build windows/target/native/aarch64-apple-darwin/release/libd3d9.dylib | grep minos
 ```

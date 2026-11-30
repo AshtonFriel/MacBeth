@@ -1,5 +1,11 @@
 # Handoff: Backend D3D9→Metal via `mtld3d` (Etapas 1, 2 e 3)
 
+> **Atualização 2026-11-30:** o mtld3d passou a ser o **default** (`legacy` é o fallback), o
+> **present hook** foi adicionado (0003) e o CI/release usam **`macos-15`** +
+> **`MACOSX_DEPLOYMENT_TARGET=14.0`** (o workspace do mtld3d pina 26.0 para o `.so` do
+> Wine; o dylib nativo sai com `minos 14.0`). As seções abaixo descrevem a Etapa 3 e
+> podem estar defasadas nesses pontos.
+
 Data: 2026-11-29 · Branch: `feat/mtld3d-backend` · Status: **Etapas 1, 2 e 3 (bring-up Fallout 3) concluídas e verificadas**
 
 ## 1. Resumo da decisão arquitetural
@@ -7,7 +13,7 @@ Data: 2026-11-29 · Branch: `feat/mtld3d-backend` · Status: **Etapas 1, 2 e 3 (
 Em vez de rebasear o fork obsoleto `kanapitsas/mtld3d` (`feat/native-host`, 46 commits atrás) ou portar `com32`/`d3d9_bridge.cpp` em C++ do Recomp-Framework (como sugerido inicialmente na [análise comparativa](COMPARATIVE-RECOMP-ANALYSIS-2026-11-29.md)), adotamos um caminho mais direto e de menor manutenção:
 
 - **Base `mtld3d`:** PR #1276 (`athei/mtld3d`, branch `feat/native-d3d`, commit `da3caadedf820f0286e3480a8bf37952f41b3e38`), que já compila `libd3d9.dylib` nativo arm64 exportando `_Direct3DCreate9` e `_Direct3DCreate9Ex` e aceitando um `NSView*` diretamente em `hDeviceWindow`/`hFocusWindow`.
-- **Delta mínimo no `mtld3d`:** apenas 2 patches exportados em `patches/mtld3d/`.
+- **Delta mínimo no `mtld3d`:** 3 patches exportados em `patches/mtld3d/` (shaderCache.dir, guard de `setMathMode` para macOS 14 e o present hook).
 - **Ponte 32↔64-bit pura em C:** `upstream/recomp/host/d3d9_mtld3d.c` sobre o nosso `com.h`/`gheap.c`/`shims.h` existente, ativada por opt-in via `FNV_RENDERER=mtld3d` (o backend `legacy` continua sendo o padrão).
 - **Zero acoplamento com áudio (`SwARc`) e sem present hook ainda:** LSFG, SMAA/FXAA e gravação ficam no `legacy` até a Etapa 4.
 
@@ -19,7 +25,9 @@ Em vez de rebasear o fork obsoleto `kanapitsas/mtld3d` (`feat/native-host`, 46 c
 Exportados em `patches/mtld3d/`:
 - `patches/mtld3d/0001-config-add-shaderCache.dir-to-relocate-disk-shader-c.patch`: adiciona a chave `shaderCache.dir` ao `MTLD3D_CONFIG` (`windows/core/src/config.rs`, `windows/core/src/encoder_config.rs`, `windows/d3d9/src/encoder.rs`) para manter o cache de shaders fora do `.app`.
 - `patches/mtld3d/0002-metal-guard-setMathMode-for-macOS-14-Sonoma-compatib.patch`: protege `MTLCompileOptions::setMathMode:` com `respondsToSelector:` nos 6 call sites de produção (`unix/unix/src/metal/shader.rs` e shaders auxiliares) para compatibilidade com macOS 14 Sonoma.
-- `patches/mtld3d/README.md`: instruções exatas de build (`make WINE_SDK=/tmp native-d3d` e `make WINE_SDK=/tmp test-native-d3d`).
+- `patches/mtld3d/0003-metal-add-optional-C-present-hook-and-seed-screen_pi.patch`: exporta `mtld3d_set_present_hook` para SMAA/FXAA, MetalFX e LSFG, e semeia `screen_pixels` no attach.
+- `patches/mtld3d/README.md`: instruções exatas de build (`MACOSX_DEPLOYMENT_TARGET=14.0 make WINE_SDK=/tmp native-d3d` e `make ... test-native-d3d`).
+- **Runner do CI:** `macos-15` (o `macos-14` foi aposentado pelo GitHub em 2026-11-02) e `MACOSX_DEPLOYMENT_TARGET=14.0` explícito, porque o workspace do mtld3d pina 26.0 para o `.so` do Wine. O release asset sai com `minos 14.0`, então um único dylib serve macOS 14/15/26.
 
 ### 2.2 Exposição do `NSView*` hospedeiro
 - `macos/FNVSurface.h`: declara `void *fnv_host_view(void);`.

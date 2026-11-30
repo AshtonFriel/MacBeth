@@ -19,6 +19,9 @@ permissions:
 env:
   MTLD3D_BASE_COMMIT: da3caadedf820f0286e3480a8bf37952f41b3e38
   DEFAULT_RELEASE_TAG: mtld3d-v0.15.5-p3
+  # mtld3d's Cargo config pins 26.0 for the Wine .so; the native dylib does not
+  # need Wine, and the port supports macOS 14, so build with a 14.0 floor.
+  MACOSX_DEPLOYMENT_TARGET: '14.0'
 
 jobs:
   build-native-d3d:
@@ -64,6 +67,7 @@ jobs:
           nm -gU "${DYLIB}" | grep -q "_Direct3DCreate9$"
           nm -gU "${DYLIB}" | grep -q "_Direct3DCreate9Ex$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_set_present_hook$"
+          vtool -show-build "${DYLIB}" | grep -q "minos 14.0"
           mkdir -p dist
           cp "${DYLIB}" dist/libmtld3d-macos-arm64.dylib
           chmod 755 dist/libmtld3d-macos-arm64.dylib
