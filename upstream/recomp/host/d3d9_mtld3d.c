@@ -32,10 +32,13 @@ __attribute__((weak)) void fnv_wait_active(void) {}
 __attribute__((weak)) int fnv_display_max_fps(void) { return 0; }
 __attribute__((weak)) void input_frame_draws(uint64_t n) { (void)n; }
 __attribute__((weak)) void input_script_tick(uint64_t f) { (void)f; }
+extern int fnv_mtld3d_present_hook(uint32_t, void *, void *, void *, void *, void *, void *, uint64_t, void *) __attribute__((weak));
 
 // ---- host dylib loader & MTLD3D_CONFIG ---------------------------------------------------------
 typedef void *(*Direct3DCreate9Fn)(uint32_t sdk_version);
 typedef int32_t (*Direct3DCreate9ExFn)(uint32_t sdk_version, void **out);
+typedef int (*MtlD3DPresentHookFn)(uint32_t, void *, void *, void *, void *, void *, void *, uint64_t, void *);
+typedef void (*MtlD3DSetPresentHookFn)(MtlD3DPresentHookFn, void *);
 
 static pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_mode_state = -1; // -1 = unknown, 0 = legacy, 1 = mtld3d
@@ -157,6 +160,11 @@ static int ensure_loaded(void) {
         g_mode_state = 0;
         pthread_mutex_unlock(&g_init_mu);
         return 0;
+    }
+    MtlD3DSetPresentHookFn set_hook = (MtlD3DSetPresentHookFn)dlsym(g_dylib, "mtld3d_set_present_hook");
+    if (set_hook && fnv_mtld3d_present_hook) {
+        set_hook(fnv_mtld3d_present_hook, NULL);
+        fprintf(stderr, "[mtld3d-bridge] registered post-process present hook\n");
     }
     pthread_mutex_unlock(&g_init_mu);
     return 1;

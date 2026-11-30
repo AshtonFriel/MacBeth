@@ -1,0 +1,537 @@
+// Shared Metal post-processing present hook for mtld3d (Stage 4):
+// SMAA 1x, FXAA, MetalFX Spatial upscaling, and LSFG 3.1 frame generation.
+// Keeps all product post-processing inside this repo while mtld3d carries
+// only a tiny optional C present callback.
+#import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
+#import <QuartzCore/CAMetalLayer.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include "FNVDisplay.h"
+#include "FNVLSFG.h"
+#include "FNVPostProcess.h"
+
+extern int fnv_display_refresh(void);
+extern int fnv_display_vsync(void) __attribute__((weak));
+extern int fnv_display_max_fps(void) __attribute__((weak));
+extern int fnv_graphics_upscaler(void);
+extern int fnv_graphics_aa(void);
+
+// ---- Per-device cached pipelines & render targets (presenter thread only) ----------------------
+static id<MTLDevice> pp_dev;
+static id<MTLRenderPipelineState> pp_blit_pso;
+static id<MTLSamplerState> pp_nearest_samp, pp_linear_samp;
+
+static id<MTLRenderPipelineState> pp_smaa_edge_pso, pp_smaa_weight_pso, pp_smaa_blend_pso;
+static id<MTLTexture> pp_smaa_edges, pp_smaa_weights, pp_smaa_out;
+static int pp_smaa_failed;
+
+static id<MTLRenderPipelineState> pp_fxaa_pso;
+static id<MTLTexture> pp_fxaa_out;
+static int pp_fxaa_failed;
+
+static id<MTLFXSpatialScaler> pp_mfx_scaler;
+static id<MTLTexture> pp_mfx_out;
+static NSUInteger pp_mfx_in_w, pp_mfx_in_h, pp_mfx_out_w, pp_mfx_out_h;
+static MTLPixelFormat pp_mfx_in_fmt;
+
+// Stashed across phase 0 -> phase 1 when LSFG 3.1 presents a 2nd drawable
+static id<MTLTexture> pp_lsfg_real_tex;
+static double pp_lsfg_second_min_dur;
+static uint64_t pp_lsfg_last_ns;
+static double pp_lsfg_ema_dt = 1.0 / 30.0;
+static int pp_logged_active;
+
+static void pp_reset_device(id<MTLDevice> dev) {
+    if (pp_dev == dev) return;
+    pp_dev = dev;
+    pp_blit_pso = nil;
+    pp_nearest_samp = nil;
+    pp_linear_samp = nil;
+    pp_smaa_edge_pso = nil; pp_smaa_weight_pso = nil; pp_smaa_blend_pso = nil;
+    pp_smaa_edges = nil; pp_smaa_weights = nil; pp_smaa_out = nil;
+    pp_smaa_failed = 0;
+    pp_fxaa_pso = nil; pp_fxaa_out = nil; pp_fxaa_failed = 0;
+    pp_mfx_scaler = nil; pp_mfx_out = nil;
+    pp_mfx_in_w = pp_mfx_in_h = pp_mfx_out_w = pp_mfx_out_h = 0;
+    pp_lsfg_real_tex = nil;
+    pp_lsfg_last_ns = 0;
+    fnv_lsfg_reset();
+}
+
+static id<MTLTexture> pp_make_rt(id<MTLDevice> dev, MTLPixelFormat pf, NSUInteger w, NSUInteger h) {
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf
+                                                                                  width:w height:h mipmapped:NO];
+    td.storageMode = MTLStorageModePrivate;
+    td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    return [dev newTextureWithDescriptor:td];
+}
+
+static int pp_ensure_common(id<MTLDevice> dev, MTLPixelFormat dstFmt) {
+    if (!pp_nearest_samp) {
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterNearest;
+        pp_nearest_samp = [dev newSamplerStateWithDescriptor:sd];
+        sd.minFilter = sd.magFilter = MTLSamplerMinMagFilterLinear;
+        pp_linear_samp = [dev newSamplerStateWithDescriptor:sd];
+    }
+    if (pp_blit_pso) return 1;
+    NSString *src =
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct BV { float4 p [[position]]; float2 uv; };\n"
+        "vertex BV pp_vs(uint i [[vertex_id]]) {\n"
+        "  float2 q = float2((i << 1) & 2, i & 2);\n"
+        "  BV v; v.p = float4(q * 2.0 - 1.0, 0.0, 1.0); v.p.y = -v.p.y; v.uv = q; return v;\n"
+        "}\n"
+        "fragment float4 pp_blit_fs(BV v [[stage_in]], texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+        "  return t.sample(s, v.uv);\n"
+        "}\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    if (!lib) {
+        fprintf(stderr, "[mtld3d-pp] blit shader error: %s\n", err.localizedDescription.UTF8String);
+        return 0;
+    }
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [lib newFunctionWithName:@"pp_vs"];
+    d.fragmentFunction = [lib newFunctionWithName:@"pp_blit_fs"];
+    d.colorAttachments[0].pixelFormat = dstFmt;
+    pp_blit_pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!pp_blit_pso) {
+        fprintf(stderr, "[mtld3d-pp] blit PSO error: %s\n", err.localizedDescription.UTF8String);
+        return 0;
+    }
+    return 1;
+}
+
+static void pp_blit(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, int linear) {
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = dst;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!e) return;
+    [e setRenderPipelineState:pp_blit_pso];
+    [e setFragmentTexture:src atIndex:0];
+    [e setFragmentSamplerState:(linear ? pp_linear_samp : pp_nearest_samp) atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+}
+
+// ---- SMAA 1x -----------------------------------------------------------------------------------
+static int pp_smaa_ensure(id<MTLDevice> dev) {
+    if (pp_smaa_failed) return 0;
+    if (pp_smaa_edge_pso) return 1;
+    NSString *src =
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct SV { float4 p [[position]]; float2 uv; };\n"
+        "vertex SV smaa_vs(uint i [[vertex_id]]) {\n"
+        "  float2 q = float2((i << 1) & 2, i & 2);\n"
+        "  SV v; v.p = float4(q * 2.0 - 1.0, 0.0, 1.0); v.p.y = -v.p.y; v.uv = q; return v;\n"
+        "}\n"
+        "static inline float luma(float3 c) { return dot(c, float3(0.2126, 0.7152, 0.0722)); }\n"
+        "static inline float edge_delta(float3 a, float3 b) {\n"
+        "  float3 d = abs(a - b);\n"
+        "  return max(abs(luma(a) - luma(b)), 0.5 * max(d.r, max(d.g, d.b)));\n"
+        "}\n"
+        "fragment float2 smaa_edge_fs(SV v [[stage_in]], texture2d<float> col [[texture(0)]], sampler sN [[sampler(0)]]) {\n"
+        "  float2 px = 1.0 / float2(col.get_width(), col.get_height());\n"
+        "  float3 c = col.sample(sN, v.uv).rgb;\n"
+        "  float3 cL = col.sample(sN, v.uv + float2(-px.x, 0.0)).rgb;\n"
+        "  float3 cT = col.sample(sN, v.uv + float2(0.0, -px.y)).rgb;\n"
+        "  float dL = edge_delta(c, cL);\n"
+        "  float dT = edge_delta(c, cT);\n"
+        "  if (dL < 0.08 && dT < 0.08) return float2(0.0);\n"
+        "  float3 cR = col.sample(sN, v.uv + float2(px.x, 0.0)).rgb;\n"
+        "  float3 cB = col.sample(sN, v.uv + float2(0.0, px.y)).rgb;\n"
+        "  float3 cLL = col.sample(sN, v.uv + float2(-2.0 * px.x, 0.0)).rgb;\n"
+        "  float3 cTT = col.sample(sN, v.uv + float2(0.0, -2.0 * px.y)).rgb;\n"
+        "  float dR = edge_delta(c, cR), dB = edge_delta(c, cB);\n"
+        "  float dLL = edge_delta(cL, cLL), dTT = edge_delta(cT, cTT);\n"
+        "  float maxCross = max(max(dL, dR), max(dT, dB));\n"
+        "  float eH = (dT >= 0.08 && dT >= 0.5 * max(maxCross, dTT)) ? 1.0 : 0.0;\n"
+        "  float eV = (dL >= 0.08 && dL >= 0.5 * max(maxCross, dLL)) ? 1.0 : 0.0;\n"
+        "  return float2(eH, eV);\n"
+        "}\n"
+        "fragment float4 smaa_weight_fs(SV v [[stage_in]], texture2d<float> edges [[texture(0)]], sampler sN [[sampler(0)]]) {\n"
+        "  float2 px = 1.0 / float2(edges.get_width(), edges.get_height());\n"
+        "  float2 e = edges.sample(sN, v.uv).rg;\n"
+        "  float4 w = float4(0.0);\n"
+        "  if (e.r > 0.5) {\n"
+        "    float d1 = 0.0, d2 = 0.0;\n"
+        "    for (int k = 1; k < 16; k++) {\n"
+        "      if (edges.sample(sN, v.uv + float2(-float(k) * px.x, 0.0)).r <= 0.5) break;\n"
+        "      d1 += 1.0;\n"
+        "    }\n"
+        "    for (int k = 1; k < 16; k++) {\n"
+        "      if (edges.sample(sN, v.uv + float2(float(k) * px.x, 0.0)).r <= 0.5) break;\n"
+        "      d2 += 1.0;\n"
+        "    }\n"
+        "    float cTL = edges.sample(sN, v.uv + float2(-d1 * px.x, -px.y)).g;\n"
+        "    float cBL = edges.sample(sN, v.uv + float2(-d1 * px.x, 0.0)).g;\n"
+        "    float cTR = edges.sample(sN, v.uv + float2((d2 + 1.0) * px.x, -px.y)).g;\n"
+        "    float cBR = edges.sample(sN, v.uv + float2((d2 + 1.0) * px.x, 0.0)).g;\n"
+        "    float y1 = (cBL > 0.5 && cTL < 0.5) ? 0.5 : ((cTL > 0.5 && cBL < 0.5) ? -0.5 : 0.0);\n"
+        "    float y2 = (cBR > 0.5 && cTR < 0.5) ? 0.5 : ((cTR > 0.5 && cBR < 0.5) ? -0.5 : 0.0);\n"
+        "    float len = d1 + d2 + 1.0;\n"
+        "    float y = mix(y1, y2, (d1 + 0.5) / len);\n"
+        "    if (y1 * y2 > 0.0) y *= 0.25;\n"
+        "    w.r = max(y, 0.0); w.g = max(-y, 0.0);\n"
+        "  }\n"
+        "  if (e.g > 0.5) {\n"
+        "    float d1 = 0.0, d2 = 0.0;\n"
+        "    for (int k = 1; k < 16; k++) {\n"
+        "      if (edges.sample(sN, v.uv + float2(0.0, -float(k) * px.y)).g <= 0.5) break;\n"
+        "      d1 += 1.0;\n"
+        "    }\n"
+        "    for (int k = 1; k < 16; k++) {\n"
+        "      if (edges.sample(sN, v.uv + float2(0.0, float(k) * px.y)).g <= 0.5) break;\n"
+        "      d2 += 1.0;\n"
+        "    }\n"
+        "    float cLT = edges.sample(sN, v.uv + float2(-px.x, -d1 * px.y)).r;\n"
+        "    float cRT = edges.sample(sN, v.uv + float2(0.0, -d1 * px.y)).r;\n"
+        "    float cLB = edges.sample(sN, v.uv + float2(-px.x, (d2 + 1.0) * px.y)).r;\n"
+        "    float cRB = edges.sample(sN, v.uv + float2(0.0, (d2 + 1.0) * px.y)).r;\n"
+        "    float x1 = (cRT > 0.5 && cLT < 0.5) ? 0.5 : ((cLT > 0.5 && cRT < 0.5) ? -0.5 : 0.0);\n"
+        "    float x2 = (cRB > 0.5 && cLB < 0.5) ? 0.5 : ((cLB > 0.5 && cRB < 0.5) ? -0.5 : 0.0);\n"
+        "    float len = d1 + d2 + 1.0;\n"
+        "    float x = mix(x1, x2, (d1 + 0.5) / len);\n"
+        "    if (x1 * x2 > 0.0) x *= 0.25;\n"
+        "    w.b = max(x, 0.0); w.a = max(-x, 0.0);\n"
+        "  }\n"
+        "  return w;\n"
+        "}\n"
+        "fragment float4 smaa_blend_fs(SV v [[stage_in]], texture2d<float> col [[texture(0)]],\n"
+        "                              texture2d<float> weights [[texture(1)]],\n"
+        "                              sampler sN [[sampler(0)]], sampler sL [[sampler(1)]]) {\n"
+        "  float2 px = 1.0 / float2(col.get_width(), col.get_height());\n"
+        "  float2 w0 = weights.sample(sN, v.uv).rb;\n"
+        "  float wTop = w0.x, wLeft = w0.y;\n"
+        "  float wBot = weights.sample(sN, v.uv + float2(0.0, px.y)).g;\n"
+        "  float wRight = weights.sample(sN, v.uv + float2(px.x, 0.0)).a;\n"
+        "  float hMax = max(wTop, wBot), vMax = max(wLeft, wRight);\n"
+        "  if (hMax < 1e-5 && vMax < 1e-5) return col.sample(sN, v.uv);\n"
+        "  if (hMax > vMax) {\n"
+        "    float s = wTop + wBot;\n"
+        "    float4 c1 = col.sample(sL, v.uv + float2(0.0, -wTop * px.y));\n"
+        "    float4 c2 = col.sample(sL, v.uv + float2(0.0, wBot * px.y));\n"
+        "    return (c1 * wTop + c2 * wBot) / s;\n"
+        "  } else {\n"
+        "    float s = wLeft + wRight;\n"
+        "    float4 c1 = col.sample(sL, v.uv + float2(-wLeft * px.x, 0.0));\n"
+        "    float4 c2 = col.sample(sL, v.uv + float2(wRight * px.x, 0.0));\n"
+        "    return (c1 * wLeft + c2 * wRight) / s;\n"
+        "  }\n"
+        "}\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    if (!lib) {
+        fprintf(stderr, "[mtld3d-pp] SMAA shader error: %s\n", err.localizedDescription.UTF8String);
+        pp_smaa_failed = 1;
+        return 0;
+    }
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [lib newFunctionWithName:@"smaa_vs"];
+    d.fragmentFunction = [lib newFunctionWithName:@"smaa_edge_fs"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRG8Unorm;
+    pp_smaa_edge_pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!pp_smaa_edge_pso) { pp_smaa_failed = 1; return 0; }
+    d.fragmentFunction = [lib newFunctionWithName:@"smaa_weight_fs"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    pp_smaa_weight_pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!pp_smaa_weight_pso) { pp_smaa_edge_pso = nil; pp_smaa_failed = 1; return 0; }
+    d.fragmentFunction = [lib newFunctionWithName:@"smaa_blend_fs"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    pp_smaa_blend_pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!pp_smaa_blend_pso) { pp_smaa_edge_pso = nil; pp_smaa_weight_pso = nil; pp_smaa_failed = 1; return 0; }
+    return 1;
+}
+
+static id<MTLTexture> pp_run_smaa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> src) {
+    if (!src || src.pixelFormat != MTLPixelFormatBGRA8Unorm || !pp_smaa_ensure(dev)) return src;
+    NSUInteger w = src.width, h = src.height;
+    if (!pp_smaa_edges || pp_smaa_edges.width != w || pp_smaa_edges.height != h) {
+        pp_smaa_edges = pp_make_rt(dev, MTLPixelFormatRG8Unorm, w, h);
+        pp_smaa_weights = pp_make_rt(dev, MTLPixelFormatRGBA8Unorm, w, h);
+        pp_smaa_out = pp_make_rt(dev, MTLPixelFormatBGRA8Unorm, w, h);
+    }
+    if (!pp_smaa_edges || !pp_smaa_weights || !pp_smaa_out) return src;
+
+    MTLRenderPassDescriptor *rp1 = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp1.colorAttachments[0].texture = pp_smaa_edges;
+    rp1.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp1.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e1 = [cb renderCommandEncoderWithDescriptor:rp1];
+    [e1 setRenderPipelineState:pp_smaa_edge_pso];
+    [e1 setFragmentTexture:src atIndex:0];
+    [e1 setFragmentSamplerState:pp_nearest_samp atIndex:0];
+    [e1 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e1 endEncoding];
+
+    MTLRenderPassDescriptor *rp2 = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp2.colorAttachments[0].texture = pp_smaa_weights;
+    rp2.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp2.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e2 = [cb renderCommandEncoderWithDescriptor:rp2];
+    [e2 setRenderPipelineState:pp_smaa_weight_pso];
+    [e2 setFragmentTexture:pp_smaa_edges atIndex:0];
+    [e2 setFragmentSamplerState:pp_nearest_samp atIndex:0];
+    [e2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e2 endEncoding];
+
+    MTLRenderPassDescriptor *rp3 = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp3.colorAttachments[0].texture = pp_smaa_out;
+    rp3.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp3.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e3 = [cb renderCommandEncoderWithDescriptor:rp3];
+    [e3 setRenderPipelineState:pp_smaa_blend_pso];
+    [e3 setFragmentTexture:src atIndex:0];
+    [e3 setFragmentTexture:pp_smaa_weights atIndex:1];
+    [e3 setFragmentSamplerState:pp_nearest_samp atIndex:0];
+    [e3 setFragmentSamplerState:pp_linear_samp atIndex:1];
+    [e3 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e3 endEncoding];
+
+    return pp_smaa_out;
+}
+
+// ---- FXAA --------------------------------------------------------------------------------------
+static int pp_fxaa_ensure(id<MTLDevice> dev) {
+    if (pp_fxaa_failed) return 0;
+    if (pp_fxaa_pso) return 1;
+    NSString *src =
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct SV { float4 p [[position]]; float2 uv; };\n"
+        "vertex SV fxaa_vs(uint i [[vertex_id]]) {\n"
+        "  float2 q = float2((i << 1) & 2, i & 2);\n"
+        "  SV v; v.p = float4(q * 2.0 - 1.0, 0.0, 1.0); v.p.y = -v.p.y; v.uv = q; return v;\n"
+        "}\n"
+        "static inline float fxaa_luma(float3 c) { return dot(c, float3(0.299, 0.587, 0.114)); }\n"
+        "fragment float4 fxaa_fs(SV v [[stage_in]], texture2d<float> tex [[texture(0)]], sampler s [[sampler(0)]]) {\n"
+        "  float2 rcp = 1.0 / float2(tex.get_width(), tex.get_height());\n"
+        "  float3 rgbM  = tex.sample(s, v.uv).rgb;\n"
+        "  float3 rgbNW = tex.sample(s, v.uv + float2(-1.0, -1.0) * rcp).rgb;\n"
+        "  float3 rgbNE = tex.sample(s, v.uv + float2( 1.0, -1.0) * rcp).rgb;\n"
+        "  float3 rgbSW = tex.sample(s, v.uv + float2(-1.0,  1.0) * rcp).rgb;\n"
+        "  float3 rgbSE = tex.sample(s, v.uv + float2( 1.0,  1.0) * rcp).rgb;\n"
+        "  float lM = fxaa_luma(rgbM), lNW = fxaa_luma(rgbNW), lNE = fxaa_luma(rgbNE);\n"
+        "  float lSW = fxaa_luma(rgbSW), lSE = fxaa_luma(rgbSE);\n"
+        "  float lMin = min(lM, min(min(lNW, lNE), min(lSW, lSE)));\n"
+        "  float lMax = max(lM, max(max(lNW, lNE), max(lSW, lSE)));\n"
+        "  if (lMax - lMin < max(0.0312, lMax * 0.125)) return float4(rgbM, 1.0);\n"
+        "  float2 dir = float2(-((lNW + lNE) - (lSW + lSE)), ((lNW + lSW) - (lNE + lSE)));\n"
+        "  float dirReduce = max((lNW + lNE + lSW + lSE) * (0.25 * (1.0 / 8.0)), 1.0 / 128.0);\n"
+        "  float rcpDirMin = 1.0 / (min(abs(dir.x), abs(dir.y)) + dirReduce);\n"
+        "  dir = clamp(dir * rcpDirMin, float2(-8.0), float2(8.0)) * rcp;\n"
+        "  float3 rgbA = 0.5 * (tex.sample(s, v.uv + dir * (1.0 / 3.0 - 0.5)).rgb +\n"
+        "                      tex.sample(s, v.uv + dir * (2.0 / 3.0 - 0.5)).rgb);\n"
+        "  float3 rgbB = rgbA * 0.5 + 0.25 * (tex.sample(s, v.uv + dir * -0.5).rgb +\n"
+        "                                     tex.sample(s, v.uv + dir *  0.5).rgb);\n"
+        "  float lB = fxaa_luma(rgbB);\n"
+        "  return float4((lB < lMin || lB > lMax) ? rgbA : rgbB, 1.0);\n"
+        "}\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    if (!lib) { pp_fxaa_failed = 1; return 0; }
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [lib newFunctionWithName:@"fxaa_vs"];
+    d.fragmentFunction = [lib newFunctionWithName:@"fxaa_fs"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    pp_fxaa_pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!pp_fxaa_pso) { pp_fxaa_failed = 1; return 0; }
+    return 1;
+}
+
+static id<MTLTexture> pp_run_fxaa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> src) {
+    if (!src || src.pixelFormat != MTLPixelFormatBGRA8Unorm || !pp_fxaa_ensure(dev)) return src;
+    NSUInteger w = src.width, h = src.height;
+    if (!pp_fxaa_out || pp_fxaa_out.width != w || pp_fxaa_out.height != h) {
+        pp_fxaa_out = pp_make_rt(dev, MTLPixelFormatBGRA8Unorm, w, h);
+    }
+    if (!pp_fxaa_out) return src;
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = pp_fxaa_out;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+    [e setRenderPipelineState:pp_fxaa_pso];
+    [e setFragmentTexture:src atIndex:0];
+    [e setFragmentSamplerState:pp_linear_samp atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    return pp_fxaa_out;
+}
+
+// ---- MetalFX Spatial ---------------------------------------------------------------------------
+static id<MTLTexture> pp_run_metalfx(id<MTLDevice> dev, id<MTLCommandBuffer> cb,
+                                     id<MTLTexture> src, NSUInteger outW, NSUInteger outH) {
+    if (!src || !outW || !outH) return nil;
+    if (![MTLFXSpatialScalerDescriptor supportsDevice:dev]) return nil;
+    if (!pp_mfx_scaler || pp_mfx_in_w != src.width || pp_mfx_in_h != src.height ||
+        pp_mfx_out_w != outW || pp_mfx_out_h != outH || pp_mfx_in_fmt != src.pixelFormat) {
+        MTLFXSpatialScalerDescriptor *desc = [MTLFXSpatialScalerDescriptor new];
+        desc.colorTextureFormat = src.pixelFormat;
+        desc.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
+        desc.inputWidth = src.width;
+        desc.inputHeight = src.height;
+        desc.outputWidth = outW;
+        desc.outputHeight = outH;
+        desc.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+        pp_mfx_scaler = [desc newSpatialScalerWithDevice:dev];
+        if (!pp_mfx_scaler) return nil;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:outW height:outH mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = pp_mfx_scaler.outputTextureUsage | MTLTextureUsageShaderRead;
+        pp_mfx_out = [dev newTextureWithDescriptor:td];
+        if (!pp_mfx_out) { pp_mfx_scaler = nil; return nil; }
+        pp_mfx_in_w = src.width; pp_mfx_in_h = src.height;
+        pp_mfx_out_w = outW; pp_mfx_out_h = outH;
+        pp_mfx_in_fmt = src.pixelFormat;
+        fprintf(stderr, "[mtld3d-pp] MetalFX spatial %lux%lu -> %lux%lu\n",
+                (unsigned long)pp_mfx_in_w, (unsigned long)pp_mfx_in_h,
+                (unsigned long)pp_mfx_out_w, (unsigned long)pp_mfx_out_h);
+    }
+    MTLTextureUsage req = pp_mfx_scaler.colorTextureUsage;
+    if ((src.usage & req) != req) return nil;
+    pp_mfx_scaler.colorTexture = src;
+    pp_mfx_scaler.inputContentWidth = src.width;
+    pp_mfx_scaler.inputContentHeight = src.height;
+    pp_mfx_scaler.outputTexture = pp_mfx_out;
+    [pp_mfx_scaler encodeToCommandBuffer:cb];
+    return pp_mfx_out;
+}
+
+// ---- Entry point called by mtld3d presenter thread ---------------------------------------------
+int fnv_mtld3d_present_hook(
+    uint32_t phase,
+    void *device_p,
+    void *queue_p,
+    void *cb_p,
+    void *layer_p,
+    void *drawable_p,
+    void *source_p,
+    uint64_t seq,
+    void *userdata)
+{
+    (void)seq; (void)userdata;
+    @autoreleasepool {
+        if (phase == 1) {
+            // Post-commit phase for LSFG 3.1: present the real frame on a 2nd drawable.
+            id<MTLTexture> realTex = pp_lsfg_real_tex;
+            pp_lsfg_real_tex = nil;
+            if (!realTex || !queue_p || !layer_p) return 0;
+            id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queue_p;
+            CAMetalLayer *layer = (__bridge CAMetalLayer *)layer_p;
+            id<CAMetalDrawable> drawable2 = [layer nextDrawable];
+            if (!drawable2) return 0;
+            id<MTLCommandBuffer> cb2 = [queue commandBuffer];
+            if (!cb2) return 0;
+            pp_blit(cb2, realTex, drawable2.texture, 1);
+            if (pp_lsfg_second_min_dur > 0.0) {
+                [cb2 presentDrawable:drawable2 afterMinimumDuration:pp_lsfg_second_min_dur];
+            } else {
+                [cb2 presentDrawable:drawable2];
+            }
+            [cb2 commit];
+            return 1;
+        }
+
+        if (!device_p || !cb_p || !drawable_p || !source_p) return 0;
+        id<MTLDevice> dev = (__bridge id<MTLDevice>)device_p;
+        id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cb_p;
+        CAMetalLayer *layer = layer_p ? (__bridge CAMetalLayer *)layer_p : nil;
+        id<CAMetalDrawable> drawable = (__bridge id<CAMetalDrawable>)drawable_p;
+        id<MTLTexture> src = (__bridge id<MTLTexture>)source_p;
+
+        int aa = fnv_graphics_aa();
+        int lsfg_on = (fnv_lsfg_mode() > 0);
+        NSUInteger outW = drawable.texture.width;
+        NSUInteger outH = drawable.texture.height;
+        int want_mfx = (fnv_graphics_upscaler() == 1 && (src.width != outW || src.height != outH));
+
+        // Fast-path: nothing active -> let mtld3d run its own native present route.
+        if (!aa && !lsfg_on && !want_mfx) {
+            if (pp_lsfg_last_ns) { pp_lsfg_last_ns = 0; fnv_lsfg_reset(); }
+            return 0;
+        }
+
+        pp_reset_device(dev);
+        if (!pp_ensure_common(dev, drawable.texture.pixelFormat)) return 0;
+
+        if (!pp_logged_active) {
+            pp_logged_active = 1;
+            fprintf(stderr, "[mtld3d-pp] present hook active (AA=%s, upscaler=%s, LSFG=%s, %lux%lu -> %lux%lu)\n",
+                    aa == 1 ? "smaa" : (aa == 2 ? "fxaa" : "off"),
+                    want_mfx ? "metalfx" : "native",
+                    lsfg_on ? "on" : "off",
+                    (unsigned long)src.width, (unsigned long)src.height,
+                    (unsigned long)outW, (unsigned long)outH);
+        }
+
+        id<MTLTexture> final_tex = src;
+        if (aa == 1) final_tex = pp_run_smaa(dev, cb, final_tex) ?: final_tex;
+        else if (aa == 2) final_tex = pp_run_fxaa(dev, cb, final_tex) ?: final_tex;
+
+        if (want_mfx && (final_tex.width != outW || final_tex.height != outH)) {
+            id<MTLTexture> up = pp_run_metalfx(dev, cb, final_tex, outW, outH);
+            if (up) final_tex = up;
+        }
+
+        // mtld3d always keeps layer.displaySyncEnabled = NO and paces via
+        // presentDrawable:afterMinimumDuration: + returning paced (2 or 4).
+        int vsync_on = fnv_display_vsync ? fnv_display_vsync() : (getenv("FNV_NOVSYNC") ? 0 : 1);
+        int max_fps = fnv_display_max_fps ? fnv_display_max_fps() : (getenv("FNV_NOVSYNC") ? 0 : 60);
+        int ref_hz = fnv_display_refresh(); if (ref_hz < 60) ref_hz = 60;
+        double vsync_dur = (vsync_on && ref_hz > 0) ? (1.0 / (double)ref_hz) : 0.0;
+        double cap_dur = (max_fps > 0) ? (1.0 / (double)max_fps) : 0.0;
+        double min_dur = (cap_dur > vsync_dur) ? cap_dur : vsync_dur;
+
+        if (lsfg_on) {
+            uint64_t fnow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            if (pp_lsfg_last_ns && fnow > pp_lsfg_last_ns) {
+                double dt = (double)(fnow - pp_lsfg_last_ns) / 1e9;
+                if (dt > 0.002 && dt < 0.25) pp_lsfg_ema_dt = pp_lsfg_ema_dt * 0.8 + dt * 0.2;
+            }
+            pp_lsfg_last_ns = fnow;
+
+            double slot_dur = min_dur;
+            if (slot_dur <= 0.0) {
+                slot_dur = pp_lsfg_ema_dt * 0.5;
+                if (slot_dur > 1.0 / 24.0) slot_dur = 1.0 / 24.0;
+            }
+
+            id<MTLTexture> genTex = fnv_lsfg_encode(dev, cb, final_tex);
+            if (genTex) {
+                pp_blit(cb, genTex, drawable.texture, 1);
+                if (slot_dur > 0.0) {
+                    [cb presentDrawable:drawable afterMinimumDuration:slot_dur];
+                } else {
+                    [cb presentDrawable:drawable];
+                }
+                pp_lsfg_real_tex = final_tex;
+                pp_lsfg_second_min_dur = slot_dur;
+                return (min_dur > 0.0) ? 4 : 3;
+            }
+            pp_blit(cb, final_tex, drawable.texture, 1);
+            if (min_dur > 0.0) {
+                [cb presentDrawable:drawable afterMinimumDuration:min_dur];
+                return 2;
+            }
+            [cb presentDrawable:drawable];
+            return 1;
+        }
+
+        if (pp_lsfg_last_ns) { pp_lsfg_last_ns = 0; fnv_lsfg_reset(); }
+        pp_blit(cb, final_tex, drawable.texture, 1);
+        if (min_dur > 0.0) {
+            [cb presentDrawable:drawable afterMinimumDuration:min_dur];
+            return 2;
+        }
+        [cb presentDrawable:drawable];
+        return 1;
+    }
+}
