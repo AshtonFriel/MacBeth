@@ -8,6 +8,7 @@
 #include <string.h>
 #include "com.h"
 #include "d3d9_mtld3d.h"
+#include "FNVDisplay.h"
 #include "FNVGuestMemory.h"
 #include "FNVSurface.h"
 
@@ -87,6 +88,8 @@ int main(void) {
         uint32_t hr = call_com(d3d, 5, a_ident, 3);
         CHECK(hr == 0, "GetAdapterIdentifier returned D3D_OK");
         CHECK(MEM[ident] != 0 || MEM[ident + 512] != 0, "GetAdapterIdentifier populated Driver/Description");
+        CHECK(strcmp((const char *)(MEM + ident + 512), fnv_display_adapter_description()) == 0,
+              "GetAdapterIdentifier Description matches fnv_display_adapter_description()");
         printf("PASS GetAdapterIdentifier: driver='%s' desc='%s'\n",
                (const char *)(MEM + ident), (const char *)(MEM + ident + 512));
 

@@ -1,6 +1,6 @@
-# Handoff: Backend D3D9→Metal via `mtld3d` (Etapas 1 e 2)
+# Handoff: Backend D3D9→Metal via `mtld3d` (Etapas 1, 2 e 3)
 
-Data: 2026-11-29 · Branch: `feat/mtld3d-backend` · Status: **Etapas 1 e 2 concluídas e verificadas**
+Data: 2026-11-29 · Branch: `feat/mtld3d-backend` · Status: **Etapas 1, 2 e 3 (bring-up Fallout 3) concluídas e verificadas**
 
 ## 1. Resumo da decisão arquitetural
 
@@ -76,8 +76,37 @@ Exportados em `patches/mtld3d/`:
 
 ---
 
-## 4. Próximos passos (Etapa 3 — Bring-up em jogo real)
+## 4. Etapa 3 — Bring-up em jogo real (Fallout 3)
 
-1. Compilar um `.app` de jogo (ex.: Fallout 3 ou FNV) passando `--mtld3d-dylib /Users/pedro/git/mtld3d/windows/target/native/aarch64-apple-darwin/release/libd3d9.dylib` ao `tools/build.py game`.
-2. Executar com `FNV_RENDERER=mtld3d` e validar: boot → menu principal → load de save → gameplay, conferindo logs de métodos D3D9 não mapeados, shaders, queries, `Reset`/resize e performance de `Lock`/`LockRect` staging.
-3. Comparar A/B contra `FNV_RENDERER=legacy` nos 4 jogos (FO3, FNV, Oblivion, Skyrim) e decidir quais jogos promovem `mtld3d` e se há demanda para o present hook (Etapa 4: LSFG/SMAA/FXAA/gravação).
+### 4.1 Endurecimento pré-voo em `upstream/recomp/host/d3d9_mtld3d.c`
+- `configure_mtld3d_env()`: agora respeita `FNV_MTLD3D_CACHE_DIR` e `FNV_MTLD3D_LOG_DIR` quando definidos e cria automaticamente os diretórios (`ensure_dir_p`).
+- `IDirect3D9::GetAdapterMonitor` (slot 15): retorna `0x00070001u` (compatível com o legado `d3d9.c`).
+- `IDirect3D9::GetAdapterIdentifier` (slot 5): sobrescreve `Description` (offset `512`) com `fnv_display_adapter_description()`, mantendo paridade com o `sD3DDevice` gravado pelo launcher macOS (`FNVDisplay.c`/`OptionsFallout.m`/`OptionsSkyrim.m`). Sem isso, o check de startup do Fallout 3 (`g_6b9ad0`) detecta mismatch de GPU, destrói a pool de 6 threads do `BSWin32TaskletManager` e tenta lançar `FalloutLauncher.exe`, causando hang infinito em `NavMeshObstacleManager` (`g_6653b0`) ao carregar saves ou iniciar New Game. Coberto por asserção de regressão em `tests/mtld3d_bridge_test.m`.
+- `d3d9_mtld3d_load_surface_from_surface()`: adicionado fallback de cópia CPU via `LockRect` para superfícies lockáveis de mesmo formato quando `StretchRect` falha (ex.: `D3DPOOL_MANAGED` / `D3DPOOL_SYSTEMMEM`).
+- `after_present_hooks()`: log leve de progresso de frames (`frame=1`, `60` e a cada `300`).
+
+### 4.2 Build e verificação em Fallout 3 (`build/f3-mtld3d/Fallout 3.app`)
+- Build completo (`tools/build.py game --game fallout3 ... --mtld3d-dylib ... --no-call-trace --out build/f3-mtld3d`): **PASS** (396 objetos, `Contents/Frameworks/libmtld3d.dylib` assinado e verificado via `codesign --verify --deep --strict`).
+- **Gameplay interativo `FNV_RENDERER=mtld3d`:** **PASS** — menu principal, carregamento de save (**Continue**), renderização sem glitches visuais e bom FPS. (SMAA 1x e LSFG 3.1 seguem exclusivos do `legacy` até a Etapa 4.)
+- **Sanity check `FNV_RENDERER=legacy` (8s):** `LEGACY_BOOT_OK_8S` (69 frames, sem regressões).
+
+### 4.3 Comandos para teste interativo (A/B visual e gameplay)
+```bash
+# Modo mtld3d
+FNV_ROOT="/Users/pedro/Applications/Fallout 3.app/Contents/Resources/GameData" \
+FNV_RENDERER=mtld3d \
+"build/f3-mtld3d/Fallout 3.app/Contents/MacOS/Fallout3"
+
+# Modo legacy (mesmo .app)
+FNV_ROOT="/Users/pedro/Applications/Fallout 3.app/Contents/Resources/GameData" \
+FNV_RENDERER=legacy \
+"build/f3-mtld3d/Fallout 3.app/Contents/MacOS/Fallout3"
+```
+
+---
+
+## 5. Próximos passos
+
+1. Validar gameplay interativo no Fallout 3 (load de save, shaders, água/sombras, queries, resize/fullscreen, performance de `Lock`/`LockRect` staging) e commitar as melhorias em `d3d9_mtld3d.c`.
+2. Repetir a validação A/B nos demais jogos (FNV, Oblivion — verificando o hang após load documentado no `mtld3d` — e Skyrim).
+3. Decidir por jogo quais promovem `mtld3d` e se há demanda para a **Etapa 4** (present hook para LSFG/SMAA/FXAA/gravação).

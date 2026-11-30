@@ -6,12 +6,14 @@
 // Windowed=TRUE with the host NSView* (fnv_host_view), and stages Lock/LockRect/
 // LockBox pointers transiently in guest memory.
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/stat.h>
 #include "d3d9_mtld3d.h"
 #include "d3d9_backend.h"
 #include "FNVDisplay.h"
@@ -54,6 +56,19 @@ static const char *game_tag(void) {
 #endif
 }
 
+static void ensure_dir_p(const char *path) {
+    char tmp[512];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            if (mkdir(tmp, 0755) != 0 && errno != EEXIST) break;
+            *p = '/';
+        }
+    }
+    mkdir(tmp, 0755);
+}
+
 static void configure_mtld3d_env(void) {
     static int configured;
     if (configured) return;
@@ -63,13 +78,28 @@ static void configure_mtld3d_env(void) {
     if (!home || !home[0]) home = "/tmp";
     const char *tag = game_tag();
     char cache_dir[512], log_dir[512];
+    const char *env_cache = getenv("FNV_MTLD3D_CACHE_DIR");
+    const char *env_log = getenv("FNV_MTLD3D_LOG_DIR");
+    if (env_cache && env_cache[0]) {
+        snprintf(cache_dir, sizeof cache_dir, "%s", env_cache);
+    } else {
 #ifdef FNV_PROBE
-    snprintf(cache_dir, sizeof cache_dir, "/tmp/mtld3d-probe-cache");
-    snprintf(log_dir, sizeof log_dir, "/tmp/mtld3d-probe-logs");
+        snprintf(cache_dir, sizeof cache_dir, "/tmp/mtld3d-probe-cache");
 #else
-    snprintf(cache_dir, sizeof cache_dir, "%s/Library/Caches/fnv-macos/mtld3d/%s", home, tag);
-    snprintf(log_dir, sizeof log_dir, "%s/Library/Logs/mtld3d-%s", home, tag);
+        snprintf(cache_dir, sizeof cache_dir, "%s/Library/Caches/fnv-macos/mtld3d/%s", home, tag);
 #endif
+    }
+    if (env_log && env_log[0]) {
+        snprintf(log_dir, sizeof log_dir, "%s", env_log);
+    } else {
+#ifdef FNV_PROBE
+        snprintf(log_dir, sizeof log_dir, "/tmp/mtld3d-probe-logs");
+#else
+        snprintf(log_dir, sizeof log_dir, "%s/Library/Logs/mtld3d-%s", home, tag);
+#endif
+    }
+    ensure_dir_p(cache_dir);
+    ensure_dir_p(log_dir);
 #ifdef FNV_GAME_SKYRIM
     const char *spoof = "amd";
 #else
@@ -470,7 +500,18 @@ static void M_D3D_GetAdapterIdentifier(CPU *c) {
     memset(buf, 0, sizeof buf);
     typedef int32_t (*Fn)(void *, uint32_t, uint32_t, void *);
     int32_t hr = ((Fn)host_vtbl(host)[5])(host, adapter, flags, buf);
-    if (hr >= 0) memcpy(MEM + out_g, buf, 1100);
+    if (hr >= 0) {
+        // Keep Description aligned with sD3DDevice written by the macOS launcher
+        // (FNVDisplay.c). Bethesda's startup check compares Description against
+        // sD3DDevice and, on mismatch, tears down the BSWin32TaskletManager
+        // worker thread pool and tries to ShellExecute FalloutLauncher.exe.
+        const char *desc = fnv_display_adapter_description();
+        if (desc && desc[0]) {
+            memset(buf + 512, 0, 512);
+            snprintf((char *)(buf + 512), 512, "%s", desc);
+        }
+        memcpy(MEM + out_g, buf, 1100);
+    }
     RET(c, (uint32_t)hr, 4);
 }
 
@@ -587,6 +628,9 @@ static void M_Dev_ResetEx(CPU *c) { M_Dev_Reset_common(c, 1); }
 
 static void after_present_hooks(void) {
     g_present_frames++;
+    if (g_present_frames == 1 || g_present_frames == 60 || (g_present_frames % 300) == 0) {
+        fprintf(stderr, "[mtld3d-bridge] frame=%llu\n", (unsigned long long)g_present_frames);
+    }
     if (input_script_tick) input_script_tick(g_present_frames);
     if (fnv_wait_active) fnv_wait_active();
 }
@@ -919,7 +963,7 @@ static void M_Vol_GetContainer(CPU *c)  { M_GetContainer_common(c, 7); }
 static void M_Stub_NotImpl1(CPU *c) { RET(c, E_NOTIMPL, 2); }
 static void M_Stub_NotImpl2(CPU *c) { RET(c, E_NOTIMPL, 3); }
 static void M_Stub_NotImpl3(CPU *c) { RET(c, E_NOTIMPL, 4); }
-static void M_Stub_Zero1(CPU *c)    { RET(c, 0, 2); }
+static void M_D3D_GetAdapterMonitor(CPU *c) { RET(c, 0x00070001u, 2); }
 
 // ---- generic signature-driven forwarder --------------------------------------------------------
 typedef struct {
@@ -1092,7 +1136,7 @@ static void init_vtables(void) {
         G("uuuuu"),                    // 12: CheckDepthStencilMatch
         G("uuuu"),                     // 13: CheckDeviceFormatConversion
         G("uup"),                      // 14: GetDeviceCaps
-        M(M_Stub_Zero1),               // 15: GetAdapterMonitor
+        M(M_D3D_GetAdapterMonitor),    // 15: GetAdapterMonitor
         M(M_D3D_CreateDevice),         // 16: CreateDevice
         // IDirect3D9Ex
         G("up"),                       // 17: GetAdapterModeCountEx
@@ -1447,11 +1491,53 @@ int d3d9_mtld3d_load_surface_from_surface(uint32_t dst, uint32_t drect, uint32_t
     // Obtain device from dst surface (slot 3: GetDevice)
     void *hdev = NULL;
     typedef int32_t (*GetDevFn)(void *, void **);
-    if (((GetDevFn)host_vtbl(hdst)[3])(hdst, &hdev) < 0 || !hdev) return 0;
-    typedef int32_t (*StretchFn)(void *, void *, const void *, void *, const void *, uint32_t);
-    int32_t hr = ((StretchFn)host_vtbl(hdev)[34])(hdev, hsrc, srect ? MEM + srect : NULL,
-                                                  hdst, drect ? MEM + drect : NULL, filter);
-    typedef uint32_t (*RelFn)(void *);
-    ((RelFn)host_vtbl(hdev)[2])(hdev);
-    return hr >= 0;
+    if (((GetDevFn)host_vtbl(hdst)[3])(hdst, &hdev) >= 0 && hdev) {
+        typedef int32_t (*StretchFn)(void *, void *, const void *, void *, const void *, uint32_t);
+        int32_t hr = ((StretchFn)host_vtbl(hdev)[34])(hdev, hsrc, srect ? MEM + srect : NULL,
+                                                      hdst, drect ? MEM + drect : NULL, filter);
+        typedef uint32_t (*RelFn)(void *);
+        ((RelFn)host_vtbl(hdev)[2])(hdev);
+        if (hr >= 0) return 1;
+    }
+
+    // Fallback: CPU LockRect copy for same-format lockable surfaces
+    uint32_t sdesc[8] = {0}, ddesc[8] = {0};
+    typedef int32_t (*DescFn)(void *, void *);
+    if (((DescFn)host_vtbl(hsrc)[12])(hsrc, sdesc) < 0) return 0;
+    if (((DescFn)host_vtbl(hdst)[12])(hdst, ddesc) < 0) return 0;
+    if (sdesc[0] != ddesc[0]) return 0;
+
+    uint32_t sx0 = srect ? G32(srect + 0) : 0, sy0 = srect ? G32(srect + 4) : 0;
+    uint32_t sx1 = srect ? G32(srect + 8) : sdesc[6], sy1 = srect ? G32(srect + 12) : sdesc[7];
+    uint32_t dx0 = drect ? G32(drect + 0) : 0, dy0 = drect ? G32(drect + 4) : 0;
+    uint32_t dx1 = drect ? G32(drect + 8) : ddesc[6], dy1 = drect ? G32(drect + 12) : ddesc[7];
+    if (sx1 <= sx0 || sy1 <= sy0 || dx1 <= dx0 || dy1 <= dy0) return 0;
+    uint32_t cw = sx1 - sx0, ch = sy1 - sy0;
+    if (cw > dx1 - dx0) cw = dx1 - dx0;
+    if (ch > dy1 - dy0) ch = dy1 - dy0;
+
+    HostLockedRect slr = {0, NULL}, dlr = {0, NULL};
+    typedef int32_t (*LockFn)(void *, HostLockedRect *, const void *, uint32_t);
+    typedef int32_t (*UnlockFn)(void *);
+    if (((LockFn)host_vtbl(hsrc)[13])(hsrc, &slr, NULL, D3DLOCK_READONLY) < 0 || !slr.pBits) return 0;
+    if (((LockFn)host_vtbl(hdst)[13])(hdst, &dlr, NULL, 0) < 0 || !dlr.pBits) {
+        ((UnlockFn)host_vtbl(hsrc)[14])(hsrc);
+        return 0;
+    }
+
+    int blk = d3d_fmt_block(sdesc[0]);
+    uint32_t rows = blk ? (ch + 3u) / 4u : ch;
+    uint32_t row_bytes = blk ? ((cw + 3u) / 4u) * (uint32_t)blk : cw * (uint32_t)d3d_fmt_bpp(sdesc[0]);
+    uint32_t s_yoff = blk ? (sy0 / 4u) : sy0;
+    uint32_t d_yoff = blk ? (dy0 / 4u) : dy0;
+    uint32_t s_xoff = blk ? (sx0 / 4u) * (uint32_t)blk : sx0 * (uint32_t)d3d_fmt_bpp(sdesc[0]);
+    uint32_t d_xoff = blk ? (dx0 / 4u) * (uint32_t)blk : dx0 * (uint32_t)d3d_fmt_bpp(sdesc[0]);
+    for (uint32_t r = 0; r < rows; r++) {
+        const uint8_t *sp = (const uint8_t *)slr.pBits + (size_t)(s_yoff + r) * (size_t)slr.Pitch + s_xoff;
+        uint8_t *dp = (uint8_t *)dlr.pBits + (size_t)(d_yoff + r) * (size_t)dlr.Pitch + d_xoff;
+        memcpy(dp, sp, row_bytes);
+    }
+    ((UnlockFn)host_vtbl(hdst)[14])(hdst);
+    ((UnlockFn)host_vtbl(hsrc)[14])(hsrc);
+    return 1;
 }
