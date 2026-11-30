@@ -1,7 +1,10 @@
 // Shared Metal post-processing present hook for mtld3d (Stage 4):
-// SMAA 1x, FXAA, MetalFX Spatial upscaling, and LSFG 3.1 frame generation.
+// SMAA 1x, FXAA, MetalFX Spatial upscaling, LSFG 3.1 frame generation, and FNV_RECORD.
 // Keeps all product post-processing inside this repo while mtld3d carries
 // only a tiny optional C present callback.
+#import <AVFoundation/AVFoundation.h>
+#import <CoreMedia/CoreMedia.h>
+#import <CoreVideo/CoreVideo.h>
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
@@ -121,6 +124,104 @@ static void pp_blit(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> 
     [e setFragmentSamplerState:(linear ? pp_linear_samp : pp_nearest_samp) atIndex:0];
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e endEncoding];
+}
+
+// ---- Recorder (FNV_RECORD=<file.mov>, FNV_RECORD_SIZE=WxH) ------------------------------------
+static AVAssetWriter *pp_rec_writer;
+static AVAssetWriterInput *pp_rec_input;
+static AVAssetWriterInputPixelBufferAdaptor *pp_rec_adaptor;
+static CVMetalTextureCacheRef pp_rec_cache;
+static dispatch_queue_t pp_rec_q;
+static uint64_t pp_rec_t0, pp_rec_frames, pp_rec_dropped;
+static int pp_rec_w, pp_rec_h, pp_rec_on, pp_rec_tried;
+
+static void pp_rec_finish(void) {
+    if (!pp_rec_on) return;
+    pp_rec_on = 0;
+    dispatch_sync(pp_rec_q, ^{});
+    [pp_rec_input markAsFinished];
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    [pp_rec_writer finishWritingWithCompletionHandler:^{ dispatch_semaphore_signal(done); }];
+    dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+    fprintf(stderr, "[rec] finished %s: %llu frames, %llu dropped, status %ld\n",
+            pp_rec_writer.outputURL.path.UTF8String,
+            (unsigned long long)pp_rec_frames, (unsigned long long)pp_rec_dropped,
+            (long)pp_rec_writer.status);
+}
+
+static void pp_rec_init(id<MTLDevice> dev) {
+    if (pp_rec_tried) return;
+    pp_rec_tried = 1;
+    const char *path = getenv("FNV_RECORD");
+    if (!path || !path[0]) return;
+    pp_rec_w = 1920; pp_rec_h = 1080;
+    const char *sz = getenv("FNV_RECORD_SIZE");
+    if (sz) sscanf(sz, "%dx%d", &pp_rec_w, &pp_rec_h);
+    NSURL *url = [NSURL fileURLWithPath:@(path)];
+    [[NSFileManager defaultManager] removeItemAtURL:url error:nil];
+    NSError *err = nil;
+    pp_rec_writer = [AVAssetWriter assetWriterWithURL:url fileType:AVFileTypeQuickTimeMovie error:&err];
+    if (!pp_rec_writer) { fprintf(stderr, "[rec] %s\n", err.localizedDescription.UTF8String); return; }
+    pp_rec_writer.movieFragmentInterval = CMTimeMake(5, 1);
+    NSDictionary *vs = @{
+        AVVideoCodecKey: AVVideoCodecTypeH264,
+        AVVideoWidthKey: @(pp_rec_w),
+        AVVideoHeightKey: @(pp_rec_h),
+        AVVideoCompressionPropertiesKey: @{
+            AVVideoAverageBitRateKey: @(16000000),
+            AVVideoExpectedSourceFrameRateKey: @60,
+            AVVideoMaxKeyFrameIntervalKey: @120,
+        },
+    };
+    pp_rec_input = [AVAssetWriterInput assetWriterInputWithMediaType:AVMediaTypeVideo outputSettings:vs];
+    pp_rec_input.expectsMediaDataInRealTime = YES;
+    pp_rec_adaptor = [AVAssetWriterInputPixelBufferAdaptor assetWriterInputPixelBufferAdaptorWithAssetWriterInput:pp_rec_input
+        sourcePixelBufferAttributes:@{
+            (id)kCVPixelBufferPixelFormatTypeKey: @(kCVPixelFormatType_32BGRA),
+            (id)kCVPixelBufferWidthKey: @(pp_rec_w),
+            (id)kCVPixelBufferHeightKey: @(pp_rec_h),
+            (id)kCVPixelBufferMetalCompatibilityKey: @YES,
+            (id)kCVPixelBufferIOSurfacePropertiesKey: @{},
+        }];
+    [pp_rec_writer addInput:pp_rec_input];
+    if (![pp_rec_writer startWriting]) {
+        fprintf(stderr, "[rec] startWriting: %s\n", pp_rec_writer.error.localizedDescription.UTF8String);
+        return;
+    }
+    [pp_rec_writer startSessionAtSourceTime:kCMTimeZero];
+    CVMetalTextureCacheCreate(NULL, NULL, dev, NULL, &pp_rec_cache);
+    pp_rec_q = dispatch_queue_create("fnv.mtld3d.rec", DISPATCH_QUEUE_SERIAL);
+    pp_rec_on = 1;
+    atexit(pp_rec_finish);
+    fprintf(stderr, "[rec] recording %dx%d to %s (mtld3d)\n", pp_rec_w, pp_rec_h, path);
+}
+
+static void pp_rec_frame(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> src) {
+    if (!pp_rec_tried) pp_rec_init(dev);
+    if (!pp_rec_on || !src || src.sampleCount > 1) return;
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!pp_rec_t0) pp_rec_t0 = now;
+    if (!pp_rec_input.readyForMoreMediaData || !pp_rec_adaptor.pixelBufferPool) { pp_rec_dropped++; return; }
+    CVPixelBufferRef pb = NULL;
+    if (CVPixelBufferPoolCreatePixelBuffer(NULL, pp_rec_adaptor.pixelBufferPool, &pb) != kCVReturnSuccess) {
+        pp_rec_dropped++; return;
+    }
+    CVMetalTextureRef mt = NULL;
+    CVMetalTextureCacheCreateTextureFromImage(NULL, pp_rec_cache, pb, NULL, MTLPixelFormatBGRA8Unorm,
+                                              (size_t)pp_rec_w, (size_t)pp_rec_h, 0, &mt);
+    id<MTLTexture> dst = mt ? CVMetalTextureGetTexture(mt) : nil;
+    if (!dst) { if (mt) CFRelease(mt); CVPixelBufferRelease(pb); pp_rec_dropped++; return; }
+    pp_blit(cb, src, dst, 1);
+    CMTime t = CMTimeMake((int64_t)((now - pp_rec_t0) / 1000), 1000000);
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        (void)b;
+        dispatch_async(pp_rec_q, ^{
+            if (pp_rec_on && pp_rec_input.readyForMoreMediaData &&
+                [pp_rec_adaptor appendPixelBuffer:pb withPresentationTime:t]) pp_rec_frames++;
+            else pp_rec_dropped++;
+            CFRelease(mt); CVPixelBufferRelease(pb);
+        });
+    }];
 }
 
 // ---- SMAA 1x -----------------------------------------------------------------------------------
@@ -452,12 +553,14 @@ int fnv_mtld3d_present_hook(
         int raw_aa = fnv_graphics_aa();
         int aa = (raw_aa == 1 || raw_aa == 2) ? raw_aa : 0;
         int lsfg_on = (fnv_lsfg_mode() > 0);
+        const char *rec_env = getenv("FNV_RECORD");
+        int want_rec = (rec_env && rec_env[0] != '\0');
         NSUInteger outW = drawable.texture.width;
         NSUInteger outH = drawable.texture.height;
         int want_mfx = (fnv_graphics_upscaler() == 1 && (src.width != outW || src.height != outH));
 
         // Fast-path: nothing active -> let mtld3d run its own native present route.
-        if (!aa && !lsfg_on && !want_mfx) {
+        if (!aa && !lsfg_on && !want_mfx && !want_rec) {
             if (pp_lsfg_last_ns) { pp_lsfg_last_ns = 0; fnv_lsfg_reset(); }
             return 0;
         }
@@ -467,10 +570,11 @@ int fnv_mtld3d_present_hook(
 
         if (!pp_logged_active) {
             pp_logged_active = 1;
-            fprintf(stderr, "[mtld3d-pp] present hook active (AA=%s, upscaler=%s, LSFG=%s, %lux%lu -> %lux%lu)\n",
+            fprintf(stderr, "[mtld3d-pp] present hook active (AA=%s, upscaler=%s, LSFG=%s, rec=%s, %lux%lu -> %lux%lu)\n",
                     aa == 1 ? "smaa" : (aa == 2 ? "fxaa" : "off"),
                     want_mfx ? "metalfx" : "native",
                     lsfg_on ? "on" : "off",
+                    want_rec ? "on" : "off",
                     (unsigned long)src.width, (unsigned long)src.height,
                     (unsigned long)outW, (unsigned long)outH);
         }
@@ -483,6 +587,7 @@ int fnv_mtld3d_present_hook(
             id<MTLTexture> up = pp_run_metalfx(dev, cb, final_tex, outW, outH);
             if (up) final_tex = up;
         }
+        if (want_rec) pp_rec_frame(dev, cb, final_tex);
 
         // mtld3d always keeps layer.displaySyncEnabled = NO and paces via
         // presentDrawable:afterMinimumDuration: + returning paced (2 or 4).
