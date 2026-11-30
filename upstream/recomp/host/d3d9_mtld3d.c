@@ -1,4 +1,4 @@
-// Direct3D 9 32-bit guest -> 64-bit native mtld3d COM bridge (FNV_RENDERER=mtld3d).
+// Direct3D 9 32-bit guest -> 64-bit native mtld3d COM bridge (default when bundled; FNV_RENDERER=legacy for fallback).
 //
 // Loads libmtld3d.dylib (built from mtld3d feat/native-d3d) lazily via dlopen,
 // wraps every 64-bit host COM object in a 32-bit guest COM proxy (via com.c),
@@ -174,7 +174,8 @@ int d3d9_mtld3d_active(void) {
     int st = __atomic_load_n(&g_mode_state, __ATOMIC_ACQUIRE);
     if (st >= 0) return st;
     const char *env = getenv("FNV_RENDERER");
-    int want = (env && strcasecmp(env, "mtld3d") == 0) ? 1 : 0;
+    // Default to mtld3d whenever libmtld3d.dylib is available; FNV_RENDERER=legacy opts into legacy.
+    int want = (env && strcasecmp(env, "legacy") == 0) ? 0 : 1;
     if (want && !ensure_loaded()) want = 0;
     __atomic_store_n(&g_mode_state, want, __ATOMIC_RELEASE);
     return want;

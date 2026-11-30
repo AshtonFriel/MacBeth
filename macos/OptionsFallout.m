@@ -11,7 +11,11 @@
 
 static BOOL isMtld3dBackend(void) {
     const char *r = getenv("FNV_RENDERER");
-    return (r && strcmp(r, "mtld3d") == 0);
+    if (r && strcasecmp(r, "legacy") == 0) return NO;
+    const char *envDylib = getenv("FNV_MTLD3D_DYLIB");
+    if (envDylib && envDylib[0] && [NSFileManager.defaultManager fileExistsAtPath:@(envDylib)]) return YES;
+    NSString *fwPath = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"libmtld3d.dylib"];
+    return (fwPath && [NSFileManager.defaultManager fileExistsAtPath:fwPath]);
 }
 
 static NSString *prefKey(NSString *suffix) {
