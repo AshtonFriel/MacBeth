@@ -46,6 +46,9 @@ STEAMWORKS_SHA256="3be79e6bdf53c86210267bf39f46362bb839130896006aec26364c5efc37e
 GOGDL_VERSION="v1.4.0"
 GOGDL_URL="https://github.com/Heroic-Games-Launcher/heroic-gogdl/releases/download/v1.4.0/gogdl_macos_arm64"
 GOGDL_SHA256="af167d29ca822f495ff677d03c40bb9d6dc5535dac1f30d71775c91fe844149c"
+MTLD3D_RELEASE_TAG="mtld3d-v0.15.5-p3"
+MTLD3D_URL="https://github.com/pedroh77/Fallout-ElderScrolls-macOS-Port/releases/download/${MTLD3D_RELEASE_TAG}/libmtld3d-macos-arm64.dylib"
+MTLD3D_SHA256_URL="${MTLD3D_URL}.sha256"
 GOG_AUTH_URL="https://auth.gog.com/auth?client_id=46899977096215655&redirect_uri=https%3A%2F%2Fembed.gog.com%2Fon_login_success%3Forigin%3Dclient&response_type=code&layout=client2"
 GOG_FNV_ID="1454587428"
 GOG_FO3_ID="1454315831"
@@ -239,6 +242,8 @@ Options:
   --unpack-drm                  Unattended: strip SteamStub DRM with Steamless + Mono
   --no-steam                    Keep Steam builds offline (skip launcher & overlay)
   --with-steam                  Enable Steam launcher & Overlay for Fallout 3 / Oblivion Steam
+  --mtld3d-dylib <path>         Use a local prebuilt libmtld3d.dylib instead of downloading
+  --no-mtld3d                   Skip bundling mtld3d (build with legacy Metal backend only)
   -h, --help                    Show this help message and exit
 
 Arguments:
@@ -293,6 +298,13 @@ while [ $# -gt 0 ]; do
 		--unpack-drm) UNPACK_DRM=yes ;;
 		--no-steam) NO_STEAM=yes ;;
 		--with-steam) WITH_STEAM=yes ;;
+		--no-mtld3d) NO_MTLD3D=yes ;;
+		--mtld3d-dylib)
+			shift
+			[ $# -gt 0 ] || die "--mtld3d-dylib requires a file path."
+			MTLD3D_LOCAL_DYLIB="$1"
+			;;
+		--mtld3d-dylib=*) MTLD3D_LOCAL_DYLIB="${1#--mtld3d-dylib=}" ;;
 		--game)
 			shift
 			[ $# -gt 0 ] || die "--game requires an argument (fnv, fallout3, skyrim, or oblivion)."
@@ -2343,6 +2355,53 @@ elif [ "$GAME_ID" = oblivion ] && [ "$NO_STEAM" != yes ] && { [ "$ACTUAL_SHA" = 
 	ok "Building Oblivion standalone offline (default; pass --with-steam for Steam Overlay)"
 fi
 
+MTLD3D_BUILD_ARGS=()
+if [ "${NO_MTLD3D:-no}" != yes ]; then
+	MTLD3D_DYLIB=""
+	if [ -n "${MTLD3D_LOCAL_DYLIB:-}" ] && [ -f "$MTLD3D_LOCAL_DYLIB" ]; then
+		MTLD3D_DYLIB="$MTLD3D_LOCAL_DYLIB"
+	elif [ -n "${FNV_MTLD3D_DYLIB:-}" ] && [ -f "$FNV_MTLD3D_DYLIB" ]; then
+		MTLD3D_DYLIB="$FNV_MTLD3D_DYLIB"
+	else
+		MTLD3D_CACHE_DIR="$CACHE_ROOT/mtld3d/$MTLD3D_RELEASE_TAG"
+		MTLD3D_CACHED="$MTLD3D_CACHE_DIR/libmtld3d-macos-arm64.dylib"
+		mkdir -p "$MTLD3D_CACHE_DIR"
+		if [ ! -f "$MTLD3D_CACHED" ]; then
+			printf '  %sDownloading native mtld3d renderer (%s)...%s\n' "$DIM" "$MTLD3D_RELEASE_TAG" "$RESET"
+			MTLD3D_TMP="$MTLD3D_CACHED.tmp.$$"
+			MTLD3D_SHA_TMP="$MTLD3D_CACHED.sha256.tmp.$$"
+			if curl -fsSL --retry 3 -o "$MTLD3D_TMP" "$MTLD3D_URL"; then
+				MTLD3D_OK=yes
+				if curl -fsSL --retry 2 -o "$MTLD3D_SHA_TMP" "$MTLD3D_SHA256_URL" 2>/dev/null; then
+					EXPECTED_MTLD3D_SHA="$(awk '{print $1}' "$MTLD3D_SHA_TMP")"
+					ACTUAL_MTLD3D_SHA="$(shasum -a 256 "$MTLD3D_TMP" | awk '{print $1}')"
+					if [ -n "$EXPECTED_MTLD3D_SHA" ] && [ "$ACTUAL_MTLD3D_SHA" != "$EXPECTED_MTLD3D_SHA" ]; then
+						warn "mtld3d SHA-256 mismatch (expected $EXPECTED_MTLD3D_SHA, got $ACTUAL_MTLD3D_SHA); skipping mtld3d"
+						MTLD3D_OK=no
+					fi
+				fi
+				rm -f "$MTLD3D_SHA_TMP"
+				if [ "$MTLD3D_OK" = yes ]; then
+					mv -f "$MTLD3D_TMP" "$MTLD3D_CACHED"
+					chmod 755 "$MTLD3D_CACHED"
+				else
+					rm -f "$MTLD3D_TMP"
+				fi
+			else
+				rm -f "$MTLD3D_TMP" "$MTLD3D_SHA_TMP"
+				warn "Could not download libmtld3d-macos-arm64.dylib; falling back to legacy Metal backend"
+			fi
+		fi
+		[ -f "$MTLD3D_CACHED" ] && MTLD3D_DYLIB="$MTLD3D_CACHED"
+	fi
+	if [ -n "$MTLD3D_DYLIB" ]; then
+		MTLD3D_BUILD_ARGS=(--mtld3d-dylib "$MTLD3D_DYLIB")
+		ok "Bundling native mtld3d renderer (default; pass FNV_RENDERER=legacy to use legacy Metal)"
+	fi
+else
+	ok "Skipping mtld3d (--no-mtld3d); using legacy Metal backend"
+fi
+
 printf '  %sCompiling translation units with Apple Clang (cached incrementally)...%s\n' "$DIM" "$RESET"
 python3 "$SCRIPT_DIR/tools/build.py" game \
 	--game "$GAME_ID" \
@@ -2354,6 +2413,7 @@ python3 "$SCRIPT_DIR/tools/build.py" game \
 	--out "$BUILD_OUT" \
 	--app-name "$APP_NAME" \
 	${STEAM_BUILD_ARGS[@]+"${STEAM_BUILD_ARGS[@]}"} \
+	${MTLD3D_BUILD_ARGS[@]+"${MTLD3D_BUILD_ARGS[@]}"} \
 	--no-call-trace
 
 APP="$BUILD_OUT/$APP_NAME.app"
