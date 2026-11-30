@@ -38,6 +38,7 @@ static MTLPixelFormat pp_mfx_in_fmt;
 
 // Stashed across phase 0 -> phase 1 when LSFG 3.1 presents a 2nd drawable
 static id<MTLTexture> pp_lsfg_real_tex;
+static id<MTLTexture> pp_lsfg_real_copy;
 static double pp_lsfg_second_min_dur;
 static uint64_t pp_lsfg_last_ns;
 static double pp_lsfg_ema_dt = 1.0 / 30.0;
@@ -56,6 +57,7 @@ static void pp_reset_device(id<MTLDevice> dev) {
     pp_mfx_scaler = nil; pp_mfx_out = nil;
     pp_mfx_in_w = pp_mfx_in_h = pp_mfx_out_w = pp_mfx_out_h = 0;
     pp_lsfg_real_tex = nil;
+    pp_lsfg_real_copy = nil;
     pp_lsfg_last_ns = 0;
     fnv_lsfg_reset();
 }
@@ -447,7 +449,8 @@ int fnv_mtld3d_present_hook(
         id<CAMetalDrawable> drawable = (__bridge id<CAMetalDrawable>)drawable_p;
         id<MTLTexture> src = (__bridge id<MTLTexture>)source_p;
 
-        int aa = fnv_graphics_aa();
+        int raw_aa = fnv_graphics_aa();
+        int aa = (raw_aa == 1 || raw_aa == 2) ? raw_aa : 0;
         int lsfg_on = (fnv_lsfg_mode() > 0);
         NSUInteger outW = drawable.texture.width;
         NSUInteger outH = drawable.texture.height;
@@ -506,13 +509,35 @@ int fnv_mtld3d_present_hook(
 
             id<MTLTexture> genTex = fnv_lsfg_encode(dev, cb, final_tex);
             if (genTex) {
+                // Snapshot final_tex inside cb BEFORE mtld3d commits cb and wakes
+                // the submit thread; otherwise when AA/MetalFX are off (e.g. MSAA),
+                // final_tex is mtld3d's live backbuffer and frame N+1 overwrites it
+                // before phase 1 presents frame N, causing N-0.5 -> N+1 -> N+0.5 tremor.
+                NSUInteger fw = final_tex.width, fh = final_tex.height;
+                if (!pp_lsfg_real_copy || pp_lsfg_real_copy.width != fw ||
+                    pp_lsfg_real_copy.height != fh || pp_lsfg_real_copy.pixelFormat != final_tex.pixelFormat) {
+                    pp_lsfg_real_copy = pp_make_rt(dev, final_tex.pixelFormat, fw, fh);
+                }
+                id<MTLTexture> snap = final_tex;
+                if (pp_lsfg_real_copy) {
+                    id<MTLBlitCommandEncoder> bc = [cb blitCommandEncoder];
+                    if (bc) {
+                        [bc copyFromTexture:final_tex sourceSlice:0 sourceLevel:0
+                               sourceOrigin:MTLOriginMake(0, 0, 0)
+                                 sourceSize:MTLSizeMake(fw, fh, 1)
+                                  toTexture:pp_lsfg_real_copy destinationSlice:0 destinationLevel:0
+                          destinationOrigin:MTLOriginMake(0, 0, 0)];
+                        [bc endEncoding];
+                        snap = pp_lsfg_real_copy;
+                    }
+                }
                 pp_blit(cb, genTex, drawable.texture, 1);
                 if (slot_dur > 0.0) {
                     [cb presentDrawable:drawable afterMinimumDuration:slot_dur];
                 } else {
                     [cb presentDrawable:drawable];
                 }
-                pp_lsfg_real_tex = final_tex;
+                pp_lsfg_real_tex = snap;
                 pp_lsfg_second_min_dur = slot_dur;
                 return (min_dur > 0.0) ? 4 : 3;
             }

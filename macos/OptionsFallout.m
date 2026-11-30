@@ -9,6 +9,11 @@
 #include <stdlib.h>
 #include <string.h>
 
+static BOOL isMtld3dBackend(void) {
+    const char *r = getenv("FNV_RENDERER");
+    return (r && strcmp(r, "mtld3d") == 0);
+}
+
 static NSString *prefKey(NSString *suffix) {
     return [GAME_PREF_PREFIX stringByAppendingString:suffix];
 }
@@ -17,7 +22,7 @@ typedef struct {
     int preset;                  // 0=Keep FalloutPrefs.ini, 1=Low, 2=Medium, 3=High, 4=Ultra
     unsigned renderScale;        // 50..100 (default 100 = Native)
     int upscaler;                // 0=Bilinear, 1=MetalFX Spatial
-    int antiAliasing;            // 0=Off, 1=SMAA, 2=FXAA (Metal post-process)
+    int antiAliasing;            // 0=Off, 1=SMAA, 2=FXAA, 3=MSAA 2x, 4=MSAA 4x, 5=MSAA 8x (mtld3d)
     int anisotropy;              // 0, 2, 4, 8, 15
     int screenEffects;           // 0=None, 1=Bloom, 2=HDR
     BOOL vsync;                  // iPresentInterval (0/1)
@@ -275,7 +280,8 @@ static FalloutOptions loadFalloutOptions(void) {
     if (opts.upscaler < 0 || opts.upscaler > 1) opts.upscaler = 1;
     id aaObj = [ud objectForKey:prefKey(@"AntiAliasing")];
     opts.antiAliasing = aaObj ? (int)[aaObj integerValue] : 0;
-    if (opts.antiAliasing < 0 || opts.antiAliasing > 2) opts.antiAliasing = 0;
+    int maxAA = isMtld3dBackend() ? 5 : 2;
+    if (opts.antiAliasing < 0 || opts.antiAliasing > maxAA) opts.antiAliasing = 0;
 
     id aObj = [ud objectForKey:prefKey(@"Anisotropy")];
     if (aObj) { opts.anisotropy = clampInt((int)[aObj integerValue], 0, 15); }
@@ -1253,7 +1259,12 @@ static void saveFalloutOptions(FalloutOptions opts) {
     [self.aaPopup addItemWithTitle:@"Off"]; self.aaPopup.lastItem.tag = 0;
     [self.aaPopup addItemWithTitle:@"SMAA 1x (Post-Process)"]; self.aaPopup.lastItem.tag = 1;
     [self.aaPopup addItemWithTitle:@"FXAA (Post-Process)"]; self.aaPopup.lastItem.tag = 2;
-    [self.aaPopup selectItemWithTag:opts.antiAliasing];
+    if (isMtld3dBackend()) {
+        [self.aaPopup addItemWithTitle:@"MSAA 2x (Hardware)"]; self.aaPopup.lastItem.tag = 3;
+        [self.aaPopup addItemWithTitle:@"MSAA 4x (Hardware)"]; self.aaPopup.lastItem.tag = 4;
+        [self.aaPopup addItemWithTitle:@"MSAA 8x (Hardware)"]; self.aaPopup.lastItem.tag = 5;
+    }
+    if (![self.aaPopup selectItemWithTag:opts.antiAliasing]) [self.aaPopup selectItemWithTag:0];
 
     mkLabel(@"Anisotropic Filtering:", 343 + extraH + fpsH);
     self.anisoPopup = mkPopup(341 + extraH + fpsH);
@@ -1508,14 +1519,20 @@ static void saveFalloutOptions(FalloutOptions opts) {
     }
     NSMutableArray<NSString *> *lines = [[text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] mutableCopy];
 
+    int msaaSamples = 0;
+    if (isMtld3dBackend()) {
+        if (opts.antiAliasing == 3) msaaSamples = 2;
+        else if (opts.antiAliasing == 4) msaaSamples = 4;
+        else if (opts.antiAliasing == 5) msaaSamples = 8;
+    }
     NSMutableDictionary *displaySettings = [@{
         @"isize w": @[@"iSize W", @(fnv_display_width())],
         @"isize h": @[@"iSize H", @(fnv_display_height())],
         @"bfull screen": @[@"bFull Screen", @1],
         @"ipresentinterval": @[@"iPresentInterval", opts.vsync ? @1 : @0],
         @"sd3ddevice": @[@"sD3DDevice", @(fnv_display_adapter_description())],
-        // Metal backend uses post-process SMAA/FXAA rather than hardware D3D9 MSAA
-        @"imultisample": @[@"iMultiSample", @0],
+        // Legacy Metal uses post-process SMAA/FXAA; mtld3d supports hardware D3D9 MSAA
+        @"imultisample": @[@"iMultiSample", @(msaaSamples)],
         @"iwatermultisamples": @[@"iWaterMultisamples", @0],
         @"btransparencymultisampling": @[@"bTransparencyMultisampling", @0],
     } mutableCopy];
@@ -1656,7 +1673,7 @@ static void saveFalloutOptions(FalloutOptions opts) {
     fprintf(stderr, "[display] render %ux%u -> output %ux%u (scale=%u%% upscaler=%s aa=%s); preset=%d tex=%d aniso=%d shadows=%d/%d waterRefl=%d/%d fx=%d dof=%d fov=%s mouse_accel=%d; user=%s; preferences=%s\n",
             fnv_display_width(), fnv_display_height(), outW, outH,
             opts.renderScale, opts.upscaler == 1 ? "metalfx" : "bilinear",
-            opts.antiAliasing == 1 ? "smaa" : (opts.antiAliasing == 2 ? "fxaa" : "off"),
+            opts.antiAliasing == 1 ? "smaa" : (opts.antiAliasing == 2 ? "fxaa" : (opts.antiAliasing == 3 ? "msaa2x" : (opts.antiAliasing == 4 ? "msaa4x" : (opts.antiAliasing == 5 ? "msaa8x" : "off")))),
             opts.preset, opts.textureSize, opts.anisotropy,
             opts.enableShadows ? 1 : 0, opts.shadowQuality,
             opts.waterReflections ? 1 : 0, opts.waterReflectionQuality,

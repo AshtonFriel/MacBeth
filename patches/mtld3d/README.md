@@ -8,6 +8,8 @@ Base: `athei/mtld3d` PR #1276 (`feat/native-d3d`, commit `da3caadedf820f0286e348
    Adds `shaderCache.dir` to `Mtld3dConfig` so the disk shader cache (`mtld3d_shaders.bin`) can be placed in `~/Library/Caches/...` instead of inside the signed macOS `.app/Contents/MacOS/` bundle.
 2. `0002-metal-guard-setMathMode-for-macOS-14-Sonoma-compatib.patch`:
    Guards `MTLCompileOptions::setMathMode:` (macOS 15+) behind `respondsToSelector:` with a fallback to `setFastMathEnabled:` so the dylib runs on macOS 14 Sonoma.
+3. `0003-metal-add-optional-C-present-hook-and-seed-screen_pi.patch`:
+   Exports `mtld3d_set_present_hook` for host-side post-processing (SMAA/FXAA, MetalFX Spatial, LSFG 3.1 dual-drawable phase 0/1) with zero overhead when declined, and seeds `att.set_screen_pixels()` in `finish_attach` so `sync_drawable_size` caps drawables to the physical panel size on the first present even with `color.hdr.enable=false`.
 
 ## Rebuilding
 

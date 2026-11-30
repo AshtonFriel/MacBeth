@@ -105,8 +105,22 @@ FNV_RENDERER=legacy \
 
 ---
 
-## 5. Próximos passos
+## 5. Etapa 4 — Present Hook + MSAA no Launcher (concluída no Fallout 3)
 
-1. Validar gameplay interativo no Fallout 3 (load de save, shaders, água/sombras, queries, resize/fullscreen, performance de `Lock`/`LockRect` staging) e commitar as melhorias em `d3d9_mtld3d.c`.
-2. Repetir a validação A/B nos demais jogos (FNV, Oblivion — verificando o hang após load documentado no `mtld3d` — e Skyrim).
-3. Decidir por jogo quais promovem `mtld3d` e se há demanda para a **Etapa 4** (present hook para LSFG/SMAA/FXAA/gravação).
+- **Patch `0003-metal-add-optional-C-present-hook-and-seed-screen_pi.patch` (`mtld3d` commit `42c8dd9`):**
+  - Exporta `mtld3d_set_present_hook(cb, userdata)` na `libd3d9.dylib` nativa com suporte a fase `0` (pré-commit) e fase `1` (pós-commit fora do lock do `PresentState`, para o 2º drawable do LSFG 3.1) e códigos de retorno `0` (fallback nativo), `1` (unpaced), `2` (paced), `3` (unpaced + fase 1) e `4` (paced + fase 1).
+  - Inicializa `att.set_screen_pixels()` em `finish_attach` (`macdrv.rs`), travando o drawable no painel físico (`2560x1600`) já no 1º frame mesmo com `color.hdr.enable=false` (eliminando resampling/MetalFX indesejado para `2880x1800`).
+- **Módulo de pós-processamento (`macos/FNVPostProcess.h`, `macos/FNVPostProcess.m`, `upstream/recomp/host/d3d9_mtld3d.c`, `tools/build.py`):**
+  - Encadeia **SMAA 1x** / **FXAA** → **MetalFX Spatial** (quando Render Scale < 100%) → **LSFG 3.1** (espaçamento simétrico via `presentDrawable:afterMinimumDuration:` nos dois drawables + snapshot GPU `pp_lsfg_real_copy` dentro de `cb` antes do commit para evitar sobrescrita do backbuffer vivo quando AA/MetalFX estão desligados, ex. MSAA).
+  - Respeita `fnv_display_vsync()` e `fnv_display_max_fps()` via `afterMinimumDuration:` + retorno `paced` (`2`/`4`), já que o `mtld3d` mantém `displaySyncEnabled = NO`.
+  - Fast-path nativo (`return 0`) quando SMAA/FXAA, MetalFX e LSFG estão desligados (incluindo MSAA puro).
+- **Hardware MSAA no launcher (`macos/OptionsFallout.m`):**
+  - Adicionadas opções `MSAA 2x / 4x / 8x (Hardware)` no dropdown Anti-Aliasing quando `FNV_RENDERER=mtld3d` (`iMultiSample=2/4/8`), com persistência em `NSUserDefaults` e log `[display]`.
+- **Validação em Fallout 3:** **PASS** — `2560x1600` nativo sem resampling para `2880x1800`, cap de 60 FPS respeitado, SMAA 1x, MSAA 2x/4x/8x e LSFG 3.1 + MSAA sem tremor lateral.
+
+---
+
+## 6. Próximos passos
+
+1. Repetir a validação A/B nos demais jogos (FNV, Oblivion e Skyrim) quando estiverem instalados.
+2. Opcional: adicionar gravação (`FNV_RECORD`) no `FNVPostProcess.m` e decidir por jogo quais promovem `mtld3d` a padrão.
