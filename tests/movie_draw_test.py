@@ -21,7 +21,9 @@ with tempfile.TemporaryDirectory(prefix='fnv-movie-draw-') as temp:
     common = ['xcrun', 'clang', '-O1', '-DFNV_PROBE', '-I', str(root/'macos'),
               '-I', str(host), '-I', str(root/'upstream/recomp')]
     objects = []
+    # d3d9_metal.m's present path refers to the frame generators, so they are linked in too.
     sources = [root/'tests/movie_draw_test.m', root/'macos/FNVDisplay.c',
+               root/'macos/FNVLSFG.m', root/'macos/FNVAppleFG.m',
                *[host/(name+'.c') for name in ['d3d9', 'gheap', 'com', 'sm2msl']]]
     for index, source in enumerate(sources):
         obj = work / f'{index}.o'
@@ -29,7 +31,8 @@ with tempfile.TemporaryDirectory(prefix='fnv-movie-draw-') as temp:
         subprocess.run([*common, *language, *flags, '-c', str(source), '-o', str(obj)], check=True)
         objects.append(str(obj))
     frameworks = ['Foundation', 'Metal', 'MetalFX', 'QuartzCore', 'CoreGraphics', 'AVFoundation',
-                  'CoreVideo', 'CoreMedia', 'ImageIO', 'UniformTypeIdentifiers']
+                  'CoreVideo', 'CoreMedia', 'ImageIO', 'UniformTypeIdentifiers', 'Vision',
+                  'VideoToolbox', 'IOSurface']
     subprocess.run(['xcrun', 'clang', *objects,
                     *[arg for name in frameworks for arg in ['-framework', name]], '-o', str(binary)], check=True)
     result = subprocess.run([str(binary)], cwd=work, timeout=45)

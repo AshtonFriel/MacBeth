@@ -63,7 +63,7 @@ static id<MTLTexture> g_vis_flow_tex;
 static uint64_t g_vis_gen_id;
 
 void fnv_lsfg_set_mode(int mode) {
-    if (mode < 0 || mode > 3) mode = 0;
+    if (mode < 0 || mode > 4) mode = 0;
     g_lsfg_mode = mode;
 }
 
@@ -71,7 +71,7 @@ int fnv_lsfg_mode(void) {
     const char *env = getenv("FNV_LSFG");
     if (env && env[0]) {
         int v = atoi(env);
-        return (v >= 0 && v <= 3) ? v : 0;
+        return (v >= 0 && v <= 4) ? v : 0;
     }
     return g_lsfg_mode;
 }
@@ -511,7 +511,7 @@ id<MTLTexture> fnv_lsfg_encode(id<MTLDevice> dev,
                                id<MTLTexture> currTex) {
     int mode = fnv_lsfg_mode();
     if (mode <= 0 || !dev || !cmd || !currTex) return nil;
-    if (mode == 3) {
+    if (mode == 3 || mode == 4) {
         return vision_encode(dev, cmd, currTex);
     }
 

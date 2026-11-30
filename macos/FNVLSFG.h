@@ -12,7 +12,10 @@ extern "C" {
 //   0 = Off
 //   1 = LSFG 3.1 2x (Performance)
 //   2 = LSFG 3.1 2x (Quality)
-//   3 = Apple Vision 2x (Free, built-in VNGenerateOpticalFlowRequest)
+//   3 = Apple Frame Gen 2x (Free). macOS 26+: Neural Engine via VideoToolbox, falling back to
+//       MetalFX + the Media Engine, and to VNGenerateOpticalFlowRequest below macOS 26.
+//   4 = Apple Frame Gen 4x (Free). macOS 26+: Neural Engine 4x (3 generated frames per pair),
+//       falling back to 2x if the Neural Engine is unavailable.
 void fnv_lsfg_set_mode(int mode);
 int fnv_lsfg_mode(void);
 void fnv_lsfg_set_dll_path(const char *path);

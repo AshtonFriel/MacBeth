@@ -302,7 +302,7 @@ static FalloutOptions loadFalloutOptions(void) {
     opts.maxFps = fpsObj ? (int)[fpsObj integerValue] : 60;
     if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
     id lsfgObj = [ud objectForKey:prefKey(@"LSFGMode")];
-    opts.lsfgMode = lsfgObj ? clampInt((int)[lsfgObj integerValue], 0, 3) : 0;
+    opts.lsfgMode = lsfgObj ? clampInt((int)[lsfgObj integerValue], 0, 4) : 0;
     NSString *savedDll = [ud stringForKey:@"FNVLSFGDllPath"];
     if (savedDll.length > 0) fnv_lsfg_set_dll_path(savedDll.fileSystemRepresentation);
 
@@ -1315,9 +1315,10 @@ static void saveFalloutOptions(FalloutOptions opts) {
     [self.lsfgPopup addItemWithTitle:@"Off"]; self.lsfgPopup.lastItem.tag = 0;
     [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Perf)"]; self.lsfgPopup.lastItem.tag = 1;
     [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Quality)"]; self.lsfgPopup.lastItem.tag = 2;
-    [self.lsfgPopup addItemWithTitle:@"Apple Vision 2x (Free)"]; self.lsfgPopup.lastItem.tag = 3;
+    [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 2x (Free)"]; self.lsfgPopup.lastItem.tag = 3;
+    [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 4x (Free)"]; self.lsfgPopup.lastItem.tag = 4;
     if (![self.lsfgPopup selectItemWithTag:opts.lsfgMode]) [self.lsfgPopup selectItemWithTag:0];
-    self.lsfgPopup.toolTip = @"Apple Vision 2x is built-in and free (macOS Vision optical flow). LSFG 3.1 requires libLSFGBridge.dylib (lsfg-metal) and your own Lossless.dll from Steam (Lossless Scaling).";
+    self.lsfgPopup.toolTip = @"Apple Frame Gen 2x / 4x is built-in and free: on macOS 26 or newer it uses Apple's own frame interpolators (Neural Engine via VideoToolbox for 2x and 4x, with MetalFX + Media Engine 2x as a fallback), and on older macOS it falls back to Apple Vision 2x. LSFG 3.1 requires libLSFGBridge.dylib (lsfg-metal) and your own Lossless.dll from Steam (Lossless Scaling).";
 
     self.lsfgDllBtn = [NSButton buttonWithTitle:@"DLL…" target:self action:@selector(chooseLSFGDll:)];
     self.lsfgDllBtn.frame = NSMakeRect(392, 278 + extraH, 64, 28);

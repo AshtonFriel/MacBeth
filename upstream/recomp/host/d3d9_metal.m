@@ -9,6 +9,7 @@
 //  - shaders: translated on first use by sm2msl; pipelines keyed by (vs, ps, vertex layout, render
 //    target formats, blend state, sample count).
 #import "FNVSurface.h"
+#import "FNVAppleFG.h"
 #import "FNVLSFG.h"
 #import <Metal/Metal.h>
 #import <MetalFX/MetalFX.h>
@@ -2462,8 +2463,14 @@ static void d3d_backend_present_impl(D3DState *s) {
         static double lsfg_ema_dt = 1.0 / 30.0;
         int lsfg_on = (drawable && final_tex && fnv_lsfg_mode() > 0);
         BOOL did_lsfg = NO;
+        int apple_extra_count = 0;
         double second_min_dur = 0.0;
+        // The real frame phase 1 shows: the live back buffer for LSFG/Vision, the pipeline's own
+        // capture of the previous frame for the native Apple engines.
+        id<MTLTexture> lsfg_real_tex = final_tex;
         if (lsfg_on) {
+            int lsfg_mode = fnv_lsfg_mode();
+            int fg_mult = (lsfg_mode == 4) ? 4 : 2;
             uint64_t fnow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (lsfg_last_ns && fnow > lsfg_last_ns) {
                 double dt = (double)(fnow - lsfg_last_ns) / 1e9;
@@ -2482,27 +2489,45 @@ static void d3d_backend_present_impl(D3DState *s) {
                     second_min_dur = 1.0 / ((double)max_fps + 1.0);
                 }
             } else {
-                double half_dt = lsfg_ema_dt * 0.5;
+                double slot_dt = lsfg_ema_dt / (double)fg_mult;
                 if (max_fps > 0) {
                     double cap_dt = 1.0 / (double)max_fps;
-                    if (half_dt < cap_dt) half_dt = cap_dt;
+                    if (slot_dt < cap_dt) slot_dt = cap_dt;
                 }
-                if (half_dt > 1.0 / 24.0) half_dt = 1.0 / 24.0;
-                second_min_dur = half_dt;
+                if (slot_dt > 1.0 / 24.0) slot_dt = 1.0 / 24.0;
+                second_min_dur = slot_dt;
             }
 
             ensure_cmd();
-            id<MTLTexture> genTex = fnv_lsfg_encode(dev, cmd, final_tex);
-            if (genTex) {
-                blit(genTex, drawable.texture, 0, 0, 1);
-                [cmd presentDrawable:drawable];
-                did_lsfg = YES;
+            if ((lsfg_mode == 3 || lsfg_mode == 4) && fnv_apple_fg_is_available(dev)) {
+                fnv_apple_fg_set_multiplier(fg_mult);
+                FNVAppleFGOutput fg = fnv_apple_fg_present(dev, cmd, final_tex, drawable.texture, lsfg_ema_dt);
+                if (fg.status == FNVAppleFGGenerated) {
+                    // Already drawn into the drawable.
+                    [cmd presentDrawable:drawable];
+                    did_lsfg = YES;
+                    apple_extra_count = fg.extraGenCount;
+                    if (fg.realTex) lsfg_real_tex = fg.realTex;
+                } else if (fg.status == FNVAppleFGReal && fg.realTex) {
+                    blit(fg.realTex, drawable.texture, 0, 0, 1);
+                    [cmd presentDrawable:drawable];
+                } else {
+                    blit(final_tex, drawable.texture, 0, 0, 1);
+                    [cmd presentDrawable:drawable];
+                }
             } else {
-                blit(final_tex, drawable.texture, 0, 0, 1);
-                [cmd presentDrawable:drawable];
+                id<MTLTexture> genTex = fnv_lsfg_encode(dev, cmd, final_tex);
+                if (genTex) {
+                    blit(genTex, drawable.texture, 0, 0, 1);
+                    [cmd presentDrawable:drawable];
+                    did_lsfg = YES;
+                } else {
+                    blit(final_tex, drawable.texture, 0, 0, 1);
+                    [cmd presentDrawable:drawable];
+                }
             }
         } else {
-            if (lsfg_last_ns) { lsfg_last_ns = 0; fnv_lsfg_reset(); }
+            if (lsfg_last_ns) { lsfg_last_ns = 0; fnv_lsfg_reset(); fnv_apple_fg_reset(); }
             if (drawable && final_tex) blit(final_tex, drawable.texture, 0, 0, 1);
             if (drawable) {
                 extern int fnv_display_max_fps(void) __attribute__((weak));
@@ -2516,10 +2541,26 @@ static void d3d_backend_present_impl(D3DState *s) {
         }
         flush_cmd(0, 1);
         if (did_lsfg && layer) {
+            if (apple_extra_count > 0) {
+                for (int i = 0; i < apple_extra_count; i++) {
+                    id<CAMetalDrawable> dExtra = [layer nextDrawable];
+                    if (!dExtra) break;
+                    ensure_cmd();
+                    if (fnv_apple_fg_encode_extra(cmd, i, dExtra.texture)) {
+                        if (second_min_dur > 0.0) {
+                            [cmd presentDrawable:dExtra afterMinimumDuration:second_min_dur];
+                        } else {
+                            [cmd presentDrawable:dExtra];
+                        }
+                        flush_cmd(0, 0);
+                    }
+                }
+                fnv_apple_fg_finish_extras();
+            }
             id<CAMetalDrawable> drawable2 = [layer nextDrawable];
             if (drawable2) {
                 ensure_cmd();
-                blit(final_tex, drawable2.texture, 0, 0, 1);
+                blit(lsfg_real_tex, drawable2.texture, 0, 0, 1);
                 if (second_min_dur > 0.0) {
                     [cmd presentDrawable:drawable2 afterMinimumDuration:second_min_dur];
                 } else {
@@ -2527,6 +2568,8 @@ static void d3d_backend_present_impl(D3DState *s) {
                 }
                 flush_cmd(0, 0);
             }
+        } else if (apple_extra_count > 0) {
+            fnv_apple_fg_finish_extras();
         }
         uint64_t inflight_start = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
         dispatch_semaphore_wait(inflight, DISPATCH_TIME_FOREVER);
@@ -2595,7 +2638,8 @@ void d3d_backend_present(D3DState *s) {
         // Only apply software pacing when VSync is off or capping below the panel refresh rate.
         int ref_hz = fnv_display_refresh(); if (ref_hz < 60) ref_hz = 60;
         if (max_fps > 0 && (!layer || !layer.displaySyncEnabled || max_fps < ref_hz - 2)) {
-            pace_fps(max_fps / 2 > 0 ? max_fps / 2 : 30);
+            int div = (fnv_lsfg_mode() == 4) ? 4 : 2;
+            pace_fps(max_fps / div > 0 ? max_fps / div : (div == 4 ? 15 : 30));
         }
     } else {
         // Avoid software sleep fighting hardware VSync on panels matching target FPS; pace only when headless/non-vsync.

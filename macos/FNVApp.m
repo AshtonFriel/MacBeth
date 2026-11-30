@@ -27,6 +27,15 @@
 static CAMetalLayer *screenLayer;
 static NSView *hostMetalView;
 static CGSize lockedDrawableSize;
+static BOOL g_user_wanted_hud;
+
+static void applyHudMode(CAMetalLayer *layer, NSString *mode) {
+    if (!layer || ![layer respondsToSelector:@selector(setDeveloperHUDProperties:)]) return;
+    NSDictionary *cur = layer.developerHUDProperties;
+    NSMutableDictionary *next = cur ? [cur mutableCopy] : [NSMutableDictionary dictionary];
+    next[@"mode"] = mode;
+    layer.developerHUDProperties = next;
+}
 
 extern void fnv_display_configure_scaled(unsigned out_w, unsigned out_h, unsigned scale_pct);
 extern unsigned fnv_output_width(void);
@@ -60,6 +69,12 @@ extern void fnv_graphics_configure(int upscaler, int aa);
 - (void)viewDidChangeBackingProperties {
     [super viewDidChangeBackingProperties];
     [self applyLockedDrawableSize];
+}
+- (void)didAddSubview:(NSView *)subview {
+    [super didAddSubview:subview];
+    if (!g_user_wanted_hud && [subview.layer isKindOfClass:[CAMetalLayer class]]) {
+        applyHudMode((CAMetalLayer *)subview.layer, @"disabled");
+    }
 }
 @end
 
@@ -666,7 +681,21 @@ static NSString *exeHash(NSURL *url) {
     NSApp.mainMenu = bar;
 }
 
+- (BOOL)hasVisibleHudPanel {
+    for (NSWindow *w in NSApp.windows) {
+        if (w == self.window || w == self.optionsWindow) continue;
+        if (!w.isVisible || w.ignoresMouseEvents) continue;
+        if (w.frame.size.width < 150.0 || w.frame.size.height < 100.0) continue;
+        NSString *cls = NSStringFromClass(w.class);
+        if ([cls containsString:@"Toolbar"] || [cls containsString:@"Menu"] ||
+            [cls containsString:@"StatusBar"] || [cls containsString:@"ToolTip"]) continue;
+        return YES;
+    }
+    return NO;
+}
+
 - (BOOL)shouldCaptureCursor {
+    if ([self hasVisibleHudPanel]) return NO;
     return self.window != nil && self.window.isKeyWindow && NSApp.isActive && !self.window.isMiniaturized;
 }
 
@@ -977,6 +1006,9 @@ static NSString *exeHash(NSURL *url) {
     hostMetalView = self.metalView;
     screenLayer = (CAMetalLayer *)self.metalView.layer;
     screenLayer.contentsScale = scale;
+    if (!g_user_wanted_hud) {
+        applyHudMode(screenLayer, @"disabled");
+    }
 
     self.statusLabel = [NSTextField labelWithString:@""];
     self.statusLabel.textColor = NSColor.whiteColor;
@@ -1025,18 +1057,74 @@ static NSString *exeHash(NSURL *url) {
             BOOL matchesWindow = (event.window == strongSelf.window ||
                                   event.type == NSEventTypeFlagsChanged ||
                                   (isMouseMove && event.window == nil));
+            BOOL hudPanelOpen = [strongSelf hasVisibleHudPanel];
+            if (hudPanelOpen) {
+                if (strongSelf.cursorCaptured) {
+                    [strongSelf setCursorCapture:NO];
+                    [strongSelf releaseAllInputs];
+                }
+                if (event.type == NSEventTypeKeyDown && !event.isARepeat &&
+                    (event.modifierFlags & NSEventModifierFlagShift) && event.keyCode == 0x6F) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        if (![strongSelf hasVisibleHudPanel] && [strongSelf shouldCaptureCursor]) {
+                            [strongSelf setCursorCapture:YES];
+                        }
+                    });
+                }
+                return event;
+            }
+            BOOL otherAppWindowKey = (NSApp.keyWindow != nil && NSApp.keyWindow != strongSelf.window);
             BOOL windowActive = strongSelf.window.isKeyWindow ||
-                                (NSApp.isActive && strongSelf.gameContainer.fullscreenMode);
+                                (NSApp.isActive && strongSelf.gameContainer.fullscreenMode && !otherAppWindowKey);
             if (matchesWindow && windowActive) {
-                if (!strongSelf.window.isKeyWindow && NSApp.isActive && strongSelf.gameContainer.fullscreenMode) {
+                if (!strongSelf.window.isKeyWindow && NSApp.isActive && strongSelf.gameContainer.fullscreenMode && !otherAppWindowKey) {
                     [strongSelf.window makeKeyWindow];
                 }
-                // Let macOS Metal Performance HUD shortcuts (Shift+Fn+F9 / Shift+Fn+F7)
-                // pass through to the system instead of swallowing them or triggering F9.
+                // Handle macOS Metal Performance HUD shortcuts:
+                //   Shift+F9  (0x65): toggle HUD visibility directly on the active CAMetalLayer
+                //   Shift+F7  (0x62): pass through to Metal HUD (logging / size)
+                //   Shift+F12 (0x6F): pass through to Metal HUD (HUD Settings panel)
                 if ((event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) &&
                     (event.modifierFlags & NSEventModifierFlagShift) &&
-                    (event.keyCode == 0x65 || event.keyCode == 0x62)) {
-                    return event;
+                    (event.keyCode == 0x65 || event.keyCode == 0x62 || event.keyCode == 0x6F)) {
+                    if (event.type == NSEventTypeKeyDown && !event.isARepeat) {
+                        if (event.keyCode == 0x65) {
+                            CAMetalLayer *targetLayer = nil;
+                            for (NSView *sub in strongSelf.metalView.subviews) {
+                                if ([sub.layer isKindOfClass:[CAMetalLayer class]]) {
+                                    targetLayer = (CAMetalLayer *)sub.layer;
+                                    break;
+                                }
+                            }
+                            if (!targetLayer && [strongSelf.metalView.layer isKindOfClass:[CAMetalLayer class]]) {
+                                targetLayer = (CAMetalLayer *)strongSelf.metalView.layer;
+                            }
+                            if (targetLayer && [targetLayer respondsToSelector:@selector(setDeveloperHUDProperties:)]) {
+                                NSDictionary *cur = targetLayer.developerHUDProperties;
+                                NSString *mode = [cur[@"mode"] isKindOfClass:[NSString class]] ? cur[@"mode"] : nil;
+                                BOOL currentlyOn = mode ? ![mode isEqualToString:@"disabled"] : g_user_wanted_hud;
+                                NSString *newMode = currentlyOn ? @"disabled" : @"default";
+                                applyHudMode(targetLayer, newMode);
+                                fprintf(stderr, "[hud] Shift+F9 -> mode=%s (layer=%p)\n",
+                                        newMode.UTF8String, (__bridge void *)targetLayer);
+                            }
+                        } else if (event.keyCode == 0x6F) {
+                            fprintf(stderr, "[hud] Shift+F12 -> passthrough to Metal HUD\n");
+                            void (^syncCursor)(void) = ^{
+                                if ([strongSelf hasVisibleHudPanel]) {
+                                    [strongSelf setCursorCapture:NO];
+                                    [strongSelf releaseAllInputs];
+                                } else if ([strongSelf shouldCaptureCursor]) {
+                                    [strongSelf setCursorCapture:YES];
+                                }
+                            };
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), syncCursor);
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.20 * NSEC_PER_SEC)), dispatch_get_main_queue(), syncCursor);
+                        }
+                    }
+                    // Consume Shift+F9 so macOS doesn't double-toggle or beep; pass Shift+F7 and Shift+F12 through.
+                    return (event.keyCode == 0x65) ? nil : event;
                 }
                 [strongSelf handleEvent:event];
                 if ((event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) &&
@@ -1333,11 +1421,13 @@ static NSString *exeHash(NSURL *url) {
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {
     if (notification.object != self.window) return;
-    if (!_cursorCaptured) {
-        _suppressActivationClick = YES;
-        _activationTime = CACurrentMediaTime();
+    if ([self shouldCaptureCursor]) {
+        if (!_cursorCaptured) {
+            _suppressActivationClick = YES;
+            _activationTime = CACurrentMediaTime();
+        }
+        [self setCursorCapture:YES];
     }
-    [self setCursorCapture:YES];
 #ifndef FNV_PROBE
     fnv_media_active(1);
 #endif
@@ -1352,9 +1442,10 @@ static NSString *exeHash(NSURL *url) {
 - (void)windowDidResignKey:(NSNotification *)notification {
     if (notification.object != self.window) return;
     // In fullscreen, transient system banners (Game Mode, Notification Center) can briefly
-    // resign key status while NSApp is still active; keep cursor capture intact unless the
-    // user actually switched away (which fires applicationWillResignActive:).
-    if (NSApp.isActive && self.gameContainer.fullscreenMode) return;
+    // resign key status while NSApp is still active; keep cursor capture intact unless another
+    // window in our app (e.g. Metal HUD Settings panel via Shift+F12) became key or is visible.
+    BOOL otherAppWindowKey = (NSApp.keyWindow != nil && NSApp.keyWindow != self.window) || [self hasVisibleHudPanel];
+    if (NSApp.isActive && self.gameContainer.fullscreenMode && !otherAppWindowKey) return;
     [self setCursorCapture:NO];
     [self releaseAllInputs];
 }
@@ -1376,7 +1467,7 @@ static NSString *exeHash(NSURL *url) {
     if (self.borderlessFullscreen) {
         NSApp.presentationOptions = NSApplicationPresentationHideDock | NSApplicationPresentationHideMenuBar;
     }
-    if (self.window.isKeyWindow) [self setCursorCapture:YES];
+    if ([self shouldCaptureCursor]) [self setCursorCapture:YES];
 #ifndef FNV_PROBE
     fnv_media_active(1);
 #endif
@@ -1406,6 +1497,11 @@ static NSString *exeHash(NSURL *url) {
 
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
+    const char *envHud = getenv("MTL_HUD_ENABLED");
+    g_user_wanted_hud = (envHud && envHud[0] && envHud[0] != '0');
+    // Enable libMTLHud loading so Shift+F9 can toggle the Metal Performance HUD at runtime
+    // (layers start with mode="disabled" unless MTL_HUD_ENABLED=1 was set by the user).
+    if (!envHud) setenv("MTL_HUD_ENABLED", "1", 0);
     @autoreleasepool {
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"ApplePersistenceIgnoreState"];
         [NSApplication sharedApplication];

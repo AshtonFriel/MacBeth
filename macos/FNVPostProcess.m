@@ -11,6 +11,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include "FNVAppleFG.h"
 #include "FNVDisplay.h"
 #include "FNVLSFG.h"
 #include "FNVPostProcess.h"
@@ -39,9 +40,10 @@ static id<MTLTexture> pp_mfx_out;
 static NSUInteger pp_mfx_in_w, pp_mfx_in_h, pp_mfx_out_w, pp_mfx_out_h;
 static MTLPixelFormat pp_mfx_in_fmt;
 
-// Stashed across phase 0 -> phase 1 when LSFG 3.1 presents a 2nd drawable
+// Stashed across phase 0 -> phase 1 when Frame Generation presents extra drawable(s)
 static id<MTLTexture> pp_lsfg_real_tex;
 static id<MTLTexture> pp_lsfg_real_copy;
+static int pp_lsfg_extra_count;
 static double pp_lsfg_second_min_dur;
 static uint64_t pp_lsfg_last_ns;
 static double pp_lsfg_ema_dt = 1.0 / 30.0;
@@ -63,6 +65,7 @@ static void pp_reset_device(id<MTLDevice> dev) {
     pp_lsfg_real_copy = nil;
     pp_lsfg_last_ns = 0;
     fnv_lsfg_reset();
+    fnv_apple_fg_reset();
 }
 
 static id<MTLTexture> pp_make_rt(id<MTLDevice> dev, MTLPixelFormat pf, NSUInteger w, NSUInteger h) {
@@ -523,12 +526,35 @@ int fnv_mtld3d_present_hook(
     (void)seq; (void)userdata;
     @autoreleasepool {
         if (phase == 1) {
-            // Post-commit phase for LSFG 3.1: present the real frame on a 2nd drawable.
+            // Post-commit phase for Frame Generation: present any extra 4x generated frames,
+            // then present the real frame on the final drawable.
             id<MTLTexture> realTex = pp_lsfg_real_tex;
+            int extraCount = pp_lsfg_extra_count;
             pp_lsfg_real_tex = nil;
-            if (!realTex || !queue_p || !layer_p) return 0;
+            pp_lsfg_extra_count = 0;
+            if (!realTex || !queue_p || !layer_p) {
+                if (extraCount > 0) fnv_apple_fg_finish_extras();
+                return 0;
+            }
             id<MTLCommandQueue> queue = (__bridge id<MTLCommandQueue>)queue_p;
             CAMetalLayer *layer = (__bridge CAMetalLayer *)layer_p;
+            if (extraCount > 0) {
+                for (int i = 0; i < extraCount; i++) {
+                    id<CAMetalDrawable> dExtra = [layer nextDrawable];
+                    if (!dExtra) break;
+                    id<MTLCommandBuffer> cbExtra = [queue commandBuffer];
+                    if (!cbExtra) break;
+                    if (fnv_apple_fg_encode_extra(cbExtra, i, dExtra.texture)) {
+                        if (pp_lsfg_second_min_dur > 0.0) {
+                            [cbExtra presentDrawable:dExtra afterMinimumDuration:pp_lsfg_second_min_dur];
+                        } else {
+                            [cbExtra presentDrawable:dExtra];
+                        }
+                        [cbExtra commit];
+                    }
+                }
+                fnv_apple_fg_finish_extras();
+            }
             id<CAMetalDrawable> drawable2 = [layer nextDrawable];
             if (!drawable2) return 0;
             id<MTLCommandBuffer> cb2 = [queue commandBuffer];
@@ -561,7 +587,7 @@ int fnv_mtld3d_present_hook(
 
         // Fast-path: nothing active -> let mtld3d run its own native present route.
         if (!aa && !lsfg_on && !want_mfx && !want_rec) {
-            if (pp_lsfg_last_ns) { pp_lsfg_last_ns = 0; fnv_lsfg_reset(); }
+            if (pp_lsfg_last_ns) { pp_lsfg_last_ns = 0; fnv_lsfg_reset(); fnv_apple_fg_reset(); }
             return 0;
         }
 
@@ -602,14 +628,61 @@ int fnv_mtld3d_present_hook(
             uint64_t fnow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (pp_lsfg_last_ns && fnow > pp_lsfg_last_ns) {
                 double dt = (double)(fnow - pp_lsfg_last_ns) / 1e9;
-                if (dt > 0.002 && dt < 0.25) pp_lsfg_ema_dt = pp_lsfg_ema_dt * 0.8 + dt * 0.2;
+                if (dt > 0.002 && dt < 0.10) pp_lsfg_ema_dt = pp_lsfg_ema_dt * 0.8 + dt * 0.2;
             }
             pp_lsfg_last_ns = fnow;
 
-            double slot_dur = min_dur;
-            if (slot_dur <= 0.0) {
-                slot_dur = pp_lsfg_ema_dt * 0.5;
-                if (slot_dur > 1.0 / 24.0) slot_dur = 1.0 / 24.0;
+            int lsfg_mode = fnv_lsfg_mode();
+            int fg_mult = (lsfg_mode == 4) ? 4 : 2;
+            double slot_dur = 0.0;
+            if (min_dur > 0.0) {
+                // Subtract a small VSync margin when targeting the panel refresh rate so
+                // presentDrawable:afterMinimumDuration: never overshoots a 60 Hz VSync boundary
+                // into a 2-VSync hold, and never inflate slot_dur above 1 VSync during loading hitches.
+                slot_dur = (vsync_on && ref_hz > 0 && fabs(min_dur - vsync_dur) < 0.0005)
+                    ? (1.0 / ((double)ref_hz + 2.0))
+                    : min_dur;
+            } else {
+                slot_dur = pp_lsfg_ema_dt / (double)fg_mult;
+                if (slot_dur > 1.0 / 30.0) slot_dur = 1.0 / 30.0;
+            }
+
+            // Modes 3 (2x) and 4 (4x) prefer the native Apple engines on macOS 26+; the Vision path
+            // below stays the fallback for older systems and for FNV_APPLE_FG_ENGINE=vision.
+            if ((lsfg_mode == 3 || lsfg_mode == 4) && fnv_apple_fg_is_available(dev)) {
+                fnv_apple_fg_set_multiplier(fg_mult);
+                FNVAppleFGOutput fg = fnv_apple_fg_present(dev, cb, final_tex, drawable.texture, pp_lsfg_ema_dt);
+                if (fg.status == FNVAppleFGGenerated) {
+                    // The engine drew the first generated image into the drawable and holds any
+                    // extra 4x images plus the real frame for phase 1.
+                    if (slot_dur > 0.0) {
+                        [cb presentDrawable:drawable afterMinimumDuration:slot_dur];
+                    } else {
+                        [cb presentDrawable:drawable];
+                    }
+                    pp_lsfg_real_tex = fg.realTex;
+                    pp_lsfg_extra_count = fg.extraGenCount;
+                    pp_lsfg_second_min_dur = slot_dur;
+                    return (min_dur > 0.0) ? 4 : 3;
+                }
+                if (fg.status == FNVAppleFGReal && fg.realTex) {
+                    // No generated image this interval (the engine is warming up, the pair was a
+                    // cut, or it is still busy): show the real frame the pipeline owes next.
+                    pp_blit(cb, fg.realTex, drawable.texture, 1);
+                    if (min_dur > 0.0) {
+                        [cb presentDrawable:drawable afterMinimumDuration:min_dur];
+                        return 2;
+                    }
+                    [cb presentDrawable:drawable];
+                    return 1;
+                }
+                pp_blit(cb, final_tex, drawable.texture, 1);
+                if (min_dur > 0.0) {
+                    [cb presentDrawable:drawable afterMinimumDuration:min_dur];
+                    return 2;
+                }
+                [cb presentDrawable:drawable];
+                return 1;
             }
 
             id<MTLTexture> genTex = fnv_lsfg_encode(dev, cb, final_tex);
@@ -655,7 +728,7 @@ int fnv_mtld3d_present_hook(
             return 1;
         }
 
-        if (pp_lsfg_last_ns) { pp_lsfg_last_ns = 0; fnv_lsfg_reset(); }
+        if (pp_lsfg_last_ns) { pp_lsfg_last_ns = 0; fnv_lsfg_reset(); fnv_apple_fg_reset(); }
         pp_blit(cb, final_tex, drawable.texture, 1);
         if (min_dur > 0.0) {
             [cb presentDrawable:drawable afterMinimumDuration:min_dur];
