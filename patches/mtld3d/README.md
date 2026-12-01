@@ -18,7 +18,7 @@ git clone https://github.com/athei/mtld3d.git
 cd mtld3d
 git fetch origin pull/1276/head:feat/native-d3d
 git checkout -b feat/native-d3d-port feat/native-d3d
-git am /path/to/Fallout-ElderScrolls-macOS-Port/patches/mtld3d/*.patch
+git am /path/to/MacBeth/patches/mtld3d/*.patch
 # The workspace pins MACOSX_DEPLOYMENT_TARGET=26.0 for Wine; override it so the
 # native dylib runs on the port's macOS 14 floor.
 MACOSX_DEPLOYMENT_TARGET=14.0 make native-d3d

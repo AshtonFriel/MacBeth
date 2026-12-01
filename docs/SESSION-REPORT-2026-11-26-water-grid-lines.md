@@ -21,7 +21,7 @@ permitir retomar sem repetir caminhos já refutados.
 |---|---|
 | Máquina | MacBook Air M1 (`MacBookAir10,1`), sem notch |
 | Jogo | Fallout 3 (Steam), `Fallout3.exe` SHA-256 `c3f97c2255fa…` |
-| Port | `Fallout-ElderScrolls-macOS-Port`, branch `main` |
+| Port | `MacBeth`, branch `main` |
 | Cache de tradução usado | `~/Library/Caches/fnv-macos/translate-c3f97c2255fa/` (`--keep-cache`) |
 | App instalado | `~/Applications/Fallout 3.app` |
 | Log do jogo | `~/Library/Logs/Fallout3/fallout3.log` |
@@ -400,7 +400,7 @@ codesign --force --deep --sign - "$APP"
 ### Rebuild com instrumentação (cache existente)
 
 ```bash
-cd ~/git/Fallout-ElderScrolls-macOS-Port
+cd ~/git/MacBeth
 python3 tools/build.py game --game fallout3 \
   --generated "$HOME/Library/Caches/fnv-macos/translate-c3f97c2255fa/generated" \
   --exe "$HOME/Applications/Fallout 3.app/Contents/Resources/GameData/Fallout3.exe" \

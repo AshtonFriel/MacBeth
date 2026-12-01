@@ -1,8 +1,8 @@
 # Análise comparativa: pipelines de recompilação estática e arquitetura de shims
 
-Data: 2026-11-29 · Escopo: 9 repositórios em `~/git` + `mtld3d` · Autor: análise técnica (agente)
+Data: 2026-11-29 · atualizado em 2026-12-01 (§14) · Escopo: 9 repositórios em `~/git` + `mtld3d` · Autor: análise técnica (agente)
 
-Este documento compara o nosso port (`Fallout-ElderScrolls-macOS-Port`) com os projetos
+Este documento compara o nosso port (`MacBeth`, antigo `Fallout-ElderScrolls-macOS-Port`) com os projetos
 `source-recomp`, `DOOM-Recomp`, `RE1-Remake-Recomp`, `macIV`, `macMirror`,
 `Wolfenstein-TNO-Recomp`, `macVC`, `darksouls-mac`, o recompilador `SwARc` e o backend
 gráfico `mtld3d`.
@@ -73,6 +73,7 @@ Ele responde diretamente a três perguntas:
   carregar um save” nos testes dele. O caminho defensável é **backend opcional atrás de
   flag (`FNV_RENDERER=mtld3d`), com A/B por jogo**, não substituição.
   *(Atualização 29/11/2026 — ver nota de revisão na §12.8 e [HANDOFF-MTLD3D-BACKEND-2026-11-29.md](HANDOFF-MTLD3D-BACKEND-2026-11-29.md): na prática, não foi necessário rebasear `feat/native-host` nem portar `com32`/`d3d9_bridge.cpp` em C++; a PR #1276 `feat/native-d3d` + 2 patches mínimos + ponte pura em C `d3d9_mtld3d.c` sobre o nosso `com.h` já entregaram as Etapas 1 e 2 funcionando e testadas.)*
+- **Atualização 2026-12-01 — a migração está concluída e a recomendação acima (“backend opcional atrás de flag, não substituição”) foi superada pela implementação:** o `mtld3d` é hoje o **backend padrão dos quatro jogos**, o nosso renderer virou o fallback **`legacy`**, e o present hook preservou LSFG/frame generation, MetalFX, SMAA/FXAA, CAS e gravação. A estimativa de 12–20 semanas (§12.3) não se confirmou: foram ~2 dias de implementação. O relatório completo está na **§14**.
 - **O filtro do intercom do Fallout 3 é acionado por dados do jogo** (flag “Modulates
   Voice” + `fFilterDistortionGain`/`fFilterPEQGain`/`fFilterdBAttenuation` no
   `FALLOUT.INI`). Há duas implementações possíveis: o engine anexa **DSFX ParamEq +
@@ -1121,6 +1122,11 @@ mtld3d.** O caminho recomendado é um **present hook** pequeno (callback com a t
 final + controle do present): assim as features vivem no **nosso** repo, não como patch
 de produto dentro do mtld3d. O legacy continua como fallback para quem não usar o hook.
 
+> **Atualização 2026-12-01:** esta tabela está **superada**. O present hook foi
+> implementado (patch `0003` em `patches/mtld3d/`) e roda SMAA/FXAA, MetalFX Spatial,
+> CAS, LSFG 3.1 e `FNV_RECORD` **também no mtld3d** — essas features não são mais
+> exclusivas do `legacy`. A matriz atualizada está na §14.2.
+
 ### 12.6 Riscos e mitigação
 
 | Risco | Impacto | Mitigação |
@@ -1292,3 +1298,112 @@ se não, é um patch de ~100–200 linhas no presenter, com conflito gerenciáve
 - `x86recomp` foi excluído por ser um snapshot ancestral do `SwARc` (0 commits
   próprios); os forks (`aplaino/x86recomp` e o kit do `macIV`) aparecem dentro de
   `darksouls-mac`/`macIV`, não como projeto separado.
+- **Atualização 2026-12-01 (§14):** o estado descrito aqui é a foto de 29/11. Desde então
+  a migração gráfica foi concluída, o backend padrão passou a ser o `mtld3d` e o áudio
+  DSFX/DS3D entrou. As notas de “mtld3d ainda não é default”, “perderíamos
+  LSFG/SMAA/gravação” e a estimativa de 12–20 semanas **não valem mais**; ver §14.
+
+---
+
+## 14. Atualização 2026-12-01: a migração para o mtld3d está concluída
+
+**Estado:** concluída. O `mtld3d` é o **backend D3D9 padrão dos quatro jogos**; o nosso
+`d3d9.c`/`d3d9_metal.m`/`sm2msl.c` virou o fallback **`legacy`**. As features de
+apresentação que motivavam a desconfiança da §12.5 (frame generation, upscaling, AA,
+gravação) continuam existindo nos dois caminhos, porque agora vivem no nosso present
+hook e não dentro do mtld3d.
+
+Tempo real: **~2 dias** (29–30/11) entre o opt-in e o default, contra a estimativa de
+12–20 semanas da §12.3. A diferença não é mérito de execução: é consequência das três
+decisões de escopo registradas na §12.8 — usar a PR #1276 como base (sem rebasear
+`feat/native-host`), ponte em C pura (sem `com32`/`d3d9_bridge.cpp` em C++) e **present
+hook genérico** em vez de features dentro do mtld3d.
+
+### 14.1 O que foi entregue
+
+| Peça | Onde | O que faz |
+|---|---|---|
+| **Patch series do mtld3d** | `patches/mtld3d/000{1,2,3}-*.patch` | `0001` move o shader cache para fora do `.app` assinado; `0002` guarda `setMathMode:` (macOS 15+) para rodar no piso macOS 14; `0003` exporta `mtld3d_set_present_hook` (fases 0/1, retornos 0–4) e semeia `att.set_screen_pixels()` no `finish_attach` |
+| **Build/distribuição** | `.github/workflows/build-mtld3d.yml` | Clona a PR #1276 no commit pinado (`da3caade`), aplica os 3 patches, compila `MACOSX_DEPLOYMENT_TARGET=14.0` em runner `macos-15`, confere os símbolos exportados (`Direct3DCreate9/Ex`, `mtld3d_set_present_hook`) e o `minos 14.0`, e publica `libmtld3d-macos-arm64.dylib` + `.sha256` como asset de release (tag `mtld3d-v0.15.5-p3`); a suíte `test-native-d3d` (53/53) foi rodada no build local registrado no HANDOFF |
+| **Ponte guest→host** | `upstream/recomp/host/d3d9_mtld3d.c` | `dlopen` + proxies COM de 32 bits, marshaling de `D3DADAPTER_IDENTIFIER9`/`D3DPRESENT_PARAMETERS`/`D3DDEVICE_CREATION_PARAMETERS`, staging de `Lock`/`LockRect`/`LockBox`, `Windowed=TRUE` com o `NSView` do host |
+| **Present hook** | `macos/FNVPostProcess.m` + patch `0003` | SMAA 1x / FXAA → MetalFX Spatial → **CAS** → LSFG 3.1 (2 drawables, espaçamento simétrico via `afterMinimumDuration:`) + **`FNV_RECORD`** (H.264 por hardware); respeita VSync e limite de FPS; fast-path `return 0` quando nada está ativo |
+| **MSAA de hardware** | `macos/OptionsFallout.m` + `iMultiSample` | `MSAA 2x / 4x / 8x (Hardware)` no dropdown de AA, visível apenas quando o backend mtld3d está ativo |
+| **CAS** | `macos/FNVPostProcess.m`, `upstream/recomp/host/d3d9_metal.m` | FidelityFX CAS em `Off`/`Light`/`Balanced`/`Strong` (`FNV_SHARPNESS=0..3`), depois do upscale e antes do frame generation, nos **dois** backends |
+| **Seleção de backend** | `d3d9_mtld3d.c`, `quick-install.sh`, `Options*.m` | `FNV_RENDERER` ausente ou `mtld3d` → mtld3d quando a dylib está no bundle; `FNV_RENDERER=legacy` → fallback; `--no-mtld3d` compila só o legacy; `--mtld3d-dylib` usa um build local |
+| **Áudio (ortogonal, §12.7)** | `host/dsound.c`, `macos/FNVAudioMixer.c` | DSFX `ParamEq` + `Distortion` por voz (intercom do Rivet City) e `IDirectSound3DBuffer`/`Listener` com atenuação e pan |
+
+### 14.2 Matriz de features atualizada (§12.5 superada)
+
+| Feature | mtld3d (default) | legacy (fallback) |
+|---|---|---|
+| D3D9 core / formatos / SM1–3 / FFP | completo | parcial |
+| D3D9Ex, device multithread, shader cache em disco, HDR | sim | não (não pedido pelos 4 jogos base) |
+| MSAA 2/4/8 | sim (hardware, `iMultiSample`) | sim (4×) |
+| MetalFX Spatial / Bilinear | sim (hook) | sim (nativo) |
+| SMAA 1x / FXAA | sim (hook) | sim (nativo) |
+| CAS sharpening | sim (hook) | sim (nativo) |
+| LSFG 3.1 frame generation | sim (hook, 2 drawables) | sim (nativo) |
+| Apple Frame Gen 2×/4× (grátis) | sim (hook) | sim (nativo) |
+| `FNV_RECORD` (H.264) | sim (hook) | sim (nativo) |
+| Limite de FPS / VSync | sim (hook) | sim (nativo) |
+
+Ou seja: **o delta entre os backends deixou de ser “features” e passou a ser correção
+D3D9** (formatos, fixed-function, shaders, queries, Ex, HDR). É exatamente o delta que
+justificou a migração.
+
+### 14.3 Modelo de distribuição (por que não shipamos a lib no repositório)
+
+O repositório **não versiona binário**. O CI compila e publica o asset de release; o
+`quick-install.sh` baixa, confere SHA-256 (arquivo `.sha256` do release), cacheia em
+`~/Library/Caches/fnv-macos/mtld3d/<tag>/` e injeta via `tools/build.py
+--mtld3d-dylib`, que copia para `Contents/Frameworks/libmtld3d.dylib`, ajusta
+`@rpath`/`install_name` e assina ad-hoc. Consequências:
+
+- **O usuário não precisa de Rust/Cargo** (o build do mtld3d exige toolchain Rust
+  recente e ~15 min em runner arm64). Esse era o risco de UX listado na §12.6.
+- **Reprodutibilidade e auditoria:** o commit pinado e os 3 patches estão no repo; a tag
+  do release identifica o binário. Um bump = atualizar `MTLD3D_BASE_COMMIT` + a série de
+  patches + a tag (`MTLD3D_RELEASE_TAG`) no workflow e no installer.
+- **Fallback gracioso:** se o download falhar, o installer avisa e segue com o legacy; em
+  runtime, `d3d9_mtld3d_active()` só ativa se a dylib carregar.
+- **Licença:** a dylib continua **Zlib** (compatível com a GPLv3 do port); o código-fonte
+  não é derivado no nosso repo, só a série de patches.
+
+### 14.4 Gates por jogo (§12.4) — o que já passou
+
+| Jogo | Estado | Evidência |
+|---|---|---|
+| **Fallout 3** | **PASS** | menu → Continue/save → gameplay; 2560×1600 nativo sem resampling para 2880×1800; MSAA 2/4/8, SMAA 1x e LSFG 3.1 validados; sanity `LEGACY_BOOT_OK_8S` no fallback ([HANDOFF](HANDOFF-MTLD3D-BACKEND-2026-11-29.md)) |
+| **Fallout: New Vegas** | parcial | ponte 32↔64-bit e criação de device cobertas por teste; **A/B visual e gameplay pendentes** |
+| **Skyrim** | parcial | build host-check passa; A/B no jogo **pendente** |
+| **Oblivion** | parcial | build host-check passa; **não testado em jogo** (o mtld3d documenta um hang após load sob Wine, que precisa ser verificado aqui); A/B **pendente** |
+
+A matriz §12.4 (30 min de gameplay, zero método não implementado, A/B de 20 frames,
+fps ≥ legacy−5%, gamma/alt-tab/MSAA/VSync, save/load, áudio/input) **continua sendo o
+checklist de release** — o que mudou é que ela agora é usada para promover/segurar cada
+jogo individualmente, não para decidir se o backend entra.
+
+### 14.5 Riscos que permanecem
+
+| Risco | Situação | Mitigação |
+|---|---|---|
+| PR #1276 não mergeada | patches sobre `feat/native-d3d` | delta de 3 patches pequenos; rebase mensal; enviar o hook (`0003`) e os guards (`0001`/`0002`) como PRs ao upstream |
+| Bump do mtld3d quebrar o hook | `presenter.rs` é área ativa | hook é genérico e pequeno; CI compila e valida a dylib a cada mudança em `patches/mtld3d/**` |
+| Oblivion (hang documentado) | não validado no port | gate §12.4 antes de promover; `FNV_RENDERER=legacy` por jogo |
+| Gamma só em fullscreen, mods/ENB/D3D9Ex, Steam Overlay no layer mtld3d | não testados neste ciclo | testes de regressão; legacy continua disponível |
+| Dylib ausente (offline, SHA inválido) | cai para legacy | manter o caminho legacy testado no CI (`--no-mtld3d`) e no sanity de boot |
+
+### 14.6 O que muda nas conclusões desta análise
+
+1. **§1/§12.5:** “backend opcional atrás de flag, não substituição” foi superado —
+   substituição com fallback, e sem perda de features.
+2. **§12.3:** a estimativa de 12–20 semanas não se confirmou (~2 dias). O que era caro
+   (rebase do `feat/native-host`, `com32` + `d3d9_bridge.cpp` em C++, reimplementar
+   LSFG/SMAA/gravação) simplesmente não foi necessário.
+3. **§7.2:** “perderíamos LSFG/MetalFX/SMAA/FXAA/gravação” deixou de ser verdade com o
+   present hook; o que se ganhou (cobertura D3D9, D3D9Ex, MSAA de hardware, shader
+   cache) veio sem contrapartida de features.
+4. **§12.9:** a estratégia adotada foi **pin por commit + patch series + asset de release
+   pré-compilado**, com a dylib construída no CI — nem fork duro, nem cópia congelada.
+5. **Áudio (§12.7):** o DSFX ParamEq+Distortion e o DS3D mínimo foram implementados no
+   nosso mixer, como recomendado, sem trazer o stack do SwARc.
