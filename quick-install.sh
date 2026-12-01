@@ -1038,7 +1038,7 @@ download_lossless_via_steamcmd() {
 		ok "Found steamcmd ($(command -v steamcmd))"
 	fi
 
-	local ls_dest_dir="$HOME/Library/Application Support/Fallout-ElderScrolls/LosslessScaling"
+	local ls_dest_dir="$HOME/Library/Application Support/MacBeth/LosslessScaling"
 	local ls_dest_dll="$ls_dest_dir/Lossless.dll"
 	printf '\n  %sDownloading Lossless Scaling via SteamCMD (AppID 993090)%s\n' "$BOLD" "$RESET"
 	printf '    • Requires owning Lossless Scaling on your Steam account.\n'

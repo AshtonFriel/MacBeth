@@ -95,6 +95,8 @@ const char *fnv_lsfg_find_dll(void) {
     }
     NSString *home = NSHomeDirectory();
     NSArray<NSString *> *candidates = @[
+        [home stringByAppendingPathComponent:@"Library/Application Support/MacBeth/LosslessScaling/Lossless.dll"],
+        [home stringByAppendingPathComponent:@"Library/Application Support/MacBeth/Lossless.dll"],
         [home stringByAppendingPathComponent:@"Library/Application Support/Fallout-ElderScrolls/LosslessScaling/Lossless.dll"],
         [home stringByAppendingPathComponent:@"Applications/Steam_SK.app/Contents/SharedSupport/prefix/drive_c/Program Files (x86)/Steam/steamapps/common/Lossless Scaling/Lossless.dll"],
         [home stringByAppendingPathComponent:@"Library/Application Support/Lightscale/Lossless.dll"],
@@ -136,6 +138,7 @@ static BOOL load_bridge(void) {
     }
 
     NSString *home = NSHomeDirectory();
+    [paths addObject:[home stringByAppendingPathComponent:@"Library/Application Support/MacBeth/LosslessScaling/libLSFGBridge.dylib"]];
     [paths addObject:[home stringByAppendingPathComponent:@"Library/Application Support/Fallout-ElderScrolls/LosslessScaling/libLSFGBridge.dylib"]];
     [paths addObject:[home stringByAppendingPathComponent:@"Library/Application Support/Lightscale/lsfg-arm64/libLSFGBridge.dylib"]];
     [paths addObject:[home stringByAppendingPathComponent:@"Library/Application Support/FalloutNV/libLSFGBridge.dylib"]];
@@ -173,6 +176,7 @@ int fnv_lsfg_is_bridge_available(void) {
     if (env && env[0] && [fm fileExistsAtPath:@(env)]) return 1;
     NSString *home = NSHomeDirectory();
     NSArray<NSString *> *paths = @[
+        [home stringByAppendingPathComponent:@"Library/Application Support/MacBeth/LosslessScaling/libLSFGBridge.dylib"],
         [home stringByAppendingPathComponent:@"Library/Application Support/Fallout-ElderScrolls/LosslessScaling/libLSFGBridge.dylib"],
         [home stringByAppendingPathComponent:@"Library/Application Support/Lightscale/lsfg-arm64/libLSFGBridge.dylib"],
         [home stringByAppendingPathComponent:@"Library/Application Support/FalloutNV/libLSFGBridge.dylib"],
