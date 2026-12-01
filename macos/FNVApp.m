@@ -133,6 +133,13 @@ CAMetalLayer *fnv_surface(id<MTLDevice> device, CGSize size) {
         lockedDrawableSize = size;
         screenLayer.device = device;
         screenLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        // D3D9 renders in sRGB: tag the layer as sRGB so macOS color management does not
+        // passthrough-stretch colors into the panel's wide-gamut (P3) / HDR primaries.
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        if (srgb) {
+            screenLayer.colorspace = srgb;
+            CFRelease(srgb);
+        }
         screenLayer.framebufferOnly = NO;
         screenLayer.drawableSize = size;
         screenLayer.contentsGravity = kCAGravityResizeAspect;

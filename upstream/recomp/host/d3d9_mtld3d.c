@@ -117,8 +117,10 @@ static void configure_mtld3d_env(void) {
     const char *user_cfg = getenv("MTLD3D_CONFIG");
 
     char cfg[2048];
+    // color.space=accurate: D3D9 games author sRGB; tag the CAMetalLayer with kCGColorSpaceSRGB so
+    // macOS color management maps it correctly instead of passthrough-stretching into P3/HDR primaries.
     int n = snprintf(cfg, sizeof cfg,
-        "adapter.spoof=%s;shaderCache.dir=%s;log.dir=%s;color.hdr.enable=false;"
+        "adapter.spoof=%s;shaderCache.dir=%s;log.dir=%s;color.hdr.enable=false;color.space=accurate;"
         "memory.pageboxPoolCapMB=64;memory.vbibRetentionCapMB=192",
         spoof, cache_dir, log_dir);
     if (max_fps > 0 && n > 0 && (size_t)n < sizeof cfg)
