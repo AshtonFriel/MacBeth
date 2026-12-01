@@ -524,6 +524,117 @@ static void M_D3D_GetAdapterIdentifier(CPU *c) {
     RET(c, (uint32_t)hr, 4);
 }
 
+// ---- display mode enumeration (Render Scale) ----------------------------------------------------
+// libmtld3d only reports native CoreGraphics panel modes. When the launcher configures a scaled
+// render resolution (Render Scale < 100%, e.g. 1714x1072 for MetalFX Spatial), Bethesda's startup
+// check compares the INI iSize against this enumeration and aborts with "Your display doesn't
+// support the selected resolution". Mirror the legacy renderer (d3d9.c): synthesize the configured
+// render resolution as mode 0 and report it in GetAdapterDisplayMode.
+static uint32_t display_mode_refresh(void) {
+    int hz = fnv_display_refresh();
+    return hz > 0 ? (uint32_t)hz : 60u;
+}
+
+static void M_D3D_GetAdapterModeCount(CPU *c) {
+    void *host = unwrap_host(COM_THIS(c));
+    uint32_t adapter = ARG(c, 1), format = ARG(c, 2);
+    if (!host) { RET(c, 0, 3); return; }
+    typedef uint32_t (*Fn)(void *, uint32_t, uint32_t);
+    uint32_t count = ((Fn)host_vtbl(host)[6])(host, adapter, format);
+    if (adapter == 0 && count > 0 && fnv_display_width() && fnv_display_height()) count++;
+    RET(c, count, 3);
+}
+
+static void M_D3D_EnumAdapterModes(CPU *c) {
+    void *host = unwrap_host(COM_THIS(c));
+    uint32_t adapter = ARG(c, 1), format = ARG(c, 2), mode = ARG(c, 3), out_g = ARG(c, 4);
+    if (!host || !out_g) { RET(c, D3DERR_INVALIDCALL, 5); return; }
+    typedef uint32_t (*CountFn)(void *, uint32_t, uint32_t);
+    typedef int32_t (*Fn)(void *, uint32_t, uint32_t, uint32_t, void *);
+    if (adapter == 0 && fnv_display_width() && fnv_display_height() &&
+        ((CountFn)host_vtbl(host)[6])(host, adapter, format) > 0) {
+        if (mode == 0) {
+            P32(out_g + 0, fnv_display_width());
+            P32(out_g + 4, fnv_display_height());
+            P32(out_g + 8, display_mode_refresh());
+            P32(out_g + 12, format ? format : 22u); // D3DFMT_X8R8G8B8
+            RET(c, D3D_OK, 5);
+            return;
+        }
+        int32_t hr = ((Fn)host_vtbl(host)[7])(host, adapter, format, mode - 1, MEM + out_g);
+        RET(c, (uint32_t)hr, 5);
+        return;
+    }
+    int32_t hr = ((Fn)host_vtbl(host)[7])(host, adapter, format, mode, MEM + out_g);
+    RET(c, (uint32_t)hr, 5);
+}
+
+static void M_D3D_GetAdapterDisplayMode(CPU *c) {
+    void *host = unwrap_host(COM_THIS(c));
+    uint32_t adapter = ARG(c, 1), out_g = ARG(c, 2);
+    if (!host || !out_g) { RET(c, D3DERR_INVALIDCALL, 3); return; }
+    typedef int32_t (*Fn)(void *, uint32_t, void *);
+    int32_t hr = ((Fn)host_vtbl(host)[8])(host, adapter, MEM + out_g);
+    if (hr >= 0 && adapter == 0 && fnv_display_width() && fnv_display_height()) {
+        P32(out_g + 0, fnv_display_width());
+        P32(out_g + 4, fnv_display_height());
+        if (!G32(out_g + 8)) P32(out_g + 8, display_mode_refresh());
+        if (!G32(out_g + 12)) P32(out_g + 12, 22u);
+    }
+    RET(c, (uint32_t)hr, 3);
+}
+
+static void M_D3D_GetAdapterModeCountEx(CPU *c) {
+    void *host = unwrap_host(COM_THIS(c));
+    uint32_t adapter = ARG(c, 1), filter_g = ARG(c, 2);
+    if (!host || !filter_g) { RET(c, 0, 3); return; }
+    typedef uint32_t (*Fn)(void *, uint32_t, const void *);
+    uint32_t count = ((Fn)host_vtbl(host)[17])(host, adapter, MEM + filter_g);
+    if (adapter == 0 && count > 0 && fnv_display_width() && fnv_display_height()) count++;
+    RET(c, count, 3);
+}
+
+static void M_D3D_EnumAdapterModesEx(CPU *c) {
+    void *host = unwrap_host(COM_THIS(c));
+    uint32_t adapter = ARG(c, 1), filter_g = ARG(c, 2), mode = ARG(c, 3), out_g = ARG(c, 4);
+    if (!host || !filter_g || !out_g) { RET(c, D3DERR_INVALIDCALL, 5); return; }
+    typedef uint32_t (*CountFn)(void *, uint32_t, const void *);
+    typedef int32_t (*Fn)(void *, uint32_t, const void *, uint32_t, void *);
+    if (adapter == 0 && fnv_display_width() && fnv_display_height() &&
+        ((CountFn)host_vtbl(host)[17])(host, adapter, MEM + filter_g) > 0) {
+        if (mode == 0) {
+            if (G32(out_g) != 24u) { RET(c, D3DERR_INVALIDCALL, 5); return; }
+            uint32_t fmt = G32(filter_g + 4); // D3DDISPLAYMODEFILTER{Size, Format, ScanLineOrdering}
+            P32(out_g + 0, 24u);               // D3DDISPLAYMODEEX.Size
+            P32(out_g + 4, fnv_display_width());
+            P32(out_g + 8, fnv_display_height());
+            P32(out_g + 12, display_mode_refresh());
+            P32(out_g + 16, fmt ? fmt : 22u); // D3DFMT_X8R8G8B8
+            P32(out_g + 20, 1u);              // D3DSCANLINEORDERING_PROGRESSIVE
+            RET(c, D3D_OK, 5);
+            return;
+        }
+        int32_t hr = ((Fn)host_vtbl(host)[18])(host, adapter, MEM + filter_g, mode - 1, MEM + out_g);
+        RET(c, (uint32_t)hr, 5);
+        return;
+    }
+    int32_t hr = ((Fn)host_vtbl(host)[18])(host, adapter, MEM + filter_g, mode, MEM + out_g);
+    RET(c, (uint32_t)hr, 5);
+}
+
+static void M_D3D_GetAdapterDisplayModeEx(CPU *c) {
+    void *host = unwrap_host(COM_THIS(c));
+    uint32_t adapter = ARG(c, 1), out_g = ARG(c, 2), rot_g = ARG(c, 3);
+    if (!host || !out_g) { RET(c, D3DERR_INVALIDCALL, 4); return; }
+    typedef int32_t (*Fn)(void *, uint32_t, void *, void *);
+    int32_t hr = ((Fn)host_vtbl(host)[19])(host, adapter, MEM + out_g, rot_g ? MEM + rot_g : NULL);
+    if (hr >= 0 && adapter == 0 && fnv_display_width() && fnv_display_height()) {
+        P32(out_g + 4, fnv_display_width());
+        P32(out_g + 8, fnv_display_height());
+    }
+    RET(c, (uint32_t)hr, 4);
+}
+
 static void M_D3D_CreateDevice_common(CPU *c, int is_ex) {
     void *host = unwrap_host(COM_THIS(c));
     uint32_t adapter = ARG(c, 1), devtype = ARG(c, 2), hwnd_g = ARG(c, 3), flags = ARG(c, 4), pp_g = ARG(c, 5);
@@ -571,6 +682,19 @@ static void M_D3D_CreateDevice(CPU *c)   { M_D3D_CreateDevice_common(c, 0); }
 static void M_D3D_CreateDeviceEx(CPU *c) { M_D3D_CreateDevice_common(c, 1); }
 
 // ---- IDirect3DDevice9 / Ex manual handlers -----------------------------------------------------
+static void M_Dev_GetDisplayMode(CPU *c) {
+    void *host = unwrap_host(COM_THIS(c));
+    uint32_t swap = ARG(c, 1), out_g = ARG(c, 2);
+    if (!host || !out_g) { RET(c, D3DERR_INVALIDCALL, 3); return; }
+    typedef int32_t (*Fn)(void *, uint32_t, void *);
+    int32_t hr = ((Fn)host_vtbl(host)[8])(host, swap, MEM + out_g);
+    if (hr >= 0 && swap == 0 && fnv_display_width() && fnv_display_height()) {
+        P32(out_g + 0, fnv_display_width());
+        P32(out_g + 4, fnv_display_height());
+    }
+    RET(c, (uint32_t)hr, 3);
+}
+
 static void M_Dev_GetCreationParameters(CPU *c) {
     uint32_t g = COM_THIS(c), out_g = ARG(c, 1);
     pthread_mutex_lock(&g_wrap_mu);
@@ -1136,9 +1260,9 @@ static void init_vtables(void) {
         M(M_Stub_NotImpl1),            // 3: RegisterSoftwareDevice
         G(""),                         // 4: GetAdapterCount
         M(M_D3D_GetAdapterIdentifier), // 5: GetAdapterIdentifier
-        G("uu"),                       // 6: GetAdapterModeCount
-        G("uuup"),                     // 7: EnumAdapterModes
-        G("up"),                       // 8: GetAdapterDisplayMode
+        M(M_D3D_GetAdapterModeCount),  // 6: GetAdapterModeCount
+        M(M_D3D_EnumAdapterModes),     // 7: EnumAdapterModes
+        M(M_D3D_GetAdapterDisplayMode), // 8: GetAdapterDisplayMode
         G("uuuuu"),                    // 9: CheckDeviceType
         G("uuuuuu"),                   // 10: CheckDeviceFormat
         G("uuuuup"),                   // 11: CheckDeviceMultiSampleType
@@ -1148,9 +1272,9 @@ static void init_vtables(void) {
         M(M_D3D_GetAdapterMonitor),    // 15: GetAdapterMonitor
         M(M_D3D_CreateDevice),         // 16: CreateDevice
         // IDirect3D9Ex
-        G("up"),                       // 17: GetAdapterModeCountEx
-        G("upup"),                     // 18: EnumAdapterModesEx
-        G("upp"),                      // 19: GetAdapterDisplayModeEx
+        M(M_D3D_GetAdapterModeCountEx),// 17: GetAdapterModeCountEx
+        M(M_D3D_EnumAdapterModesEx),   // 18: EnumAdapterModesEx
+        M(M_D3D_GetAdapterDisplayModeEx),// 19: GetAdapterDisplayModeEx
         M(M_D3D_CreateDeviceEx),       // 20: CreateDeviceEx
         G("up"),                       // 21: GetAdapterLUID
     };
@@ -1164,7 +1288,7 @@ static void init_vtables(void) {
         G(""),                         // 5: EvictManagedResources
         G("O9"),                       // 6: GetDirect3D
         G("p"),                        // 7: GetDeviceCaps
-        G("up"),                       // 8: GetDisplayMode
+        M(M_Dev_GetDisplayMode),       // 8: GetDisplayMode
         M(M_Dev_GetCreationParameters),// 9: GetCreationParameters
         G("uuI"),                      // 10: SetCursorProperties
         G("iiu"),                      // 11: SetCursorPosition

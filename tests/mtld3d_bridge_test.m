@@ -26,6 +26,16 @@ void rt_trap(CPU *c, int kind, uint32_t address) {
 static NSWindow *g_win;
 static NSView *g_view;
 
+// Standalone-link stub for the optional mtld3d present hook. FNVPostProcess.m is not part of this
+// test build and ld64 refuses the bridge's weak undefined reference, so provide a stub that
+// declines every phase (return 0 = keep mtld3d's native present path).
+int fnv_mtld3d_present_hook(uint32_t phase, void *device, void *queue, void *cmd_buf, void *layer,
+                            void *drawable, void *source_tex, uint64_t seq, void *userdata) {
+    (void)phase; (void)device; (void)queue; (void)cmd_buf;
+    (void)layer; (void)drawable; (void)source_tex; (void)seq; (void)userdata;
+    return 0;
+}
+
 void *fnv_host_view(void) {
     if (!g_view) {
         [NSApplication sharedApplication];
@@ -101,7 +111,42 @@ int main(void) {
         CHECK(G32(caps + 84) > 0, "GetDeviceCaps MaxTextureWidth > 0");
         printf("PASS GetDeviceCaps: MaxTextureWidth=%u\n", G32(caps + 84));
 
-        // 4. CreateDevice (slot 16) with Windowed=FALSE (0) -> bridge rewrites to TRUE
+        // 4. Render Scale: display-mode enumeration must synthesize the configured render
+        //    resolution as mode 0, otherwise Bethesda's startup check aborts with
+        //    "Your display doesn't support the selected resolution".
+        unsigned saved_w = fnv_display_width(), saved_h = fnv_display_height();
+        fnv_display_configure(1714, 1072);
+        CHECK(fnv_display_width() == 1714 && fnv_display_height() == 1072,
+              "fnv_display_configure(1714,1072) applied");
+        uint32_t a_mc[2] = { 0, 22 }; // adapter 0, D3DFMT_X8R8G8B8
+        uint32_t nmode = call_com(d3d, 6, a_mc, 2);
+        CHECK(nmode > 0, "GetAdapterModeCount(0, D3DFMT_X8R8G8B8) > 0 with scaled render resolution");
+        uint32_t dmode = gmalloc(16);
+        memset(MEM + dmode, 0, 16);
+        uint32_t a_enum0[4] = { 0, 22, 0, dmode };
+        hr = call_com(d3d, 7, a_enum0, 4);
+        CHECK(hr == 0, "EnumAdapterModes(0, 22, 0) returned D3D_OK");
+        CHECK(G32(dmode) == 1714 && G32(dmode + 4) == 1072,
+              "EnumAdapterModes mode 0 reports the scaled render resolution 1714x1072");
+        CHECK(G32(dmode + 8) > 0 && G32(dmode + 12) == 22,
+              "EnumAdapterModes mode 0 has a refresh rate and X8R8G8B8 format");
+        if (nmode > 1) {
+            memset(MEM + dmode, 0, 16);
+            uint32_t a_enum1[4] = { 0, 22, 1, dmode };
+            hr = call_com(d3d, 7, a_enum1, 4);
+            CHECK(hr == 0, "EnumAdapterModes(0, 22, 1) forwards to the host and still succeeds");
+        }
+        memset(MEM + dmode, 0, 16);
+        uint32_t a_dm[2] = { 0, dmode };
+        hr = call_com(d3d, 8, a_dm, 2);
+        CHECK(hr == 0, "GetAdapterDisplayMode(0) returned D3D_OK");
+        CHECK(G32(dmode) == 1714 && G32(dmode + 4) == 1072,
+              "GetAdapterDisplayMode reports the scaled render resolution 1714x1072");
+        printf("PASS GetAdapterModeCount=%u, EnumAdapterModes[0]=1714x1072, GetAdapterDisplayMode=1714x1072\n",
+               nmode);
+        fnv_display_configure(saved_w, saved_h);
+
+        // 4b. CreateDevice (slot 16) with Windowed=FALSE (0) -> bridge rewrites to TRUE
         uint32_t pp = gmalloc(56);
         memset(MEM + pp, 0, 56);
         P32(pp + 0, 640);  // BackBufferWidth
