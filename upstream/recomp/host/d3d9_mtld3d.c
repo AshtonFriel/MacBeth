@@ -33,6 +33,10 @@ __attribute__((weak)) int fnv_display_max_fps(void) { return 0; }
 __attribute__((weak)) void input_frame_draws(uint64_t n) { (void)n; }
 __attribute__((weak)) void input_script_tick(uint64_t f) { (void)f; }
 extern int fnv_mtld3d_present_hook(uint32_t, void *, void *, void *, void *, void *, void *, uint64_t, void *) __attribute__((weak));
+#ifdef FNV_GAME_SKYRIM
+// Defined in d3d9.c (same binary, except in the standalone mtld3d bridge test build).
+extern void skyrim_havok_tick(void) __attribute__((weak));
+#endif
 
 // ---- host dylib loader & MTLD3D_CONFIG ---------------------------------------------------------
 typedef void *(*Direct3DCreate9Fn)(uint32_t sdk_version);
@@ -764,6 +768,12 @@ static void after_present_hooks(void) {
     if (g_present_frames == 1 || g_present_frames == 60 || (g_present_frames % 300) == 0) {
         fprintf(stderr, "[mtld3d-bridge] frame=%llu\n", (unsigned long long)g_present_frames);
     }
+#ifdef FNV_GAME_SKYRIM
+    // The legacy d3d9.c backend drives its Skyrim Havok Fix from present_guest(); mtld3d presents
+    // through its own Present/PresentEx/SwapChain::Present paths, so it has to tick here instead.
+    // Weak so standalone bridge tests can link without d3d9.c.
+    if (skyrim_havok_tick) skyrim_havok_tick();
+#endif
     if (input_script_tick) input_script_tick(g_present_frames);
     if (fnv_wait_active) fnv_wait_active();
 }

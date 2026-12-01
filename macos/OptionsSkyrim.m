@@ -73,7 +73,7 @@ typedef struct {
     int worldFov;                // 65..105 (fDefaultWorldFOV / fDefaultFOV)
     int firstPersonFov;          // 65..95  (fDefault1stPersonFOV)
     FNVDisplayMode displayMode;
-    int maxFps;                  // 0 = Unlocked, 60 / 90 / 120
+    int maxFps;                  // 0 = Unlocked, 60 / 80 / 90 / 120
     int lsfgMode;                // 0 = Off, 1 = LSFG 2x Perf, 2 = LSFG 2x Quality
     BOOL mouseAcceleration;
     BOOL skipLauncher;
@@ -292,7 +292,7 @@ static SkyrimOptions loadSkyrimOptions(unsigned nativeW) {
     }
     id fpsObj = [ud objectForKey:@"SkyrimMaxFPS"];
     opts.maxFps = fpsObj ? (int)[fpsObj integerValue] : 60;
-    if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
+    if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 80 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
     id lsfgObj = [ud objectForKey:@"SkyrimLSFGMode"];
     opts.lsfgMode = lsfgObj ? clampInt((int)[lsfgObj integerValue], 0, 4) : 0;
     NSString *savedDll = [ud stringForKey:@"FNVLSFGDllPath"];
@@ -342,6 +342,12 @@ static SkyrimOptions loadSkyrimOptions(unsigned nativeW) {
     }
     const char *envMA = getenv("SKYRIM_MOUSE_ACCEL");
     if (envMA && envMA[0]) opts.mouseAcceleration = (atoi(envMA) != 0);
+    const char *envFps = getenv("SKYRIM_MAX_FPS");
+    if (!envFps || !envFps[0]) envFps = getenv("FNV_MAX_FPS");
+    if (envFps && envFps[0]) {
+        int v = atoi(envFps);
+        opts.maxFps = (v == 0 || v == 60 || v == 80 || v == 90 || v == 120) ? v : 60;
+    }
     const char *envBorderless = getenv("FNV_BORDERLESS");
     if (envBorderless && envBorderless[0] && atoi(envBorderless) != 0) {
         opts.displayMode = FNVDisplayModeBorderlessFullscreen;
@@ -910,6 +916,12 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     if (getenv("FNV_WINDOWED")) launchOpts.displayMode = FNVDisplayModeWindowed;
     const char *envMA = getenv("SKYRIM_MOUSE_ACCEL");
     if (envMA && envMA[0]) launchOpts.mouseAcceleration = (atoi(envMA) != 0);
+    const char *envFps = getenv("SKYRIM_MAX_FPS");
+    if (!envFps || !envFps[0]) envFps = getenv("FNV_MAX_FPS");
+    if (envFps && envFps[0]) {
+        int v = atoi(envFps);
+        launchOpts.maxFps = (v == 0 || v == 60 || v == 80 || v == 90 || v == 120) ? v : 60;
+    }
 
     self.savedOpts = launchOpts;
     self.hasSavedOpts = YES;
@@ -1069,11 +1081,12 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     mkLabel(@"Frame Rate Limit:", 302);
     self.fpsPopup = mkPopup(300);
     [self.fpsPopup addItemWithTitle:@"60 FPS (Default)"]; self.fpsPopup.lastItem.tag = 60;
+    [self.fpsPopup addItemWithTitle:@"80 FPS (ProMotion)"]; self.fpsPopup.lastItem.tag = 80;
     [self.fpsPopup addItemWithTitle:@"90 FPS (Havok Fix)"]; self.fpsPopup.lastItem.tag = 90;
     [self.fpsPopup addItemWithTitle:@"120 FPS (Havok Fix)"]; self.fpsPopup.lastItem.tag = 120;
     [self.fpsPopup addItemWithTitle:@"Unlocked (Havok Fix)"]; self.fpsPopup.lastItem.tag = 0;
     if (![self.fpsPopup selectItemWithTag:opts.maxFps]) [self.fpsPopup selectItemWithTag:60];
-    self.fpsPopup.toolTip = @"Above 60 FPS enables the dynamic Skyrim Havok Fix (adjusts fMaxTime and fMaxTimeComplex per frame; 120 FPS is the recommended safe maximum).";
+    self.fpsPopup.toolTip = @"Above 60 FPS enables the dynamic Skyrim Havok Fix (adjusts fMaxTime and fMaxTimeComplex per frame; 120 FPS is the recommended safe maximum). 120 Hz Apple ProMotion panels only step at 60 / 80 / 120 Hz, so 90 FPS rounds down to 80 Hz: pick 80 FPS (ProMotion) for an exact cadence.";
 
     mkLabel(@"Frame Generation:", 271);
     self.lsfgPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 269, 192, 26) pullsDown:NO];

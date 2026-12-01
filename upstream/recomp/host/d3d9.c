@@ -492,6 +492,8 @@ static void Swap_GetPresentParameters(CPU *c) { memcpy(MEM + ARG(c, 1), g_d3d.pp
 // Dynamic Skyrim LE Havok Fix: locates INISettingCollection Setting structs for
 // "fMaxTime:Havok" and "fMaxTimeComplex:Havok" in guest memory via PE sections and
 // updates them per frame when FPS limit is > 60 or Unlocked. Set FNV_NO_HAVOK_FIX=1 to disable.
+// Non-static so d3d9_mtld3d.c's after_present_hooks() can drive it too (legacy submits from
+// present_guest(), mtld3d from its own Present/SwapChain present paths).
 extern int fnv_display_max_fps(void) __attribute__((weak));
 static uint32_t skyrim_find_cstr(uint32_t start, uint32_t size, const char *needle, size_t nlen) {
     if (size < nlen) return 0;
@@ -503,7 +505,7 @@ static uint32_t skyrim_find_cstr(uint32_t start, uint32_t size, const char *need
     }
     return 0;
 }
-static void skyrim_havok_tick(void) {
+void skyrim_havok_tick(void) {
     static int disabled = -1;
     if (disabled < 0) {
         const char *env = getenv("FNV_NO_HAVOK_FIX");

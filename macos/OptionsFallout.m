@@ -31,7 +31,7 @@ typedef struct {
     int anisotropy;              // 0, 2, 4, 8, 15
     int screenEffects;           // 0=None, 1=Bloom, 2=HDR
     BOOL vsync;                  // iPresentInterval (0/1)
-    int maxFps;                  // 0 = Unlocked, 60 / 90 / 120
+    int maxFps;                  // 0 = Unlocked, 60 / 80 / 90 / 120
     int lsfgMode;                // 0 = Off, 1 = LSFG 2x Perf, 2 = LSFG 2x Quality
 
     // Advanced -> Detail
@@ -303,7 +303,7 @@ static FalloutOptions loadFalloutOptions(void) {
     opts.vsync = vsObj ? [vsObj boolValue] : YES;
     id fpsObj = [ud objectForKey:prefKey(@"MaxFPS")];
     opts.maxFps = fpsObj ? (int)[fpsObj integerValue] : 60;
-    if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
+    if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 80 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
     id lsfgObj = [ud objectForKey:prefKey(@"LSFGMode")];
     opts.lsfgMode = lsfgObj ? clampInt((int)[lsfgObj integerValue], 0, 4) : 0;
     NSString *savedDll = [ud stringForKey:@"FNVLSFGDllPath"];
@@ -461,6 +461,11 @@ static FalloutOptions loadFalloutOptions(void) {
         opts.displayMode = FNVDisplayModeBorderlessFullscreen;
     }
     if (getenv("FNV_WINDOWED")) opts.displayMode = FNVDisplayModeWindowed;
+    const char *envFpsLaunch = getenv("FNV_MAX_FPS");
+    if (envFpsLaunch && envFpsLaunch[0]) {
+        int v = atoi(envFpsLaunch);
+        opts.maxFps = (v == 0 || v == 60 || v == 80 || v == 90 || v == 120) ? v : 60;
+    }
     return opts;
 }
 
@@ -1163,6 +1168,11 @@ static void saveFalloutOptions(FalloutOptions opts) {
     const char *envNvse = getenv("FNV_SCRIPT_EXT");
     if (envNvse && envNvse[0]) opts.nvseMode = (atoi(envNvse) != 0);
 #endif
+    const char *envFpsLaunch = getenv("FNV_MAX_FPS");
+    if (envFpsLaunch && envFpsLaunch[0]) {
+        int v = atoi(envFpsLaunch);
+        opts.maxFps = (v == 0 || v == 60 || v == 80 || v == 90 || v == 120) ? v : 60;
+    }
 
     self.savedOpts = opts;
     self.hasSavedOpts = YES;
@@ -1333,11 +1343,12 @@ static void saveFalloutOptions(FalloutOptions opts) {
     mkLabel(@"Frame Rate Limit:", 312 + extraH);
     self.fpsPopup = mkPopup(310 + extraH);
     [self.fpsPopup addItemWithTitle:@"60 FPS (Default)"]; self.fpsPopup.lastItem.tag = 60;
+    [self.fpsPopup addItemWithTitle:@"80 FPS (ProMotion)"]; self.fpsPopup.lastItem.tag = 80;
     [self.fpsPopup addItemWithTitle:@"90 FPS (Physics Fix)"]; self.fpsPopup.lastItem.tag = 90;
     [self.fpsPopup addItemWithTitle:@"120 FPS (Physics Fix)"]; self.fpsPopup.lastItem.tag = 120;
     [self.fpsPopup addItemWithTitle:@"Unlocked (Physics Fix)"]; self.fpsPopup.lastItem.tag = 0;
     if (![self.fpsPopup selectItemWithTag:opts.maxFps]) [self.fpsPopup selectItemWithTag:60];
-    self.fpsPopup.toolTip = @"Above 60 FPS enables the native Havok High FPS Physics Fix (120 FPS is the recommended safe maximum).";
+    self.fpsPopup.toolTip = @"Above 60 FPS enables the native Havok High FPS Physics Fix (120 FPS is the recommended safe maximum). 120 Hz Apple ProMotion panels only step at 60 / 80 / 120 Hz, so 90 FPS rounds down to 80 Hz: pick 80 FPS (ProMotion) for an exact cadence.";
 
     mkLabel(@"Frame Generation:", 281 + extraH);
     self.lsfgPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 279 + extraH, 192, 26) pullsDown:NO];

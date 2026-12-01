@@ -719,6 +719,19 @@ int fnv_mtld3d_present_hook(
         double cap_dur = (max_fps > 0) ? (1.0 / (double)max_fps) : 0.0;
         double min_dur = (cap_dur > vsync_dur) ? cap_dur : vsync_dur;
 
+        // When the cap lands exactly on a hardware cadence (60 / 80 / 120 Hz on a 60 / 120 / 240 Hz
+        // panel, i.e. ref_hz % fps == 0, or on a half-rate divisor such as 90 fps on 240 Hz), a
+        // duration of exactly 1/fps sits right on the VSync boundary and a little scheduling jitter
+        // makes the driver hold the drawable for a second scanout. Subtract a 0.5 ms margin so those
+        // presents always land inside the intended frame.
+        double present_dur = min_dur;
+        if (vsync_on && ref_hz > 0 && min_dur > 0.002) {
+            int eff_fps = (max_fps > 0 && max_fps < ref_hz) ? max_fps : ref_hz;
+            if (eff_fps > 0 && ((ref_hz % eff_fps) == 0 || ((2 * ref_hz) % eff_fps) == 0)) {
+                present_dur = (min_dur > 0.0005) ? (min_dur - 0.0005) : min_dur;
+            }
+        }
+
         if (lsfg_on) {
             uint64_t fnow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (pp_lsfg_last_ns && fnow > pp_lsfg_last_ns) {
@@ -764,16 +777,16 @@ int fnv_mtld3d_present_hook(
                     // No generated image this interval (the engine is warming up, the pair was a
                     // cut, or it is still busy): show the real frame the pipeline owes next.
                     pp_blit(cb, fg.realTex, drawable.texture, 1);
-                    if (min_dur > 0.0) {
-                        [cb presentDrawable:drawable afterMinimumDuration:min_dur];
+                    if (present_dur > 0.0) {
+                        [cb presentDrawable:drawable afterMinimumDuration:present_dur];
                         return 2;
                     }
                     [cb presentDrawable:drawable];
                     return 1;
                 }
                 pp_blit(cb, final_tex, drawable.texture, 1);
-                if (min_dur > 0.0) {
-                    [cb presentDrawable:drawable afterMinimumDuration:min_dur];
+                if (present_dur > 0.0) {
+                    [cb presentDrawable:drawable afterMinimumDuration:present_dur];
                     return 2;
                 }
                 [cb presentDrawable:drawable];
@@ -815,8 +828,8 @@ int fnv_mtld3d_present_hook(
                 return (min_dur > 0.0) ? 4 : 3;
             }
             pp_blit(cb, final_tex, drawable.texture, 1);
-            if (min_dur > 0.0) {
-                [cb presentDrawable:drawable afterMinimumDuration:min_dur];
+            if (present_dur > 0.0) {
+                [cb presentDrawable:drawable afterMinimumDuration:present_dur];
                 return 2;
             }
             [cb presentDrawable:drawable];
@@ -825,8 +838,8 @@ int fnv_mtld3d_present_hook(
 
         if (pp_lsfg_last_ns) { pp_lsfg_last_ns = 0; fnv_lsfg_reset(); fnv_apple_fg_reset(); }
         pp_blit(cb, final_tex, drawable.texture, 1);
-        if (min_dur > 0.0) {
-            [cb presentDrawable:drawable afterMinimumDuration:min_dur];
+        if (present_dur > 0.0) {
+            [cb presentDrawable:drawable afterMinimumDuration:present_dur];
             return 2;
         }
         [cb presentDrawable:drawable];

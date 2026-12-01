@@ -8,7 +8,7 @@
 static unsigned width = 1280, height = 720, client_width = 1280, client_height = 720;
 static unsigned output_width = 0, output_height = 0;
 static int display_refresh_hz = 60;
-static int display_max_fps = 60;  // 0 = Unlocked, >0 = cap (60/90/120)
+static int display_max_fps = 60;  // 0 = Unlocked, >0 = cap (60/80/90/120)
 static int display_vsync = 1;     // 0 = Off, 1 = On
 static int graphics_upscaler = 1; // 0 = Bilinear, 1 = MetalFX Spatial
 static int graphics_aa = 0;       // 0 = Off, 1 = SMAA, 2 = FXAA
@@ -68,6 +68,7 @@ int fnv_display_max_fps(void) {
     const char *env = getenv("FNV_MAX_FPS");
     if (env && env[0]) {
         int v = atoi(env);
+        // Launcher caps are 0 (Unlocked), 60, 80 (ProMotion), 90 and 120; any positive override wins.
         return v > 0 ? v : 0;
     }
     if (getenv("FNV_NOVSYNC")) return 0;

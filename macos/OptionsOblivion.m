@@ -26,7 +26,7 @@ typedef struct {
     int fovPreset;          // 0=Keep Oblivion.ini, 1=Original (75), 2=Expanded (85), 3=Wide (90), 4=Custom
     int worldFov;           // 75..105 (fDefaultFOV)
     FNVDisplayMode displayMode;
-    int maxFps;             // 0 = Unlocked, 60 / 90 / 120
+    int maxFps;             // 0 = Unlocked, 60 / 80 / 90 / 120
     BOOL vsync;             // iPresentInterval (0/1)
     int lsfgMode;           // 0 = Off, 1 = LSFG 3.1 2x Perf, 2 = LSFG 3.1 2x Quality, 3 = Apple Frame Gen 2x (Vision below macOS 26)
     BOOL disableMouseAccel;
@@ -114,7 +114,7 @@ static OblivionOptions loadOblivionOptions(void) {
     opts.vsync = vsObj ? [vsObj boolValue] : YES;
     id fpsObj = [ud objectForKey:prefKey(@"MaxFPS")];
     opts.maxFps = fpsObj ? (int)[fpsObj integerValue] : 60;
-    if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
+    if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 80 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
     id lsfgObj = [ud objectForKey:prefKey(@"LSFGMode")];
     opts.lsfgMode = lsfgObj ? clampInt((int)[lsfgObj integerValue], 0, 4) : 0;
     NSString *savedDll = [ud stringForKey:@"FNVLSFGDllPath"];
@@ -189,7 +189,7 @@ static OblivionOptions loadOblivionOptions(void) {
     const char *envFps = getenv("FNV_MAX_FPS");
     if (envFps && envFps[0]) {
         int v = atoi(envFps);
-        opts.maxFps = (v == 0 || v == 60 || v == 90 || v == 120) ? v : 60;
+        opts.maxFps = (v == 0 || v == 60 || v == 80 || v == 90 || v == 120) ? v : 60;
     }
     if (getenv("FNV_NOVSYNC")) opts.vsync = NO;
     const char *envMA = getenv("FNV_MOUSE_ACCEL");
@@ -453,7 +453,7 @@ static void saveOblivionOptions(OblivionOptions opts) {
     const char *envFps = getenv("FNV_MAX_FPS");
     if (envFps && envFps[0]) {
         int v = atoi(envFps);
-        opts.maxFps = (v == 0 || v == 60 || v == 90 || v == 120) ? v : 60;
+        opts.maxFps = (v == 0 || v == 60 || v == 80 || v == 90 || v == 120) ? v : 60;
     }
     if (getenv("FNV_NOVSYNC")) opts.vsync = NO;
     const char *envBorderless = getenv("FNV_BORDERLESS");
@@ -630,11 +630,12 @@ static void saveOblivionOptions(OblivionOptions opts) {
     mkLabel(@"Frame Rate Limit:", 303);
     self.fpsPopup = mkPopup(301);
     [self.fpsPopup addItemWithTitle:@"60 FPS (Default)"]; self.fpsPopup.lastItem.tag = 60;
+    [self.fpsPopup addItemWithTitle:@"80 FPS (ProMotion)"]; self.fpsPopup.lastItem.tag = 80;
     [self.fpsPopup addItemWithTitle:@"90 FPS (Physics Fix)"]; self.fpsPopup.lastItem.tag = 90;
     [self.fpsPopup addItemWithTitle:@"120 FPS (Physics Fix)"]; self.fpsPopup.lastItem.tag = 120;
     [self.fpsPopup addItemWithTitle:@"Unlocked (Physics Fix)"]; self.fpsPopup.lastItem.tag = 0;
     if (![self.fpsPopup selectItemWithTag:opts.maxFps]) [self.fpsPopup selectItemWithTag:60];
-    self.fpsPopup.toolTip = @"Native Tick Fix & dynamic Havok fMaxTime Fix (ported from Oblivion Display Tweaks) keep physics and timing accurate above 60 FPS. Set FNV_NO_TICKFIX=1 to disable.";
+    self.fpsPopup.toolTip = @"Native Tick Fix & dynamic Havok fMaxTime Fix (ported from Oblivion Display Tweaks) keep physics and timing accurate above 60 FPS. Set FNV_NO_TICKFIX=1 to disable. 120 Hz Apple ProMotion panels only step at 60 / 80 / 120 Hz, so 90 FPS rounds down to 80 Hz: pick 80 FPS (ProMotion) for an exact cadence.";
 
     mkLabel(@"Frame Generation:", 272);
     self.lsfgPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 270, 192, 26) pullsDown:NO];
