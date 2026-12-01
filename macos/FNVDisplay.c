@@ -1,5 +1,7 @@
 #include "FNVDisplay.h"
 #include <stdlib.h>
+#include <string.h>
+#include <strings.h>
 
 // Configured on the main thread before the guest starts. Uses native desktop resolution
 // (or scaled internal render resolution with MetalFX/bilinear upscale to output resolution).
@@ -10,6 +12,7 @@ static int display_max_fps = 60;  // 0 = Unlocked, >0 = cap (60/90/120)
 static int display_vsync = 1;     // 0 = Off, 1 = On
 static int graphics_upscaler = 1; // 0 = Bilinear, 1 = MetalFX Spatial
 static int graphics_aa = 0;       // 0 = Off, 1 = SMAA, 2 = FXAA
+static int graphics_sharpness = 0; // 0 = Off, 1 = Light, 2 = Balanced, 3 = Strong
 
 void fnv_display_configure_scaled(unsigned native_w, unsigned native_h, unsigned scale_pct) {
     if (!native_w || !native_h) return;
@@ -83,6 +86,24 @@ void fnv_graphics_configure(int upscaler, int aa) {
 }
 int fnv_graphics_upscaler(void) { return graphics_upscaler; }
 int fnv_graphics_aa(void) { return graphics_aa; }
+
+void fnv_graphics_set_sharpness(int sharpness) {
+    if (sharpness < 0) sharpness = 0;
+    if (sharpness > 3) sharpness = 3;
+    graphics_sharpness = sharpness;
+}
+
+int fnv_graphics_sharpness(void) {
+    const char *env = getenv("FNV_SHARPNESS");
+    if (!env || !env[0]) env = getenv("SKYRIM_SHARPNESS");
+    if (env && env[0]) {
+        if (!strcasecmp(env, "off") || !strcasecmp(env, "none") || !strcmp(env, "0")) return 0;
+        if (!strcasecmp(env, "light") || !strcmp(env, "1")) return 1;
+        if (!strcasecmp(env, "balanced") || !strcmp(env, "2")) return 2;
+        if (!strcasecmp(env, "strong") || !strcmp(env, "3")) return 3;
+    }
+    return graphics_sharpness;
+}
 
 // Keep the established guest adapter identity stable. Startup compares it with
 // sD3DDevice before deciding whether to tear down workers and invoke the launcher.

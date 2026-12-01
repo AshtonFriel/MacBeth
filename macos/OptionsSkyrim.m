@@ -13,6 +13,7 @@ static NSString *const kPrefQualityPreset      = @"SkyrimQualityPreset";
 static NSString *const kPrefAnisotropy         = @"SkyrimAnisotropy";
 static NSString *const kPrefRenderScale        = @"SkyrimRenderScale";
 static NSString *const kPrefUpscaler           = @"SkyrimUpscaler";
+static NSString *const kPrefSharpness          = @"SkyrimSharpness";
 static NSString *const kPrefAntiAliasing       = @"SkyrimAntiAliasing";
 static NSString *const kPrefTextureQuality     = @"SkyrimTextureQuality";
 static NSString *const kPrefRadialBlur         = @"SkyrimRadialBlurQuality";
@@ -43,6 +44,7 @@ typedef struct {
     int anisotropy;              // 0, 2, 4, 8, 16
     unsigned renderScale;        // 50..100
     int upscaler;                // 0=Bilinear, 1=MetalFX Spatial
+    int sharpness;               // 0=Off, 1=Light, 2=Balanced, 3=Strong (CAS)
     int antiAliasing;            // 0=Off, 1=SMAA, 2=FXAA (Metal post-process)
 
     // Advanced -> Detail
@@ -222,6 +224,8 @@ static SkyrimOptions loadSkyrimOptions(unsigned nativeW) {
     opts.renderScale = sObj ? clampScale([sObj integerValue]) : defScale;
     id uObj = [ud objectForKey:kPrefUpscaler];
     opts.upscaler = uObj ? ([uObj integerValue] ? 1 : 0) : 1;
+    id sharpObj = [ud objectForKey:kPrefSharpness];
+    opts.sharpness = sharpObj ? clampInt((int)[sharpObj integerValue], 0, 3) : 0;
     id aObj = [ud objectForKey:kPrefAntiAliasing];
     opts.antiAliasing = aObj ? clampInt((int)[aObj integerValue], 0, 2) : 0;
 
@@ -305,6 +309,13 @@ static SkyrimOptions loadSkyrimOptions(unsigned nativeW) {
         if (!strcasecmp(envUp, "bilinear") || !strcmp(envUp, "0")) opts.upscaler = 0;
         else if (!strcasecmp(envUp, "metalfx") || !strcasecmp(envUp, "metalfx-spatial") || !strcmp(envUp, "1")) opts.upscaler = 1;
     }
+    const char *envSharp = getenv("SKYRIM_SHARPNESS");
+    if (envSharp && envSharp[0]) {
+        if (!strcasecmp(envSharp, "off") || !strcasecmp(envSharp, "none") || !strcmp(envSharp, "0")) opts.sharpness = 0;
+        else if (!strcasecmp(envSharp, "light") || !strcasecmp(envSharp, "low") || !strcmp(envSharp, "1")) opts.sharpness = 1;
+        else if (!strcasecmp(envSharp, "balanced") || !strcasecmp(envSharp, "medium") || !strcasecmp(envSharp, "on") || !strcmp(envSharp, "2")) opts.sharpness = 2;
+        else if (!strcasecmp(envSharp, "strong") || !strcasecmp(envSharp, "high") || !strcmp(envSharp, "3")) opts.sharpness = 3;
+    }
     const char *envAA = getenv("SKYRIM_AA");
     if (envAA && envAA[0]) {
         if (!strcasecmp(envAA, "smaa") || !strcmp(envAA, "1")) opts.antiAliasing = 1;
@@ -345,6 +356,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     [ud setInteger:opts.anisotropy forKey:kPrefAnisotropy];
     [ud setInteger:(NSInteger)opts.renderScale forKey:kPrefRenderScale];
     [ud setInteger:opts.upscaler forKey:kPrefUpscaler];
+    [ud setInteger:opts.sharpness forKey:kPrefSharpness];
     [ud setInteger:opts.antiAliasing forKey:kPrefAntiAliasing];
 
     [ud setInteger:opts.textureQuality forKey:kPrefTextureQuality];
@@ -397,6 +409,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
 @property (nonatomic, strong) NSPopUpButton *anisoPopup;
 @property (nonatomic, strong) NSPopUpButton *scalePopup;
 @property (nonatomic, strong) NSPopUpButton *upscalerPopup;
+@property (nonatomic, strong) NSPopUpButton *sharpnessPopup;
 @property (nonatomic, strong) NSPopUpButton *aaPopup;
 @property (nonatomic, strong) NSPopUpButton *displayPopup;
 @property (nonatomic, strong) NSPopUpButton *fpsPopup;
@@ -478,7 +491,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     SkyrimOptions opts = loadSkyrimOptions(self.nativeW);
     self.savedOpts = opts;
     self.hasSavedOpts = YES;
-    return (FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode, opts.maxFps, YES, opts.lsfgMode};
+    return (FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode, opts.maxFps, YES, opts.lsfgMode, opts.sharpness};
 }
 
 - (unsigned)selectedRenderScale {
@@ -840,6 +853,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     opts.anisotropy = (int)self.anisoPopup.selectedItem.tag;
     opts.renderScale = [self selectedRenderScale];
     opts.upscaler = (int)self.upscalerPopup.selectedItem.tag;
+    opts.sharpness = (int)self.sharpnessPopup.selectedItem.tag;
     opts.antiAliasing = (int)self.aaPopup.selectedItem.tag;
     opts.fovPreset = (int)self.fovPresetPopup.selectedItem.tag;
     opts.worldFov = clampInt((int)llround(self.worldFovSlider.doubleValue), 65, 105);
@@ -860,6 +874,13 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     if (envUp && envUp[0]) {
         if (!strcasecmp(envUp, "bilinear") || !strcmp(envUp, "0")) launchOpts.upscaler = 0;
         else if (!strcasecmp(envUp, "metalfx") || !strcasecmp(envUp, "metalfx-spatial") || !strcmp(envUp, "1")) launchOpts.upscaler = 1;
+    }
+    const char *envSharp = getenv("SKYRIM_SHARPNESS");
+    if (envSharp && envSharp[0]) {
+        if (!strcasecmp(envSharp, "off") || !strcasecmp(envSharp, "none") || !strcmp(envSharp, "0")) launchOpts.sharpness = 0;
+        else if (!strcasecmp(envSharp, "light") || !strcasecmp(envSharp, "low") || !strcmp(envSharp, "1")) launchOpts.sharpness = 1;
+        else if (!strcasecmp(envSharp, "balanced") || !strcasecmp(envSharp, "medium") || !strcasecmp(envSharp, "on") || !strcmp(envSharp, "2")) launchOpts.sharpness = 2;
+        else if (!strcasecmp(envSharp, "strong") || !strcasecmp(envSharp, "high") || !strcmp(envSharp, "3")) launchOpts.sharpness = 3;
     }
     const char *envAA = getenv("SKYRIM_AA");
     if (envAA && envAA[0]) {
@@ -893,7 +914,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.savedOpts = launchOpts;
     self.hasSavedOpts = YES;
     if (self.onPlay) {
-        self.onPlay((FNVLaunchSettings){launchOpts.renderScale, launchOpts.upscaler, launchOpts.antiAliasing, launchOpts.displayMode, launchOpts.maxFps, YES, launchOpts.lsfgMode});
+        self.onPlay((FNVLaunchSettings){launchOpts.renderScale, launchOpts.upscaler, launchOpts.antiAliasing, launchOpts.displayMode, launchOpts.maxFps, YES, launchOpts.lsfgMode, launchOpts.sharpness});
     }
 }
 
@@ -920,7 +941,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.workingOpts = opts;
 
     const CGFloat fpsH = 62;
-    NSRect rect = NSMakeRect(0, 0, 480, 543 + fpsH);
+    const CGFloat casH = 31;
+    NSRect rect = NSMakeRect(0, 0, 480, 543 + fpsH + casH);
     self.optionsWindow = [[NSWindow alloc] initWithContentRect:rect
                                                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                        backing:NSBackingStoreBuffered
@@ -932,7 +954,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
 
     NSTextField *title = [NSTextField labelWithString:@"Graphics & Input Options"];
     title.font = [NSFont boldSystemFontOfSize:15];
-    title.frame = NSMakeRect(24, 507 + fpsH, 432, 22);
+    title.frame = NSMakeRect(24, 507 + fpsH + casH, 432, 22);
     [cv addSubview:title];
 
     NSString *dispStr = (self.backingW != self.nativeW || self.backingH != self.nativeH)
@@ -943,10 +965,10 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     NSTextField *sub = [NSTextField labelWithString:dispStr];
     sub.font = [NSFont systemFontOfSize:12];
     sub.textColor = NSColor.secondaryLabelColor;
-    sub.frame = NSMakeRect(24, 487 + fpsH, 432, 16);
+    sub.frame = NSMakeRect(24, 487 + fpsH + casH, 432, 16);
     [cv addSubview:sub];
 
-    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(24, 478 + fpsH, 432, 1)];
+    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(24, 478 + fpsH + casH, 432, 1)];
     sep1.boxType = NSBoxSeparator;
     [cv addSubview:sep1];
 
@@ -963,8 +985,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
         return p;
     };
 
-    mkLabel(@"Quality Preset:", 444 + fpsH);
-    self.presetPopup = mkPopup(442 + fpsH);
+    mkLabel(@"Quality Preset:", 444 + fpsH + casH);
+    self.presetPopup = mkPopup(442 + fpsH + casH);
     [self.presetPopup addItemWithTitle:@"Ultra"]; self.presetPopup.lastItem.tag = 4;
     [self.presetPopup addItemWithTitle:@"High (Recommended)"]; self.presetPopup.lastItem.tag = 3;
     [self.presetPopup addItemWithTitle:@"Medium"]; self.presetPopup.lastItem.tag = 2;
@@ -974,8 +996,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.presetPopup.target = self;
     self.presetPopup.action = @selector(presetChanged:);
 
-    mkLabel(@"Render Scale:", 413 + fpsH);
-    self.scalePopup = mkPopup(411 + fpsH);
+    mkLabel(@"Render Scale:", 413 + fpsH + casH);
+    self.scalePopup = mkPopup(411 + fpsH + casH);
     struct { NSString *label; NSInteger tag; } scaleItems[] = {
         {@"100% (Native)", 100}, {@"85% (Quality)", 85}, {@"75% (Recommended)", 75},
         {@"67% (Balanced)", 67}, {@"50% (Performance)", 50},
@@ -996,14 +1018,23 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.resPreviewLabel = [NSTextField labelWithString:@""];
     self.resPreviewLabel.font = [NSFont systemFontOfSize:11];
     self.resPreviewLabel.textColor = NSColor.secondaryLabelColor;
-    self.resPreviewLabel.frame = NSMakeRect(198, 392 + fpsH, 258, 15);
+    self.resPreviewLabel.frame = NSMakeRect(198, 392 + fpsH + casH, 258, 15);
     [cv addSubview:self.resPreviewLabel];
 
-    mkLabel(@"Upscaler:", 364 + fpsH);
-    self.upscalerPopup = mkPopup(362 + fpsH);
+    mkLabel(@"Upscaler:", 364 + fpsH + casH);
+    self.upscalerPopup = mkPopup(362 + fpsH + casH);
     [self.upscalerPopup addItemWithTitle:@"MetalFX Spatial"]; self.upscalerPopup.lastItem.tag = 1;
     [self.upscalerPopup addItemWithTitle:@"Bilinear"]; self.upscalerPopup.lastItem.tag = 0;
     [self.upscalerPopup selectItemWithTag:opts.upscaler];
+
+    mkLabel(@"Sharpness (CAS):", 364 + fpsH);
+    self.sharpnessPopup = mkPopup(362 + fpsH);
+    [self.sharpnessPopup addItemWithTitle:@"Off"]; self.sharpnessPopup.lastItem.tag = 0;
+    [self.sharpnessPopup addItemWithTitle:@"Light"]; self.sharpnessPopup.lastItem.tag = 1;
+    [self.sharpnessPopup addItemWithTitle:@"Balanced"]; self.sharpnessPopup.lastItem.tag = 2;
+    [self.sharpnessPopup addItemWithTitle:@"Strong"]; self.sharpnessPopup.lastItem.tag = 3;
+    if (![self.sharpnessPopup selectItemWithTag:opts.sharpness]) [self.sharpnessPopup selectItemWithTag:0];
+    self.sharpnessPopup.toolTip = @"FidelityFX Contrast Adaptive Sharpening (CAS). Restores fine detail after upscaling or at native resolution without ringing.";
 
     mkLabel(@"Anti-Aliasing:", 333 + fpsH);
     self.aaPopup = mkPopup(331 + fpsH);

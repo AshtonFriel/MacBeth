@@ -34,6 +34,7 @@ extern unsigned fnv_output_height(void);
 extern int fnv_display_refresh(void);
 extern int fnv_graphics_upscaler(void);
 extern int fnv_graphics_aa(void);
+extern int fnv_graphics_sharpness(void) __attribute__((weak));
 
 // ---- guest object layout (mirrors d3d9.c) ---------------------------------------------------------
 #define OBJ_KIND(o) G32((o) + 8)
@@ -2178,6 +2179,98 @@ static id<MTLTexture> run_fxaa(id<MTLTexture> src) {
     return fxaa_out;
 }
 
+static id<MTLRenderPipelineState> cas_pso;
+static id<MTLTexture> cas_out;
+static int cas_init_failed;
+
+static int cas_ensure_pipelines(void) {
+    if (cas_init_failed) return 0;
+    if (cas_pso) return 1;
+    NSString *src =
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct CV { float4 p [[position]]; float2 uv; };\n"
+        "vertex CV cas_vs(uint i [[vertex_id]]) {\n"
+        "  float2 q = float2((i << 1) & 2, i & 2);\n"
+        "  CV v; v.p = float4(q * 2.0 - 1.0, 0.0, 1.0); v.p.y = -v.p.y; v.uv = q; return v;\n"
+        "}\n"
+        "static inline uint2 cas_clamp(int2 p, int2 sz) {\n"
+        "  return uint2(clamp(p.x, 0, sz.x - 1), clamp(p.y, 0, sz.y - 1));\n"
+        "}\n"
+        "fragment half4 cas_fs(CV v [[stage_in]], texture2d<half> tex [[texture(0)]], constant float &sharpParam [[buffer(0)]]) {\n"
+        "  int2 sz = int2(tex.get_width(), tex.get_height());\n"
+        "  int2 p = int2(v.p.xy);\n"
+        "  half4 center = tex.read(cas_clamp(p, sz));\n"
+        "  half3 a = tex.read(cas_clamp(p + int2(-1, -1), sz)).rgb;\n"
+        "  half3 b = tex.read(cas_clamp(p + int2( 0, -1), sz)).rgb;\n"
+        "  half3 c = tex.read(cas_clamp(p + int2( 1, -1), sz)).rgb;\n"
+        "  half3 d = tex.read(cas_clamp(p + int2(-1,  0), sz)).rgb;\n"
+        "  half3 e = center.rgb;\n"
+        "  half3 f = tex.read(cas_clamp(p + int2( 1,  0), sz)).rgb;\n"
+        "  half3 g = tex.read(cas_clamp(p + int2(-1,  1), sz)).rgb;\n"
+        "  half3 h = tex.read(cas_clamp(p + int2( 0,  1), sz)).rgb;\n"
+        "  half3 i = tex.read(cas_clamp(p + int2( 1,  1), sz)).rgb;\n"
+        "  half3 mnRGB = min(min(min(d, e), min(f, b)), h);\n"
+        "  half3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, i)));\n"
+        "  mnRGB += mnRGB2;\n"
+        "  half3 mxRGB = max(max(max(d, e), max(f, b)), h);\n"
+        "  half3 mxRGB2 = max(mxRGB, max(max(a, c), max(g, i)));\n"
+        "  mxRGB += mxRGB2;\n"
+        "  half3 rcpMRGB = 1.0h / max(mxRGB, half3(1e-4h));\n"
+        "  half3 ampRGB = sqrt(saturate(min(mnRGB, 2.0h - mxRGB) * rcpMRGB));\n"
+        "  half sharpness = saturate(half(sharpParam));\n"
+        "  half peak = -1.0h / mix(8.0h, 5.0h, sharpness);\n"
+        "  half3 wRGB = ampRGB * peak;\n"
+        "  half3 rcpW = 1.0h / (1.0h + 4.0h * wRGB);\n"
+        "  half3 outRGB = clamp(((b + d + f + h) * wRGB + e) * rcpW, mnRGB2, mxRGB2);\n"
+        "  return half4(saturate(outRGB), center.a);\n"
+        "}\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:copts error:&err];
+    if (!lib) {
+        fprintf(stderr, "[cas] shader compile error: %s\n", err.localizedDescription.UTF8String);
+        cas_init_failed = 1;
+        return 0;
+    }
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [lib newFunctionWithName:@"cas_vs"];
+    d.fragmentFunction = [lib newFunctionWithName:@"cas_fs"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    cas_pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!cas_pso) {
+        fprintf(stderr, "[cas] pipeline error: %s\n", err.localizedDescription.UTF8String);
+        cas_init_failed = 1;
+        return 0;
+    }
+    return 1;
+}
+
+static id<MTLTexture> run_cas(id<MTLTexture> src, int level) {
+    if (level <= 0 || level > 3 || !src || src.pixelFormat != MTLPixelFormatBGRA8Unorm || !cas_ensure_pipelines()) return src;
+    NSUInteger w = src.width, h = src.height;
+    if (!cas_out || cas_out.width != w || cas_out.height != h) {
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                      width:w height:h mipmapped:NO];
+        td.storageMode = MTLStorageModePrivate;
+        td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        cas_out = [dev newTextureWithDescriptor:td];
+    }
+    if (!cas_out) return src;
+    static const float kStrength[4] = { 0.0f, 0.50f, 0.75f, 1.00f };
+    float sharp = kStrength[level];
+    end_pass(); ensure_cmd();
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = cas_out;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cmd renderCommandEncoderWithDescriptor:rp];
+    [e setRenderPipelineState:cas_pso];
+    [e setFragmentTexture:src atIndex:0];
+    [e setFragmentBytes:&sharp length:sizeof(sharp) atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    return cas_out;
+}
+
 static const char *aa_name(void) {
     int aa = fnv_graphics_aa();
     return aa == 1 ? "smaa" : (aa == 2 ? "fxaa" : "off");
@@ -2457,6 +2550,8 @@ static void d3d_backend_present_impl(D3DState *s) {
             }
             if (linear_out) { blit(final_tex, linear_out, 0, 0, 1); final_tex = linear_out; }
         }
+        int cas = fnv_graphics_sharpness ? fnv_graphics_sharpness() : 0;
+        if (final_tex && cas > 0) final_tex = run_cas(final_tex, cas) ?: final_tex;
         if (final_tex && (want_dump(s->frames + 1) || input_take_dump_request())) dump_png(final_tex, s->frames + 1);
         if (final_tex) rec_frame(final_tex);
         static uint64_t lsfg_last_ns;

@@ -21,6 +21,7 @@ extern int fnv_display_vsync(void) __attribute__((weak));
 extern int fnv_display_max_fps(void) __attribute__((weak));
 extern int fnv_graphics_upscaler(void);
 extern int fnv_graphics_aa(void);
+extern int fnv_graphics_sharpness(void) __attribute__((weak));
 
 // ---- Per-device cached pipelines & render targets (presenter thread only) ----------------------
 static id<MTLDevice> pp_dev;
@@ -34,6 +35,10 @@ static int pp_smaa_failed;
 static id<MTLRenderPipelineState> pp_fxaa_pso;
 static id<MTLTexture> pp_fxaa_out;
 static int pp_fxaa_failed;
+
+static id<MTLRenderPipelineState> pp_cas_pso;
+static id<MTLTexture> pp_cas_out;
+static int pp_cas_failed;
 
 static id<MTLFXSpatialScaler> pp_mfx_scaler;
 static id<MTLTexture> pp_mfx_out;
@@ -59,6 +64,7 @@ static void pp_reset_device(id<MTLDevice> dev) {
     pp_smaa_edges = nil; pp_smaa_weights = nil; pp_smaa_out = nil;
     pp_smaa_failed = 0;
     pp_fxaa_pso = nil; pp_fxaa_out = nil; pp_fxaa_failed = 0;
+    pp_cas_pso = nil; pp_cas_out = nil; pp_cas_failed = 0;
     pp_mfx_scaler = nil; pp_mfx_out = nil;
     pp_mfx_in_w = pp_mfx_in_h = pp_mfx_out_w = pp_mfx_out_h = 0;
     pp_lsfg_real_tex = nil;
@@ -471,6 +477,90 @@ static id<MTLTexture> pp_run_fxaa(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id
     return pp_fxaa_out;
 }
 
+// ---- FidelityFX CAS (Contrast Adaptive Sharpening) ---------------------------------------------
+static int pp_cas_ensure(id<MTLDevice> dev) {
+    if (pp_cas_failed) return 0;
+    if (pp_cas_pso) return 1;
+    NSString *src =
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct CV { float4 p [[position]]; float2 uv; };\n"
+        "vertex CV cas_vs(uint i [[vertex_id]]) {\n"
+        "  float2 q = float2((i << 1) & 2, i & 2);\n"
+        "  CV v; v.p = float4(q * 2.0 - 1.0, 0.0, 1.0); v.p.y = -v.p.y; v.uv = q; return v;\n"
+        "}\n"
+        "static inline uint2 cas_clamp(int2 p, int2 sz) {\n"
+        "  return uint2(clamp(p.x, 0, sz.x - 1), clamp(p.y, 0, sz.y - 1));\n"
+        "}\n"
+        "fragment half4 cas_fs(CV v [[stage_in]], texture2d<half> tex [[texture(0)]], constant float &sharpParam [[buffer(0)]]) {\n"
+        "  int2 sz = int2(tex.get_width(), tex.get_height());\n"
+        "  int2 p = int2(v.p.xy);\n"
+        "  half4 center = tex.read(cas_clamp(p, sz));\n"
+        "  half3 a = tex.read(cas_clamp(p + int2(-1, -1), sz)).rgb;\n"
+        "  half3 b = tex.read(cas_clamp(p + int2( 0, -1), sz)).rgb;\n"
+        "  half3 c = tex.read(cas_clamp(p + int2( 1, -1), sz)).rgb;\n"
+        "  half3 d = tex.read(cas_clamp(p + int2(-1,  0), sz)).rgb;\n"
+        "  half3 e = center.rgb;\n"
+        "  half3 f = tex.read(cas_clamp(p + int2( 1,  0), sz)).rgb;\n"
+        "  half3 g = tex.read(cas_clamp(p + int2(-1,  1), sz)).rgb;\n"
+        "  half3 h = tex.read(cas_clamp(p + int2( 0,  1), sz)).rgb;\n"
+        "  half3 i = tex.read(cas_clamp(p + int2( 1,  1), sz)).rgb;\n"
+        "  half3 mnRGB = min(min(min(d, e), min(f, b)), h);\n"
+        "  half3 mnRGB2 = min(mnRGB, min(min(a, c), min(g, i)));\n"
+        "  mnRGB += mnRGB2;\n"
+        "  half3 mxRGB = max(max(max(d, e), max(f, b)), h);\n"
+        "  half3 mxRGB2 = max(mxRGB, max(max(a, c), max(g, i)));\n"
+        "  mxRGB += mxRGB2;\n"
+        "  half3 rcpMRGB = 1.0h / max(mxRGB, half3(1e-4h));\n"
+        "  half3 ampRGB = sqrt(saturate(min(mnRGB, 2.0h - mxRGB) * rcpMRGB));\n"
+        "  half sharpness = saturate(half(sharpParam));\n"
+        "  half peak = -1.0h / mix(8.0h, 5.0h, sharpness);\n"
+        "  half3 wRGB = ampRGB * peak;\n"
+        "  half3 rcpW = 1.0h / (1.0h + 4.0h * wRGB);\n"
+        "  half3 outRGB = clamp(((b + d + f + h) * wRGB + e) * rcpW, mnRGB2, mxRGB2);\n"
+        "  return half4(saturate(outRGB), center.a);\n"
+        "}\n";
+    NSError *err = nil;
+    id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
+    if (!lib) {
+        fprintf(stderr, "[mtld3d-pp] CAS shader error: %s\n", err.localizedDescription.UTF8String);
+        pp_cas_failed = 1;
+        return 0;
+    }
+    MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+    d.vertexFunction = [lib newFunctionWithName:@"cas_vs"];
+    d.fragmentFunction = [lib newFunctionWithName:@"cas_fs"];
+    d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+    pp_cas_pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+    if (!pp_cas_pso) {
+        fprintf(stderr, "[mtld3d-pp] CAS PSO error: %s\n", err.localizedDescription.UTF8String);
+        pp_cas_failed = 1;
+        return 0;
+    }
+    return 1;
+}
+
+static id<MTLTexture> pp_run_cas(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> src, int level) {
+    if (level <= 0 || level > 3 || !src || src.pixelFormat != MTLPixelFormatBGRA8Unorm || !pp_cas_ensure(dev)) return src;
+    NSUInteger w = src.width, h = src.height;
+    if (!pp_cas_out || pp_cas_out.width != w || pp_cas_out.height != h) {
+        pp_cas_out = pp_make_rt(dev, MTLPixelFormatBGRA8Unorm, w, h);
+    }
+    if (!pp_cas_out) return src;
+    static const float kStrength[4] = { 0.0f, 0.50f, 0.75f, 1.00f };
+    float sharp = kStrength[level];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = pp_cas_out;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+    [e setRenderPipelineState:pp_cas_pso];
+    [e setFragmentTexture:src atIndex:0];
+    [e setFragmentBytes:&sharp length:sizeof(sharp) atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    return pp_cas_out;
+}
+
 // ---- MetalFX Spatial ---------------------------------------------------------------------------
 static id<MTLTexture> pp_run_metalfx(id<MTLDevice> dev, id<MTLCommandBuffer> cb,
                                      id<MTLTexture> src, NSUInteger outW, NSUInteger outH) {
@@ -578,6 +668,8 @@ int fnv_mtld3d_present_hook(
 
         int raw_aa = fnv_graphics_aa();
         int aa = (raw_aa == 1 || raw_aa == 2) ? raw_aa : 0;
+        int cas = fnv_graphics_sharpness ? fnv_graphics_sharpness() : 0;
+        if (cas < 0 || cas > 3) cas = 0;
         int lsfg_on = (fnv_lsfg_mode() > 0);
         const char *rec_env = getenv("FNV_RECORD");
         int want_rec = (rec_env && rec_env[0] != '\0');
@@ -586,7 +678,7 @@ int fnv_mtld3d_present_hook(
         int want_mfx = (fnv_graphics_upscaler() == 1 && (src.width != outW || src.height != outH));
 
         // Fast-path: nothing active -> let mtld3d run its own native present route.
-        if (!aa && !lsfg_on && !want_mfx && !want_rec) {
+        if (!aa && !cas && !lsfg_on && !want_mfx && !want_rec) {
             if (pp_lsfg_last_ns) { pp_lsfg_last_ns = 0; fnv_lsfg_reset(); fnv_apple_fg_reset(); }
             return 0;
         }
@@ -596,9 +688,11 @@ int fnv_mtld3d_present_hook(
 
         if (!pp_logged_active) {
             pp_logged_active = 1;
-            fprintf(stderr, "[mtld3d-pp] present hook active (AA=%s, upscaler=%s, LSFG=%s, rec=%s, %lux%lu -> %lux%lu)\n",
+            static const char *kCasNames[4] = { "off", "light", "balanced", "strong" };
+            fprintf(stderr, "[mtld3d-pp] present hook active (AA=%s, upscaler=%s, CAS=%s, LSFG=%s, rec=%s, %lux%lu -> %lux%lu)\n",
                     aa == 1 ? "smaa" : (aa == 2 ? "fxaa" : "off"),
                     want_mfx ? "metalfx" : "native",
+                    kCasNames[cas],
                     lsfg_on ? "on" : "off",
                     want_rec ? "on" : "off",
                     (unsigned long)src.width, (unsigned long)src.height,
@@ -613,6 +707,7 @@ int fnv_mtld3d_present_hook(
             id<MTLTexture> up = pp_run_metalfx(dev, cb, final_tex, outW, outH);
             if (up) final_tex = up;
         }
+        if (cas > 0) final_tex = pp_run_cas(dev, cb, final_tex, cas) ?: final_tex;
         if (want_rec) pp_rec_frame(dev, cb, final_tex);
 
         // mtld3d always keeps layer.displaySyncEnabled = NO and paces via

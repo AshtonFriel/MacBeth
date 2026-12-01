@@ -17,6 +17,7 @@ typedef struct {
     int preset;             // 0=Keep Oblivion.ini, 1=Very Low, 2=Low, 3=Medium, 4=High, 5=Ultra High
     unsigned renderScale;   // 50..100 (default 100 = Native)
     int upscaler;           // 0=Bilinear, 1=MetalFX Spatial
+    int sharpness;          // 0=Off, 1=Light, 2=Balanced, 3=Strong (CAS)
     int antiAliasing;       // 0=Off, 1=SMAA, 2=FXAA (Metal post-process)
     int screenEffects;      // 0=None, 1=Bloom, 2=HDR
     BOOL distantLandscape;  // [LOD] bDisplayLODLand
@@ -94,6 +95,8 @@ static OblivionOptions loadOblivionOptions(void) {
     id upObj = [ud objectForKey:prefKey(@"Upscaler")];
     opts.upscaler = upObj ? (int)[upObj integerValue] : 1;
     if (opts.upscaler < 0 || opts.upscaler > 1) opts.upscaler = 1;
+    id shObj = [ud objectForKey:prefKey(@"Sharpness")];
+    opts.sharpness = shObj ? clampInt((int)[shObj integerValue], 0, 3) : 0;
     id aaObj = [ud objectForKey:prefKey(@"AntiAliasing")];
     opts.antiAliasing = aaObj ? (int)[aaObj integerValue] : 0;
     if (opts.antiAliasing < 0 || opts.antiAliasing > 2) opts.antiAliasing = 0;
@@ -165,6 +168,13 @@ static OblivionOptions loadOblivionOptions(void) {
         if (!strcasecmp(envUp, "bilinear") || !strcmp(envUp, "0")) opts.upscaler = 0;
         else if (!strcasecmp(envUp, "metalfx") || !strcmp(envUp, "1")) opts.upscaler = 1;
     }
+    const char *envSharp = getenv("FNV_SHARPNESS");
+    if (envSharp && envSharp[0]) {
+        if (!strcasecmp(envSharp, "off") || !strcasecmp(envSharp, "none") || !strcmp(envSharp, "0")) opts.sharpness = 0;
+        else if (!strcasecmp(envSharp, "light") || !strcmp(envSharp, "1")) opts.sharpness = 1;
+        else if (!strcasecmp(envSharp, "balanced") || !strcmp(envSharp, "2")) opts.sharpness = 2;
+        else if (!strcasecmp(envSharp, "strong") || !strcmp(envSharp, "3")) opts.sharpness = 3;
+    }
     const char *envAA = getenv("FNV_AA");
     if (envAA && envAA[0]) {
         if (!strcasecmp(envAA, "off") || !strcasecmp(envAA, "none") || !strcmp(envAA, "0")) opts.antiAliasing = 0;
@@ -197,6 +207,7 @@ static void saveOblivionOptions(OblivionOptions opts) {
     [ud setInteger:opts.preset forKey:prefKey(@"QualityPresetV2")];
     [ud setInteger:(NSInteger)opts.renderScale forKey:prefKey(@"RenderScale")];
     [ud setInteger:opts.upscaler forKey:prefKey(@"Upscaler")];
+    [ud setInteger:opts.sharpness forKey:prefKey(@"Sharpness")];
     [ud setInteger:opts.antiAliasing forKey:prefKey(@"AntiAliasing")];
     [ud setInteger:opts.screenEffects forKey:prefKey(@"ScreenEffectsV2")];
     [ud setBool:opts.distantLandscape forKey:prefKey(@"DistantLandscape")];
@@ -229,6 +240,7 @@ static void saveOblivionOptions(OblivionOptions opts) {
 @property (nonatomic, strong) NSPopUpButton *presetPopup;
 @property (nonatomic, strong) NSPopUpButton *scalePopup;
 @property (nonatomic, strong) NSPopUpButton *upscalerPopup;
+@property (nonatomic, strong) NSPopUpButton *sharpnessPopup;
 @property (nonatomic, strong) NSPopUpButton *aaPopup;
 @property (nonatomic, strong) NSTextField *resPreviewLabel;
 @property (nonatomic, strong) NSPopUpButton *effectsPopup;
@@ -286,7 +298,7 @@ static void saveOblivionOptions(OblivionOptions opts) {
     self.savedOpts = opts;
     self.hasSavedOpts = YES;
     return (FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode,
-                               opts.maxFps, opts.vsync, opts.lsfgMode};
+                               opts.maxFps, opts.vsync, opts.lsfgMode, opts.sharpness};
 }
 
 - (void)updateDetailControlsEnabled {
@@ -394,6 +406,7 @@ static void saveOblivionOptions(OblivionOptions opts) {
     opts.preset = (int)self.presetPopup.selectedItem.tag;
     opts.renderScale = (unsigned)self.scalePopup.selectedItem.tag;
     opts.upscaler = (int)self.upscalerPopup.selectedItem.tag;
+    opts.sharpness = (int)self.sharpnessPopup.selectedItem.tag;
     opts.antiAliasing = (int)self.aaPopup.selectedItem.tag;
     opts.screenEffects = (int)self.effectsPopup.selectedItem.tag;
     opts.distantLandscape = (self.distantLandCheck.state == NSControlStateValueOn);
@@ -418,6 +431,13 @@ static void saveOblivionOptions(OblivionOptions opts) {
     if (envUp && envUp[0]) {
         if (!strcasecmp(envUp, "bilinear") || !strcmp(envUp, "0")) opts.upscaler = 0;
         else if (!strcasecmp(envUp, "metalfx") || !strcmp(envUp, "1")) opts.upscaler = 1;
+    }
+    const char *envSharp = getenv("FNV_SHARPNESS");
+    if (envSharp && envSharp[0]) {
+        if (!strcasecmp(envSharp, "off") || !strcasecmp(envSharp, "none") || !strcmp(envSharp, "0")) opts.sharpness = 0;
+        else if (!strcasecmp(envSharp, "light") || !strcmp(envSharp, "1")) opts.sharpness = 1;
+        else if (!strcasecmp(envSharp, "balanced") || !strcmp(envSharp, "2")) opts.sharpness = 2;
+        else if (!strcasecmp(envSharp, "strong") || !strcmp(envSharp, "3")) opts.sharpness = 3;
     }
     const char *envAA = getenv("FNV_AA");
     if (envAA && envAA[0]) {
@@ -448,7 +468,7 @@ static void saveOblivionOptions(OblivionOptions opts) {
     self.hasSavedOpts = YES;
     if (self.onPlay) {
         self.onPlay((FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode,
-                                        opts.maxFps, opts.vsync, opts.lsfgMode});
+                                        opts.maxFps, opts.vsync, opts.lsfgMode, opts.sharpness});
     }
 }
 
@@ -473,7 +493,8 @@ static void saveOblivionOptions(OblivionOptions opts) {
     self.onPlay = onPlay;
     OblivionOptions opts = loadOblivionOptions();
 
-    NSRect rect = NSMakeRect(0, 0, 480, 682);
+    const CGFloat casH = 31;
+    NSRect rect = NSMakeRect(0, 0, 480, 682 + casH);
     self.optionsWindow = [[NSWindow alloc] initWithContentRect:rect
                                                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                        backing:NSBackingStoreBuffered
@@ -485,7 +506,7 @@ static void saveOblivionOptions(OblivionOptions opts) {
 
     NSTextField *title = [NSTextField labelWithString:@"Graphics & Input Options"];
     title.font = [NSFont boldSystemFontOfSize:15];
-    title.frame = NSMakeRect(24, 640, 432, 22);
+    title.frame = NSMakeRect(24, 640 + casH, 432, 22);
     [cv addSubview:title];
 
     NSString *dispStr = (self.backingW != self.nativeW || self.backingH != self.nativeH)
@@ -496,10 +517,10 @@ static void saveOblivionOptions(OblivionOptions opts) {
     NSTextField *sub = [NSTextField labelWithString:dispStr];
     sub.font = [NSFont systemFontOfSize:12];
     sub.textColor = NSColor.secondaryLabelColor;
-    sub.frame = NSMakeRect(24, 622, 432, 16);
+    sub.frame = NSMakeRect(24, 622 + casH, 432, 16);
     [cv addSubview:sub];
 
-    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(24, 613, 432, 1)];
+    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(24, 613 + casH, 432, 1)];
     sep1.boxType = NSBoxSeparator;
     [cv addSubview:sep1];
 
@@ -516,8 +537,8 @@ static void saveOblivionOptions(OblivionOptions opts) {
         return p;
     };
 
-    mkLabel(@"Quality Preset:", 582);
-    self.presetPopup = mkPopup(580);
+    mkLabel(@"Quality Preset:", 582 + casH);
+    self.presetPopup = mkPopup(580 + casH);
     [self.presetPopup addItemWithTitle:@"Ultra High (Recommended)"]; self.presetPopup.lastItem.tag = 5;
     [self.presetPopup addItemWithTitle:@"High"]; self.presetPopup.lastItem.tag = 4;
     [self.presetPopup addItemWithTitle:@"Medium"]; self.presetPopup.lastItem.tag = 3;
@@ -529,8 +550,8 @@ static void saveOblivionOptions(OblivionOptions opts) {
     self.presetPopup.action = @selector(presetChanged:);
     self.presetPopup.toolTip = @"Matches Oblivion's Windows launcher presets. Detailed quality sliders remain available in-game under Options → Video.";
 
-    mkLabel(@"Render Scale:", 551);
-    self.scalePopup = mkPopup(549);
+    mkLabel(@"Render Scale:", 551 + casH);
+    self.scalePopup = mkPopup(549 + casH);
     [self.scalePopup addItemWithTitle:@"100% (Native)"]; self.scalePopup.lastItem.tag = 100;
     [self.scalePopup addItemWithTitle:@"85% (Ultra Quality)"]; self.scalePopup.lastItem.tag = 85;
     [self.scalePopup addItemWithTitle:@"75% (Quality)"]; self.scalePopup.lastItem.tag = 75;
@@ -543,16 +564,25 @@ static void saveOblivionOptions(OblivionOptions opts) {
     self.resPreviewLabel = [NSTextField labelWithString:@""];
     self.resPreviewLabel.font = [NSFont systemFontOfSize:11];
     self.resPreviewLabel.textColor = NSColor.secondaryLabelColor;
-    self.resPreviewLabel.frame = NSMakeRect(198, 530, 258, 15);
+    self.resPreviewLabel.frame = NSMakeRect(198, 530 + casH, 258, 15);
     [cv addSubview:self.resPreviewLabel];
 
-    mkLabel(@"Upscaler:", 504);
-    self.upscalerPopup = mkPopup(502);
+    mkLabel(@"Upscaler:", 504 + casH);
+    self.upscalerPopup = mkPopup(502 + casH);
     [self.upscalerPopup addItemWithTitle:@"MetalFX Spatial"]; self.upscalerPopup.lastItem.tag = 1;
     [self.upscalerPopup addItemWithTitle:@"Bilinear"]; self.upscalerPopup.lastItem.tag = 0;
     [self.upscalerPopup selectItemWithTag:opts.upscaler];
     self.upscalerPopup.target = self;
     self.upscalerPopup.action = @selector(upscalerChanged:);
+
+    mkLabel(@"Sharpness (CAS):", 504);
+    self.sharpnessPopup = mkPopup(502);
+    [self.sharpnessPopup addItemWithTitle:@"Off"]; self.sharpnessPopup.lastItem.tag = 0;
+    [self.sharpnessPopup addItemWithTitle:@"Light"]; self.sharpnessPopup.lastItem.tag = 1;
+    [self.sharpnessPopup addItemWithTitle:@"Balanced"]; self.sharpnessPopup.lastItem.tag = 2;
+    [self.sharpnessPopup addItemWithTitle:@"Strong"]; self.sharpnessPopup.lastItem.tag = 3;
+    if (![self.sharpnessPopup selectItemWithTag:opts.sharpness]) [self.sharpnessPopup selectItemWithTag:0];
+    self.sharpnessPopup.toolTip = @"FidelityFX Contrast Adaptive Sharpening (CAS). Restores fine detail after upscaling or post-process anti-aliasing with minimal GPU cost.";
 
     mkLabel(@"Anti-Aliasing:", 473);
     self.aaPopup = mkPopup(471);

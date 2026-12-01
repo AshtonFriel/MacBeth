@@ -1205,6 +1205,8 @@ static NSString *exeHash(NSURL *url) {
 
 #ifdef FNV_PROBE
     fnv_graphics_configure(0, 0);
+    fnv_graphics_set_sharpness(0);
+    fnv_graphics_set_sharpness(0);
     const char *envBorderless = getenv("FNV_BORDERLESS");
     FNVDisplayMode probeMode = getenv("FNV_WINDOWED")
         ? FNVDisplayModeWindowed
@@ -1269,6 +1271,8 @@ static NSString *exeHash(NSURL *url) {
     fnv_display_set_vsync(settings.vsync ? 1 : 0);
     fnv_lsfg_set_mode(settings.lsfgMode);
     fnv_graphics_configure(settings.upscaler, settings.antiAliasing);
+    fnv_graphics_set_sharpness(settings.sharpness);
+    fnv_graphics_set_sharpness(settings.sharpness);
     unsigned outW = fnv_output_width() ?: fnv_display_width();
     unsigned outH = fnv_output_height() ?: fnv_display_height();
 
