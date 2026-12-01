@@ -16,3 +16,8 @@ int d3d9_mtld3d_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch,
                              uint32_t w, uint32_t h);
 int d3d9_mtld3d_load_surface_from_surface(uint32_t dst, uint32_t drect, uint32_t src,
                                           uint32_t srect, uint32_t filter, uint32_t caller);
+
+// DXT encoder helpers exported from d3d9.c so the bridge and legacy backends share one encoder.
+int d3d9_dxt_kind(uint32_t fmt);
+void d3d9_compress_rgba_to_dxt(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t fmt,
+                               uint8_t *dst_mem, uint32_t dst_pitch);

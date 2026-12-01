@@ -1627,62 +1627,324 @@ int d3d9_mtld3d_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch,
     return 1;
 }
 
+// ---- CPU helpers for the general (readback / convert / resize / compress) copy path -------------
+static int host_surf_lock(void *h, HostLockedRect *lr, uint32_t flags) {
+    typedef int32_t (*LockFn)(void *, HostLockedRect *, const void *, uint32_t);
+    if (!lr) return (int32_t)D3DERR_INVALIDCALL;
+    lr->Pitch = 0; lr->pBits = NULL;
+    return (int32_t)((LockFn)host_vtbl(h)[13])(h, lr, NULL, flags);
+}
+
+static void host_surf_unlock(void *h) {
+    typedef int32_t (*UnlockFn)(void *);
+    ((UnlockFn)host_vtbl(h)[14])(h);
+}
+
+// Uncompressed D3D9 formats the CPU path understands.
+static int surf_fmt_cpu(uint32_t f) {
+    return f == 20 || f == 21 || f == 22 || f == 23 || f == 32 || f == 33;
+}
+
+// Unpack src_w x src_h pixels starting at (x0, y0) from a locked host surface into RGBA8.
+static int unpack_bits_to_rgba(const uint8_t *bits, int32_t pitch, uint32_t fmt,
+                               uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint8_t *rgba) {
+    if (!bits || pitch <= 0 || !surf_fmt_cpu(fmt)) return 0;
+    uint32_t bpp = (uint32_t)d3d_fmt_bpp(fmt);
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *sp = bits + (size_t)(y0 + y) * (size_t)pitch + (size_t)x0 * bpp;
+        uint8_t *dp = rgba + (size_t)y * w * 4;
+        if (fmt == 32) {
+            memcpy(dp, sp, (size_t)w * 4);
+        } else if (fmt == 33) {
+            for (uint32_t x = 0; x < w; x++, sp += 4, dp += 4) {
+                dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+            }
+        } else if (fmt == 21) {
+            for (uint32_t x = 0; x < w; x++, sp += 4, dp += 4) {
+                dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = sp[3];
+            }
+        } else if (fmt == 22) {
+            for (uint32_t x = 0; x < w; x++, sp += 4, dp += 4) {
+                dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = 255;
+            }
+        } else if (fmt == 23) {
+            for (uint32_t x = 0; x < w; x++, sp += 2, dp += 4) {
+                uint16_t c = (uint16_t)(sp[0] | ((uint16_t)sp[1] << 8));
+                int r5 = (c >> 11) & 31, g6 = (c >> 5) & 63, b5 = c & 31;
+                dp[0] = (uint8_t)((r5 << 3) | (r5 >> 2));
+                dp[1] = (uint8_t)((g6 << 2) | (g6 >> 4));
+                dp[2] = (uint8_t)((b5 << 3) | (b5 >> 2));
+                dp[3] = 255;
+            }
+        } else { // 20: R8G8B8 stored as BGR
+            for (uint32_t x = 0; x < w; x++, sp += 3, dp += 4) {
+                dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = 255;
+            }
+        }
+    }
+    return 1;
+}
+
+// Pack RGBA8 into a locked host surface region.
+static int pack_rgba_to_bits(uint8_t *bits, int32_t pitch, uint32_t fmt,
+                             uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, const uint8_t *rgba) {
+    if (!bits || pitch <= 0) return 0;
+    uint32_t bpp = (uint32_t)d3d_fmt_bpp(fmt);
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *sp = rgba + (size_t)y * w * 4;
+        uint8_t *dp = bits + (size_t)(y0 + y) * (size_t)pitch + (size_t)x0 * bpp;
+        if (fmt == 32) {
+            memcpy(dp, sp, (size_t)w * 4);
+        } else if (fmt == 33) {
+            for (uint32_t x = 0; x < w; x++, sp += 4, dp += 4) {
+                dp[0] = sp[0]; dp[1] = sp[1]; dp[2] = sp[2]; dp[3] = 255;
+            }
+        } else if (fmt == 21) {
+            for (uint32_t x = 0; x < w; x++, sp += 4, dp += 4) {
+                dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = sp[3];
+            }
+        } else if (fmt == 22) {
+            for (uint32_t x = 0; x < w; x++, sp += 4, dp += 4) {
+                dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0]; dp[3] = 255;
+            }
+        } else if (fmt == 20) {
+            for (uint32_t x = 0; x < w; x++, sp += 4, dp += 3) {
+                dp[0] = sp[2]; dp[1] = sp[1]; dp[2] = sp[0];
+            }
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+// Bilinear resample (used for mip levels and cross-size copies).
+static void resample_rgba(const uint8_t *src, uint32_t sw, uint32_t sh,
+                          uint8_t *dst, uint32_t dw, uint32_t dh) {
+    if (!sw || !sh || !dw || !dh) return;
+    for (uint32_t y = 0; y < dh; y++) {
+        double fy = ((double)y + 0.5) * (double)sh / (double)dh - 0.5;
+        if (fy < 0.0) fy = 0.0;
+        uint32_t y0 = (uint32_t)fy;
+        if (y0 >= sh) y0 = sh - 1;
+        uint32_t y1 = (y0 + 1u < sh) ? y0 + 1u : y0;
+        double wy = fy - (double)y0;
+        for (uint32_t x = 0; x < dw; x++) {
+            double fx = ((double)x + 0.5) * (double)sw / (double)dw - 0.5;
+            if (fx < 0.0) fx = 0.0;
+            uint32_t x0 = (uint32_t)fx;
+            if (x0 >= sw) x0 = sw - 1;
+            uint32_t x1 = (x0 + 1u < sw) ? x0 + 1u : x0;
+            double wx = fx - (double)x0;
+            const uint8_t *p00 = src + ((size_t)y0 * sw + x0) * 4;
+            const uint8_t *p10 = src + ((size_t)y0 * sw + x1) * 4;
+            const uint8_t *p01 = src + ((size_t)y1 * sw + x0) * 4;
+            const uint8_t *p11 = src + ((size_t)y1 * sw + x1) * 4;
+            uint8_t *d = dst + ((size_t)y * dw + x) * 4;
+            for (int c = 0; c < 4; c++) {
+                double v = (1.0 - wy) * ((1.0 - wx) * (double)p00[c] + wx * (double)p10[c]) +
+                           wy * ((1.0 - wx) * (double)p01[c] + wx * (double)p11[c]);
+                int iv = (int)(v + 0.5);
+                d[c] = (uint8_t)(iv < 0 ? 0 : iv > 255 ? 255 : iv);
+            }
+        }
+    }
+}
+
+static int32_t host_create_plain(void *hdev, uint32_t w, uint32_t h, uint32_t fmt, uint32_t pool, void **out) {
+    typedef int32_t (*Fn)(void *, uint32_t, uint32_t, uint32_t, uint32_t, void **, void **);
+    *out = NULL;
+    return ((Fn)host_vtbl(hdev)[36])(hdev, w, h, fmt, pool, out, NULL);
+}
+
+static int32_t host_create_rt(void *hdev, uint32_t w, uint32_t h, uint32_t fmt, void **out) {
+    typedef int32_t (*Fn)(void *, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, void **, void **);
+    *out = NULL;
+    return ((Fn)host_vtbl(hdev)[28])(hdev, w, h, fmt, 0, 0, 0, out, NULL);
+}
+
+static int32_t host_get_rt_data(void *hdev, void *rt, void *dst) {
+    typedef int32_t (*Fn)(void *, void *, void *);
+    return ((Fn)host_vtbl(hdev)[32])(hdev, rt, dst);
+}
+
+static int32_t host_update_surface(void *hdev, void *src, void *dst) {
+    typedef int32_t (*Fn)(void *, void *, const void *, void *, const void *);
+    return ((Fn)host_vtbl(hdev)[30])(hdev, src, NULL, dst, NULL);
+}
+
+static void host_release(void *obj) {
+    typedef uint32_t (*RelFn)(void *);
+    if (obj) ((RelFn)host_vtbl(obj)[2])(obj);
+}
+
+// Read (x0,y0,w,h) of hsrc into RGBA8. LockRect first; render targets and default-pool
+// textures fall back to a SYSTEMMEM staging copy, then to an A8R8G8B8 resolve via StretchRect.
+static int readback_host_surface(void *hdev, void *hsrc, const uint32_t *sdesc, uint32_t fmt,
+                                 uint32_t sw, uint32_t sh,
+                                 uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint8_t *rgba) {
+    if (surf_fmt_cpu(fmt)) {
+        HostLockedRect slr;
+        if (host_surf_lock(hsrc, &slr, D3DLOCK_READONLY) >= 0 && slr.pBits) {
+            int ok = unpack_bits_to_rgba((const uint8_t *)slr.pBits, slr.Pitch, fmt, x0, y0, w, h, rgba);
+            host_surf_unlock(hsrc);
+            if (ok) return 1;
+        }
+        void *staging = NULL;
+        if (host_create_plain(hdev, sw, sh, fmt, 2 /*SYSTEMMEM*/, &staging) >= 0 && staging) {
+            int ok = 0;
+            if (host_get_rt_data(hdev, hsrc, staging) >= 0) {
+                HostLockedRect lr;
+                if (host_surf_lock(staging, &lr, D3DLOCK_READONLY) >= 0 && lr.pBits) {
+                    ok = unpack_bits_to_rgba((const uint8_t *)lr.pBits, lr.Pitch, fmt, x0, y0, w, h, rgba);
+                    host_surf_unlock(staging);
+                }
+            }
+            host_release(staging);
+            if (ok) return 1;
+        }
+    }
+    (void)sdesc;
+    // Last resort: resolve into a non-MSAA A8R8G8B8 render target, then read that back.
+    void *tmp_rt = NULL, *staging = NULL;
+    int ok = 0;
+    if (host_create_rt(hdev, sw, sh, 21, &tmp_rt) >= 0 && tmp_rt) {
+        typedef int32_t (*StretchFn)(void *, void *, const void *, void *, const void *, uint32_t);
+        if (((StretchFn)host_vtbl(hdev)[34])(hdev, hsrc, NULL, tmp_rt, NULL, 1) >= 0) {
+            if (host_create_plain(hdev, sw, sh, 21, 2, &staging) >= 0 && staging) {
+                if (host_get_rt_data(hdev, tmp_rt, staging) >= 0) {
+                    HostLockedRect lr;
+                    if (host_surf_lock(staging, &lr, D3DLOCK_READONLY) >= 0 && lr.pBits) {
+                        ok = unpack_bits_to_rgba((const uint8_t *)lr.pBits, lr.Pitch, 21, x0, y0, w, h, rgba);
+                        host_surf_unlock(staging);
+                    }
+                }
+                host_release(staging);
+            }
+        }
+        host_release(tmp_rt);
+    }
+    return ok;
+}
+
 int d3d9_mtld3d_load_surface_from_surface(uint32_t dst, uint32_t drect, uint32_t src,
                                           uint32_t srect, uint32_t filter, uint32_t caller) {
-    (void)caller;
     void *hdst = unwrap_host(dst), *hsrc = unwrap_host(src);
     if (!hdst || !hsrc) return 0;
     if (hdst == hsrc) return 1;
-    // Obtain device from dst surface (slot 3: GetDevice)
-    void *hdev = NULL;
-    typedef int32_t (*GetDevFn)(void *, void **);
-    if (((GetDevFn)host_vtbl(hdst)[3])(hdst, &hdev) >= 0 && hdev) {
-        typedef int32_t (*StretchFn)(void *, void *, const void *, void *, const void *, uint32_t);
-        int32_t hr = ((StretchFn)host_vtbl(hdev)[34])(hdev, hsrc, srect ? MEM + srect : NULL,
-                                                      hdst, drect ? MEM + drect : NULL, filter);
-        typedef uint32_t (*RelFn)(void *);
-        ((RelFn)host_vtbl(hdev)[2])(hdev);
-        if (hr >= 0) return 1;
-    }
 
-    // Fallback: CPU LockRect copy for same-format lockable surfaces
-    uint32_t sdesc[8] = {0}, ddesc[8] = {0};
+    typedef int32_t (*GetDevFn)(void *, void **);
     typedef int32_t (*DescFn)(void *, void *);
-    if (((DescFn)host_vtbl(hsrc)[12])(hsrc, sdesc) < 0) return 0;
-    if (((DescFn)host_vtbl(hdst)[12])(hdst, ddesc) < 0) return 0;
-    if (sdesc[0] != ddesc[0]) return 0;
+    typedef int32_t (*StretchFn)(void *, void *, const void *, void *, const void *, uint32_t);
+
+    void *hdev = NULL;
+    if (((GetDevFn)host_vtbl(hdst)[3])(hdst, &hdev) < 0 || !hdev) return 0;
+
+    uint32_t sdesc[8] = {0}, ddesc[8] = {0};
+    if (((DescFn)host_vtbl(hsrc)[12])(hsrc, sdesc) < 0) { host_release(hdev); return 0; }
+    if (((DescFn)host_vtbl(hdst)[12])(hdst, ddesc) < 0) { host_release(hdev); return 0; }
+    uint32_t sfmt = sdesc[0], dfmt = ddesc[0];
+    uint32_t sw = sdesc[6], sh = sdesc[7], dw = ddesc[6], dh = ddesc[7];
+
+    // Fast path 1: the host can do it natively (full surface-to-surface blits).
+    if (((StretchFn)host_vtbl(hdev)[34])(hdev, hsrc, srect ? MEM + srect : NULL,
+                                         hdst, drect ? MEM + drect : NULL, filter) >= 0) {
+        host_release(hdev);
+        return 1;
+    }
 
     uint32_t sx0 = srect ? G32(srect + 0) : 0, sy0 = srect ? G32(srect + 4) : 0;
-    uint32_t sx1 = srect ? G32(srect + 8) : sdesc[6], sy1 = srect ? G32(srect + 12) : sdesc[7];
+    uint32_t sx1 = srect ? G32(srect + 8) : sw, sy1 = srect ? G32(srect + 12) : sh;
     uint32_t dx0 = drect ? G32(drect + 0) : 0, dy0 = drect ? G32(drect + 4) : 0;
-    uint32_t dx1 = drect ? G32(drect + 8) : ddesc[6], dy1 = drect ? G32(drect + 12) : ddesc[7];
-    if (sx1 <= sx0 || sy1 <= sy0 || dx1 <= dx0 || dy1 <= dy0) return 0;
-    uint32_t cw = sx1 - sx0, ch = sy1 - sy0;
-    if (cw > dx1 - dx0) cw = dx1 - dx0;
-    if (ch > dy1 - dy0) ch = dy1 - dy0;
+    uint32_t dx1 = drect ? G32(drect + 8) : dw, dy1 = drect ? G32(drect + 12) : dh;
+    if (sx1 > sw) sx1 = sw;
+    if (sy1 > sh) sy1 = sh;
+    if (dx1 > dw) dx1 = dw;
+    if (dy1 > dh) dy1 = dh;
+    if (sx1 <= sx0 || sy1 <= sy0 || dx1 <= dx0 || dy1 <= dy0) { host_release(hdev); return 0; }
+    uint32_t src_w = sx1 - sx0, src_h = sy1 - sy0;
+    uint32_t dst_w = dx1 - dx0, dst_h = dy1 - dy0;
 
-    HostLockedRect slr = {0, NULL}, dlr = {0, NULL};
-    typedef int32_t (*LockFn)(void *, HostLockedRect *, const void *, uint32_t);
-    typedef int32_t (*UnlockFn)(void *);
-    if (((LockFn)host_vtbl(hsrc)[13])(hsrc, &slr, NULL, D3DLOCK_READONLY) < 0 || !slr.pBits) return 0;
-    if (((LockFn)host_vtbl(hdst)[13])(hdst, &dlr, NULL, 0) < 0 || !dlr.pBits) {
-        ((UnlockFn)host_vtbl(hsrc)[14])(hsrc);
-        return 0;
+    // Fast path 2: same format & size, both lockable -> straight row copy.
+    if (sfmt == dfmt && src_w == dst_w && src_h == dst_h) {
+        HostLockedRect slr, dlr;
+        if (host_surf_lock(hsrc, &slr, D3DLOCK_READONLY) >= 0 && slr.pBits) {
+            if (host_surf_lock(hdst, &dlr, 0) >= 0 && dlr.pBits) {
+                int blk = d3d_fmt_block(sfmt);
+                uint32_t rows = blk ? (src_h + 3u) / 4u : src_h;
+                uint32_t unit = blk ? (uint32_t)blk : (uint32_t)d3d_fmt_bpp(sfmt);
+                uint32_t row_bytes = blk ? ((src_w + 3u) / 4u) * unit : src_w * unit;
+                uint32_t s_yoff = blk ? (sy0 / 4u) : sy0;
+                uint32_t d_yoff = blk ? (dy0 / 4u) : dy0;
+                uint32_t s_xoff = blk ? (sx0 / 4u) * unit : sx0 * unit;
+                uint32_t d_xoff = blk ? (dx0 / 4u) * unit : dx0 * unit;
+                for (uint32_t r = 0; r < rows; r++) {
+                    const uint8_t *sp = (const uint8_t *)slr.pBits + (size_t)(s_yoff + r) * (size_t)slr.Pitch + s_xoff;
+                    uint8_t *dp = (uint8_t *)dlr.pBits + (size_t)(d_yoff + r) * (size_t)dlr.Pitch + d_xoff;
+                    memcpy(dp, sp, row_bytes);
+                }
+                host_surf_unlock(hdst);
+                host_surf_unlock(hsrc);
+                host_release(hdev);
+                return 1;
+            }
+            host_surf_unlock(hsrc);
+        }
     }
 
-    int blk = d3d_fmt_block(sdesc[0]);
-    uint32_t rows = blk ? (ch + 3u) / 4u : ch;
-    uint32_t row_bytes = blk ? ((cw + 3u) / 4u) * (uint32_t)blk : cw * (uint32_t)d3d_fmt_bpp(sdesc[0]);
-    uint32_t s_yoff = blk ? (sy0 / 4u) : sy0;
-    uint32_t d_yoff = blk ? (dy0 / 4u) : dy0;
-    uint32_t s_xoff = blk ? (sx0 / 4u) * (uint32_t)blk : sx0 * (uint32_t)d3d_fmt_bpp(sdesc[0]);
-    uint32_t d_xoff = blk ? (dx0 / 4u) * (uint32_t)blk : dx0 * (uint32_t)d3d_fmt_bpp(sdesc[0]);
-    for (uint32_t r = 0; r < rows; r++) {
-        const uint8_t *sp = (const uint8_t *)slr.pBits + (size_t)(s_yoff + r) * (size_t)slr.Pitch + s_xoff;
-        uint8_t *dp = (uint8_t *)dlr.pBits + (size_t)(d_yoff + r) * (size_t)dlr.Pitch + d_xoff;
-        memcpy(dp, sp, row_bytes);
+    // General path: GPU readback -> (resample) -> convert/compress into the destination.
+    int result = 0;
+    uint8_t *src_rgba = calloc((size_t)src_w * src_h, 4);
+    uint8_t *dst_rgba = src_rgba;
+    void *tmp_sys = NULL;
+    if (!src_rgba) { host_release(hdev); return 0; }
+    if (!readback_host_surface(hdev, hsrc, sdesc, sfmt, sw, sh, sx0, sy0, src_w, src_h, src_rgba)) goto done;
+    if (src_w != dst_w || src_h != dst_h) {
+        dst_rgba = malloc((size_t)dst_w * dst_h * 4);
+        if (!dst_rgba) goto done;
+        resample_rgba(src_rgba, src_w, src_h, dst_rgba, dst_w, dst_h);
     }
-    ((UnlockFn)host_vtbl(hdst)[14])(hdst);
-    ((UnlockFn)host_vtbl(hsrc)[14])(hsrc);
-    return 1;
+
+    {
+        int kind = d3d9_dxt_kind(dfmt);
+        HostLockedRect dlr;
+        int locked = 0;
+        if (host_surf_lock(hdst, &dlr, 0) >= 0 && dlr.pBits) {
+            locked = 1;
+        } else if (host_create_plain(hdev, dw, dh, dfmt, 2 /*SYSTEMMEM*/, &tmp_sys) >= 0 && tmp_sys) {
+            if (host_surf_lock(tmp_sys, &dlr, 0) >= 0 && dlr.pBits) locked = 1;
+        }
+        if (locked) {
+            int wrote = 0;
+            if (kind) {
+                if ((dx0 & 3u) == 0 && (dy0 & 3u) == 0) {
+                    int blk = d3d_fmt_block(dfmt);
+                    uint8_t *base = (uint8_t *)dlr.pBits + (size_t)(dy0 / 4u) * (size_t)dlr.Pitch +
+                                    (size_t)(dx0 / 4u) * (size_t)blk;
+                    d3d9_compress_rgba_to_dxt(dst_rgba, dst_w, dst_h, dfmt, base, (uint32_t)dlr.Pitch);
+                    static unsigned ctraced;
+                    if (__atomic_fetch_add(&ctraced, 1, __ATOMIC_RELAXED) < 16)
+                        fprintf(stderr, "[mtld3d-load] compress fmt=%#x <- %#x %ux%u caller=%#x\n",
+                                dfmt, sfmt, dst_w, dst_h, caller);
+                    wrote = 1;
+                }
+            } else if (surf_fmt_cpu(dfmt)) {
+                wrote = pack_rgba_to_bits((uint8_t *)dlr.pBits, dlr.Pitch, dfmt, dx0, dy0, dst_w, dst_h, dst_rgba);
+            }
+            if (tmp_sys) {
+                host_surf_unlock(tmp_sys);
+                result = (wrote && host_update_surface(hdev, tmp_sys, hdst) >= 0) ? 1 : 0;
+            } else {
+                host_surf_unlock(hdst);
+                result = wrote;
+            }
+        }
+    }
+
+done:
+    if (tmp_sys) host_release(tmp_sys);
+    if (dst_rgba != src_rgba) free(dst_rgba);
+    free(src_rgba);
+    host_release(hdev);
+    return result;
 }

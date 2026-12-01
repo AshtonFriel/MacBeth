@@ -1344,6 +1344,14 @@ static void compress_rgba_to_dxt(const uint8_t *rgba, uint32_t w, uint32_t h, ui
     }
 }
 
+// Non-static wrappers so d3d9_mtld3d.c can reuse the encoder (texture_copy_test.c
+// still includes this file directly and calls the static helpers above).
+int d3d9_dxt_kind(uint32_t fmt) { return dxt_kind(fmt); }
+void d3d9_compress_rgba_to_dxt(const uint8_t *rgba, uint32_t w, uint32_t h, uint32_t fmt,
+                               uint8_t *dst_mem, uint32_t dst_pitch) {
+    compress_rgba_to_dxt(rgba, w, h, fmt, dst_mem, dst_pitch);
+}
+
 static int unpack_cpu_surf_to_rgba(uint32_t src, uint32_t w, uint32_t h, uint8_t *rgba) {
     uint32_t fmt = G32(OBJ_F(src, S_FMT));
     if (fmt != 20 && fmt != 21 && fmt != 22 && fmt != 32 && fmt != 33) return 0;
