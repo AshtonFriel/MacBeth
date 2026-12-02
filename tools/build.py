@@ -441,6 +441,8 @@ def main():
     p.add_argument('--steam-api-dylib', type=Path, help='optional Valve ARM64 libsteam_api.dylib to bundle in Frameworks/')
     p.add_argument('--steam-appid', default=None, help='Steam AppID written to steam_appid.txt when bundling libsteam_api.dylib')
     p.add_argument('--mtld3d-dylib', type=Path, help='optional native ARM64 mtld3d libd3d9.dylib to bundle as Frameworks/libmtld3d.dylib')
+    p.add_argument('--reshade-dylib', type=Path, help='optional libmacbeth_reshade.dylib to bundle in Frameworks/')
+    p.add_argument('--no-reshade', action='store_true', help='skip bundling libmacbeth_reshade.dylib even if found in the default cache')
     p.add_argument('--no-call-trace', action='store_true', help='omit per-function diagnostic ring writes')
     p.add_argument('--deployment-target', default=None, help='macOS deployment target (default: host major.0, min 14.0)')
     p.add_argument('--version', default=None, help='positive numeric app build version')
@@ -500,7 +502,7 @@ def main():
         sources += [H / (s + '.c') for s in ['d3d9', 'd3d9_mtld3d', 'dinput', 'com', 'gheap', 'input', 'sm2msl']]
     else:
         sources += [M / profile['options_src'], M / 'FNVModManager.m', M / 'FNVFomodInstaller.m',
-                    M / 'FNVPluginSorter.m', M / 'FNVNexusClient.m', M / 'FNVModlistIO.m',
+                    M / 'FNVPluginSorter.m', M / 'FNVNexusClient.m', M / 'FNVModlistIO.m', M / 'FNVReShade.m',
                     M / 'FNVAudioMixer.c', M / 'FNVNativeMedia.m', M / 'FNVNativeVideo.m']
         if args.game == 'skyrim':
             sources.append(M / 'FNVXAudioMixer.c')
@@ -636,7 +638,17 @@ def main():
             libraries.append(str(unicorn / 'lib/libunicorn.a'))
 
         link_flags = ['-Wl,-stack_size,0x4000000', '-Wl,-headerpad_max_install_names']
-        if ffmpeg or (args.mtld3d_dylib and args.mtld3d_dylib.is_file()):
+        reshade_dylib = None
+        if not probe and not args.no_reshade:
+            reshade_dylib = args.reshade_dylib
+            if reshade_dylib is None:
+                cached = Path.home() / 'Library/Caches/fnv-macos/reshade/libmacbeth_reshade.dylib'
+                if cached.is_file():
+                    reshade_dylib = cached
+            if reshade_dylib and not reshade_dylib.is_file():
+                print(f'  ReShade dylib not found at {reshade_dylib}; continuing without it', flush=True)
+                reshade_dylib = None
+        if ffmpeg or (args.mtld3d_dylib and args.mtld3d_dylib.is_file()) or reshade_dylib:
             link_flags.append('-Wl,-rpath,@executable_path/../Frameworks')
         if ffmpeg:
             libraries += ['-L' + str(ffmpeg / 'lib'), '-lavcodec', '-lswresample', '-lavutil']
@@ -651,6 +663,17 @@ def main():
             os.chmod(mtld3d_dst, 0o755)
             run_quiet(['install_name_tool', '-id', '@rpath/libmtld3d.dylib', str(mtld3d_dst)])
             run_quiet(['codesign', '--force', '--sign', '-', str(mtld3d_dst)])
+        if reshade_dylib:
+            # Native ReShade FX compiler (Stage R1C): dlopen()ed by FNVReShade.m from
+            # Contents/Frameworks/, so only the bundle layout matters here.
+            frameworks_dir = contents / 'Frameworks'
+            frameworks_dir.mkdir(exist_ok=True)
+            reshade_dst = frameworks_dir / 'libmacbeth_reshade.dylib'
+            shutil.copy2(reshade_dylib, reshade_dst)
+            os.chmod(reshade_dst, 0o755)
+            run_quiet(['install_name_tool', '-id', '@rpath/libmacbeth_reshade.dylib', str(reshade_dst)])
+            run_quiet(['codesign', '--force', '--sign', '-', str(reshade_dst)])
+            print(f'  Bundled ReShade compiler: {reshade_dylib}', flush=True)
 
         bundle_exe = exe_name
         if codec:

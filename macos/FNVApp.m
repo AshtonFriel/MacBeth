@@ -15,6 +15,7 @@
 #include "FNVNativeMedia.h"
 #import "FNVModManager.h"
 #import "FNVNexusClient.h"
+#import "FNVReShade.h"
 #endif
 #include "input.h"
 #include <errno.h>
@@ -28,6 +29,82 @@
 
 static CAMetalLayer *screenLayer;
 static NSView *hostMetalView;
+
+// Native ReShade runtime & overlay (Stage R1C / R2B). Weak so probe builds,
+// which do not link macos/FNVReShade.m, keep working unchanged.
+extern int fnv_reshade_is_enabled(void) __attribute__((weak));
+extern int fnv_reshade_effects_toggled(void) __attribute__((weak));
+extern void fnv_reshade_set_effects_toggled(int on) __attribute__((weak));
+extern int fnv_reshade_overlay_is_available(void) __attribute__((weak));
+extern int fnv_reshade_overlay_is_visible(void) __attribute__((weak));
+extern void fnv_reshade_overlay_toggle(void) __attribute__((weak));
+extern void fnv_reshade_overlay_mouse_move(float x, float y) __attribute__((weak));
+extern void fnv_reshade_overlay_mouse_button(int button, int down) __attribute__((weak));
+extern void fnv_reshade_overlay_mouse_scroll(float dx, float dy) __attribute__((weak));
+extern void fnv_reshade_overlay_key(int mac_keycode, int down, int mods) __attribute__((weak));
+extern void fnv_reshade_overlay_char(unsigned int codepoint) __attribute__((weak));
+extern void fnv_reshade_overlay_get_metrics(float *out_disp_w, float *out_disp_h, int *out_tex_w, int *out_tex_h) __attribute__((weak));
+
+// Maps a mouse event to Dear ImGui overlay coordinates (io.DisplaySize space).
+// The overlay is rendered into the drawable (texels = points * contentsScale) and
+// may be letterboxed by kCAGravityResizeAspect, so view points are first mapped
+// into the aspect-fit content rect and then scaled to the overlay display size.
+// Returns NO when the view has no usable size.
+static BOOL fnv_map_overlay_mouse(NSWindow *win, NSView *targetView, NSEvent *event, float *outX, float *outY) {
+    if (!win || !targetView || !event || !outX || !outY) return NO;
+    NSPoint winPt = (event.window == win) ? event.locationInWindow
+                                          : [win convertPointFromScreen:NSEvent.mouseLocation];
+    NSPoint pt = [targetView convertPoint:winPt fromView:nil];
+    double bw = targetView.bounds.size.width, bh = targetView.bounds.size.height;
+    if (bw <= 0.0 || bh <= 0.0) return NO;
+    double vx = pt.x;
+    double vy = targetView.isFlipped ? pt.y : (bh - pt.y);
+
+    CAMetalLayer *ml = [targetView.layer isKindOfClass:[CAMetalLayer class]] ? (CAMetalLayer *)targetView.layer : nil;
+    float dispW = 0.0f, dispH = 0.0f;
+    int texW = 0, texH = 0;
+    if (fnv_reshade_overlay_get_metrics) {
+        fnv_reshade_overlay_get_metrics(&dispW, &dispH, &texW, &texH);
+    }
+    if (dispW <= 0.0f || dispH <= 0.0f) {
+        if (ml && ml.drawableSize.width > 0 && ml.drawableSize.height > 0) {
+            double s = (ml.contentsScale > 0.0) ? ml.contentsScale : 1.0;
+            dispW = (float)(ml.drawableSize.width / s);
+            dispH = (float)(ml.drawableSize.height / s);
+            texW = (int)ml.drawableSize.width;
+            texH = (int)ml.drawableSize.height;
+        } else {
+            dispW = (float)bw;
+            dispH = (float)bh;
+            texW = (int)bw;
+            texH = (int)bh;
+        }
+    }
+
+    double rx = 0.0, ry = 0.0, rw = bw, rh = bh;
+    if (ml && [ml.contentsGravity isEqualToString:kCAGravityResizeAspect] && texW > 0 && texH > 0) {
+        double viewAspect = bw / bh;
+        double texAspect = (double)texW / (double)texH;
+        if (texAspect > viewAspect) {
+            rw = bw;
+            rh = bw / texAspect;
+            rx = 0.0;
+            ry = (bh - rh) * 0.5;
+        } else {
+            rh = bh;
+            rw = bh * texAspect;
+            rx = (bw - rw) * 0.5;
+            ry = 0.0;
+        }
+    }
+
+    double u = (rw > 0.0) ? ((vx - rx) / rw) : 0.0;
+    double v = (rh > 0.0) ? ((vy - ry) / rh) : 0.0;
+    *outX = (float)(u * (double)dispW);
+    *outY = (float)(v * (double)dispH);
+    return YES;
+}
+
 static CGSize lockedDrawableSize;
 static BOOL g_user_wanted_hud;
 
@@ -727,6 +804,7 @@ static NSString *exeHash(NSURL *url) {
 
 - (BOOL)shouldCaptureCursor {
     if ([self hasVisibleHudPanel]) return NO;
+    if (fnv_reshade_overlay_is_visible && fnv_reshade_overlay_is_visible()) return NO;
     return self.window != nil && self.window.isKeyWindow && NSApp.isActive && !self.window.isMiniaturized;
 }
 
@@ -1118,6 +1196,119 @@ static NSString *exeHash(NSURL *url) {
                 //   Shift+F12 (0x6F): pass through to Metal HUD (HUD Settings panel)
                 if ((event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) &&
                     (event.modifierFlags & NSEventModifierFlagShift) &&
+                    event.keyCode == 109 &&
+                    !(event.modifierFlags & (NSEventModifierFlagCommand |
+                                             NSEventModifierFlagControl |
+                                             NSEventModifierFlagOption))) {
+                    // Native ReShade live Before/After toggle (Shift+F10).
+                    if (event.type == NSEventTypeKeyDown && !event.isARepeat &&
+                        fnv_reshade_is_enabled && fnv_reshade_is_enabled()) {
+                        int next = !(fnv_reshade_effects_toggled && fnv_reshade_effects_toggled());
+                        if (fnv_reshade_set_effects_toggled) fnv_reshade_set_effects_toggled(next);
+                        fprintf(stderr, "[reshade] effects %s (Shift+F10)\n", next ? "ON" : "OFF");
+                    }
+                    // Swallow the key either way so the game never sees Shift+F10.
+                    return nil;
+                }
+                // Native ReShade in-game overlay toggle: Shift+F2 (keyCode 120) or Home (keyCode 115).
+                BOOL isReShadeOverlayHotkey =
+                    (event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) &&
+                    !(event.modifierFlags & (NSEventModifierFlagCommand |
+                                             NSEventModifierFlagControl |
+                                             NSEventModifierFlagOption)) &&
+                    (((event.modifierFlags & NSEventModifierFlagShift) && event.keyCode == 120) ||
+                     (!(event.modifierFlags & NSEventModifierFlagShift) && event.keyCode == 115));
+                if (isReShadeOverlayHotkey &&
+                    fnv_reshade_overlay_is_available && fnv_reshade_overlay_is_available() &&
+                    fnv_reshade_overlay_toggle) {
+                    if (event.type == NSEventTypeKeyDown && !event.isARepeat) {
+                        fnv_reshade_overlay_toggle();
+                        BOOL nowOpen = (fnv_reshade_overlay_is_visible && fnv_reshade_overlay_is_visible());
+                        if (nowOpen) {
+                            [strongSelf setCursorCapture:NO];
+                            [strongSelf releaseAllInputs];
+                        } else if ([strongSelf shouldCaptureCursor]) {
+                            [strongSelf setCursorCapture:YES];
+                        }
+                        fprintf(stderr, "[reshade] overlay %s\n", nowOpen ? "OPEN" : "CLOSED");
+                    }
+                    return nil;
+                }
+                // Route all mouse and keyboard events to the Dear ImGui overlay while it is open.
+                if (fnv_reshade_overlay_is_visible && fnv_reshade_overlay_is_visible()) {
+                    if (strongSelf.cursorCaptured) {
+                        [strongSelf setCursorCapture:NO];
+                        [strongSelf releaseAllInputs];
+                    }
+                    NSView *targetView = strongSelf.metalView;
+                    for (NSView *sub in strongSelf.metalView.subviews) {
+                        if ([sub.layer isKindOfClass:[CAMetalLayer class]]) {
+                            targetView = sub;
+                            break;
+                        }
+                    }
+                    if (isMouseMove ||
+                        event.type == NSEventTypeLeftMouseDown || event.type == NSEventTypeLeftMouseUp ||
+                        event.type == NSEventTypeRightMouseDown || event.type == NSEventTypeRightMouseUp ||
+                        event.type == NSEventTypeOtherMouseDown || event.type == NSEventTypeOtherMouseUp ||
+                        event.type == NSEventTypeScrollWheel) {
+                        if (targetView && fnv_reshade_overlay_mouse_move) {
+                            float ox = 0.0f, oy = 0.0f;
+                            if (fnv_map_overlay_mouse(strongSelf.window, targetView, event, &ox, &oy)) {
+                                fnv_reshade_overlay_mouse_move(ox, oy);
+                            }
+                        }
+                        if (fnv_reshade_overlay_mouse_button) {
+                            if (event.type == NSEventTypeLeftMouseDown)       fnv_reshade_overlay_mouse_button(0, 1);
+                            else if (event.type == NSEventTypeLeftMouseUp)    fnv_reshade_overlay_mouse_button(0, 0);
+                            else if (event.type == NSEventTypeRightMouseDown) fnv_reshade_overlay_mouse_button(1, 1);
+                            else if (event.type == NSEventTypeRightMouseUp)   fnv_reshade_overlay_mouse_button(1, 0);
+                            else if (event.type == NSEventTypeOtherMouseDown) fnv_reshade_overlay_mouse_button(2, 1);
+                            else if (event.type == NSEventTypeOtherMouseUp)   fnv_reshade_overlay_mouse_button(2, 0);
+                        }
+                        if (event.type == NSEventTypeScrollWheel && fnv_reshade_overlay_mouse_scroll) {
+                            float mult = event.hasPreciseScrollingDeltas ? 0.1f : 1.0f;
+                            fnv_reshade_overlay_mouse_scroll((float)event.scrollingDeltaX * mult,
+                                                             (float)event.scrollingDeltaY * mult);
+                        }
+                        return isMouseMove ? event : nil;
+                    }
+                    if (event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp ||
+                        event.type == NSEventTypeFlagsChanged) {
+                        // Allow Cmd+Q / Cmd+H / Cmd+M system shortcuts through to AppKit.
+                        if ((event.modifierFlags & NSEventModifierFlagCommand) &&
+                            event.type == NSEventTypeKeyDown &&
+                            (event.keyCode == 12 || event.keyCode == 4 || event.keyCode == 46)) {
+                            return event;
+                        }
+                        int mods = 0;
+                        if (event.modifierFlags & NSEventModifierFlagShift)   mods |= 1;
+                        if (event.modifierFlags & NSEventModifierFlagControl) mods |= 2;
+                        if (event.modifierFlags & NSEventModifierFlagOption)  mods |= 4;
+                        if (event.modifierFlags & NSEventModifierFlagCommand) mods |= 8;
+                        if (fnv_reshade_overlay_key) {
+                            int down = (event.type == NSEventTypeKeyDown) ? 1 : 0;
+                            if (event.type == NSEventTypeFlagsChanged) {
+                                fnv_reshade_overlay_key(-1, 0, mods);
+                            } else {
+                                fnv_reshade_overlay_key((int)event.keyCode, down, mods);
+                            }
+                        }
+                        if (event.type == NSEventTypeKeyDown && fnv_reshade_overlay_char &&
+                            !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl))) {
+                            NSString *chars = event.characters;
+                            for (NSUInteger i = 0; i < chars.length; i++) {
+                                unichar ch = [chars characterAtIndex:i];
+                                if (ch >= 0x20 && ch != 0x7F && !(ch >= 0xF700 && ch <= 0xF8FF)) {
+                                    fnv_reshade_overlay_char((unsigned int)ch);
+                                }
+                            }
+                        }
+                        return nil;
+                    }
+                }
+                if ((event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) &&
+                    (event.modifierFlags & NSEventModifierFlagShift) &&
                     (event.keyCode == 0x65 || event.keyCode == 0x62 || event.keyCode == 0x6F)) {
                     if (event.type == NSEventTypeKeyDown && !event.isARepeat) {
                         if (event.keyCode == 0x65) {
@@ -1167,6 +1358,21 @@ static NSString *exeHash(NSURL *url) {
         }];
 
     [GCController startWirelessControllerDiscoveryWithCompletionHandler:nil];
+    [NSNotificationCenter.defaultCenter addObserverForName:@"FNVReShadeOverlayVisibilityDidChangeNotification"
+                                                    object:nil
+                                                     queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification *n) {
+        (void)n;
+        AppDelegate *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        BOOL open = (fnv_reshade_overlay_is_visible && fnv_reshade_overlay_is_visible());
+        if (open) {
+            [strongSelf setCursorCapture:NO];
+            [strongSelf releaseAllInputs];
+        } else if ([strongSelf shouldCaptureCursor]) {
+            [strongSelf setCursorCapture:YES];
+        }
+    }];
     [NSNotificationCenter.defaultCenter addObserverForName:GCControllerDidConnectNotification
                                                     object:nil
                                                      queue:NSOperationQueue.mainQueue
@@ -1537,6 +1743,35 @@ static BOOL FNVNxmTargetsOtherGame(FNVNxmLink *link) {
 
     [self.optionsController prepareGameFilesInRoot:root userDir:userDir outW:outW outH:outH];
     [FNVModManager applyVFSForGameDir:GAME_DIR gameRoot:root userDir:userDir];
+
+    // Native ReShade (Stage R1C): arm the runtime with the launcher's preset choice.
+    // FNV_RESHADE_PRESET wins so tests and power users can override the UI.
+    {
+        NSString *presetPath = nil;
+        const char *envPreset = getenv("FNV_RESHADE_PRESET");
+        if (envPreset && envPreset[0]) {
+            presetPath = @(envPreset);
+        } else {
+            NSString *saved = [NSUserDefaults.standardUserDefaults
+                               stringForKey:[GAME_PREF_PREFIX stringByAppendingString:@"ReShadePreset"]];
+            if (saved.length > 0) presetPath = saved;
+        }
+        NSFileManager *rsFM = NSFileManager.defaultManager;
+        if (presetPath.length > 0 && ![presetPath isAbsolutePath]) {
+            // Bare file name: resolve inside this game's presets directory.
+            presetPath = [[FNVReShade presetsDirectoryForGameDir:GAME_DIR]
+                          URLByAppendingPathComponent:presetPath.lastPathComponent].path;
+        }
+        if (presetPath.length > 0 && [rsFM fileExistsAtPath:presetPath]) {
+            fprintf(stderr, "[reshade] configuring preset %s\n", presetPath.UTF8String ?: "");
+            fnv_reshade_configure(GAME_DIR.UTF8String, presetPath.fileSystemRepresentation);
+        } else {
+            if (presetPath.length > 0) {
+                fprintf(stderr, "[reshade] saved preset not found: %s\n", presetPath.UTF8String ?: "");
+            }
+            fnv_reshade_configure(GAME_DIR.UTF8String, NULL);
+        }
+    }
 
     fnv_audio_start();
 

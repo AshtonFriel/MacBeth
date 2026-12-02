@@ -23,6 +23,17 @@ extern int fnv_graphics_upscaler(void);
 extern int fnv_graphics_aa(void);
 extern int fnv_graphics_sharpness(void) __attribute__((weak));
 
+// Native ReShade runtime (Stage R1B / R2B). Weak so probe builds, which do not
+// link macos/FNVReShade.m, keep working unchanged.
+extern void fnv_reshade_reset(void) __attribute__((weak));
+extern int fnv_reshade_is_enabled(void) __attribute__((weak));
+extern int fnv_reshade_effects_toggled(void) __attribute__((weak));
+extern void *fnv_reshade_apply(void *device, void *cmd_buf, void *source_tex, double dt_seconds) __attribute__((weak));
+extern int fnv_reshade_overlay_is_visible(void) __attribute__((weak));
+extern int fnv_reshade_overlay_wants_present(void) __attribute__((weak));
+extern void fnv_reshade_draw_overlay(void *device, void *cmd_buf, void *target_tex,
+                                     float display_w, float display_h, float scale_factor, float dt_sec) __attribute__((weak));
+
 // ---- Per-device cached pipelines & render targets (presenter thread only) ----------------------
 static id<MTLDevice> pp_dev;
 static id<MTLRenderPipelineState> pp_blit_pso;
@@ -53,6 +64,8 @@ static double pp_lsfg_second_min_dur;
 static uint64_t pp_lsfg_last_ns;
 static double pp_lsfg_ema_dt = 1.0 / 30.0;
 static int pp_logged_active;
+static uint64_t pp_reshade_last_ns;
+static uint64_t pp_overlay_last_ns;
 
 static void pp_reset_device(id<MTLDevice> dev) {
     if (pp_dev == dev) return;
@@ -72,6 +85,7 @@ static void pp_reset_device(id<MTLDevice> dev) {
     pp_lsfg_last_ns = 0;
     fnv_lsfg_reset();
     fnv_apple_fg_reset();
+    if (fnv_reshade_reset) fnv_reshade_reset();
 }
 
 static id<MTLTexture> pp_make_rt(id<MTLDevice> dev, MTLPixelFormat pf, NSUInteger w, NSUInteger h) {
@@ -671,6 +685,14 @@ int fnv_mtld3d_present_hook(
         int cas = fnv_graphics_sharpness ? fnv_graphics_sharpness() : 0;
         if (cas < 0 || cas > 3) cas = 0;
         int lsfg_on = (fnv_lsfg_mode() > 0);
+        // ReShade: both entry points must be linked AND report an active preset
+        // with effects toggled on. Weak-linked, so absent in probe builds.
+        int reshade_on = 0;
+        if (fnv_reshade_is_enabled && fnv_reshade_effects_toggled) {
+            reshade_on = fnv_reshade_is_enabled() && fnv_reshade_effects_toggled();
+        }
+        int overlay_visible = (fnv_reshade_overlay_is_visible && fnv_reshade_overlay_is_visible()) ? 1 : 0;
+        int overlay_wants = (fnv_reshade_overlay_wants_present && fnv_reshade_overlay_wants_present()) ? 1 : 0;
         const char *rec_env = getenv("FNV_RECORD");
         int want_rec = (rec_env && rec_env[0] != '\0');
         NSUInteger outW = drawable.texture.width;
@@ -678,7 +700,7 @@ int fnv_mtld3d_present_hook(
         int want_mfx = (fnv_graphics_upscaler() == 1 && (src.width != outW || src.height != outH));
 
         // Fast-path: nothing active -> let mtld3d run its own native present route.
-        if (!aa && !cas && !lsfg_on && !want_mfx && !want_rec) {
+        if (!aa && !cas && !lsfg_on && !want_mfx && !want_rec && !reshade_on && !overlay_wants) {
             if (pp_lsfg_last_ns) { pp_lsfg_last_ns = 0; fnv_lsfg_reset(); fnv_apple_fg_reset(); }
             return 0;
         }
@@ -689,12 +711,13 @@ int fnv_mtld3d_present_hook(
         if (!pp_logged_active) {
             pp_logged_active = 1;
             static const char *kCasNames[4] = { "off", "light", "balanced", "strong" };
-            fprintf(stderr, "[mtld3d-pp] present hook active (AA=%s, upscaler=%s, CAS=%s, LSFG=%s, rec=%s, %lux%lu -> %lux%lu)\n",
+            fprintf(stderr, "[mtld3d-pp] present hook active (AA=%s, upscaler=%s, CAS=%s, LSFG=%s, rec=%s, ReShade=%s, %lux%lu -> %lux%lu)\n",
                     aa == 1 ? "smaa" : (aa == 2 ? "fxaa" : "off"),
                     want_mfx ? "metalfx" : "native",
                     kCasNames[cas],
                     lsfg_on ? "on" : "off",
                     want_rec ? "on" : "off",
+                    reshade_on ? "on" : "off",
                     (unsigned long)src.width, (unsigned long)src.height,
                     (unsigned long)outW, (unsigned long)outH);
         }
@@ -708,6 +731,20 @@ int fnv_mtld3d_present_hook(
             if (up) final_tex = up;
         }
         if (cas > 0) final_tex = pp_run_cas(dev, cb, final_tex, cas) ?: final_tex;
+        if (reshade_on && fnv_reshade_apply) {
+            // Frame delta for the ReShade dynamic uniforms (frametime/timer).
+            uint64_t rs_now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            double rs_dt = 0.0;
+            if (pp_reshade_last_ns && rs_now > pp_reshade_last_ns) {
+                rs_dt = (double)(rs_now - pp_reshade_last_ns) / 1e9;
+            }
+            pp_reshade_last_ns = rs_now;
+            if (rs_dt < 0.0001) rs_dt = 0.0001;
+            if (rs_dt > 0.25) rs_dt = 0.25;
+            void *rs = fnv_reshade_apply((__bridge void *)dev, (__bridge void *)cb,
+                                         (__bridge void *)final_tex, rs_dt);
+            if (rs) final_tex = (__bridge id<MTLTexture>)rs;
+        }
         if (want_rec) pp_rec_frame(dev, cb, final_tex);
 
         // mtld3d always keeps layer.displaySyncEnabled = NO and paces via
@@ -732,7 +769,26 @@ int fnv_mtld3d_present_hook(
             }
         }
 
-        if (lsfg_on) {
+        // Draw ReShade Dear ImGui overlay (or fading startup banner) directly onto
+        // drawable.texture right before presentDrawable:. Frame Gen is paused while
+        // the interactive overlay is open so text is crisp and sliders respond 1:1.
+        void (^drawOverlayIfNeeded)(void) = ^{
+            if (!overlay_wants || !fnv_reshade_draw_overlay) return;
+            uint64_t ov_now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+            float ov_dt = 1.0f / 60.0f;
+            if (pp_overlay_last_ns && ov_now > pp_overlay_last_ns) {
+                double d = (double)(ov_now - pp_overlay_last_ns) / 1e9;
+                if (d >= 0.0001 && d <= 0.25) ov_dt = (float)d;
+            }
+            pp_overlay_last_ns = ov_now;
+            float scale = (layer && layer.contentsScale > 0.0) ? (float)layer.contentsScale : 1.0f;
+            float dispW = (float)outW / scale;
+            float dispH = (float)outH / scale;
+            fnv_reshade_draw_overlay((__bridge void *)dev, (__bridge void *)cb,
+                                     (__bridge void *)drawable.texture, dispW, dispH, scale, ov_dt);
+        };
+
+        if (lsfg_on && !overlay_visible) {
             uint64_t fnow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (pp_lsfg_last_ns && fnow > pp_lsfg_last_ns) {
                 double dt = (double)(fnow - pp_lsfg_last_ns) / 1e9;
@@ -763,6 +819,7 @@ int fnv_mtld3d_present_hook(
                 if (fg.status == FNVAppleFGGenerated) {
                     // The engine drew the first generated image into the drawable and holds any
                     // extra 4x images plus the real frame for phase 1.
+                    drawOverlayIfNeeded();
                     if (slot_dur > 0.0) {
                         [cb presentDrawable:drawable afterMinimumDuration:slot_dur];
                     } else {
@@ -777,6 +834,7 @@ int fnv_mtld3d_present_hook(
                     // No generated image this interval (the engine is warming up, the pair was a
                     // cut, or it is still busy): show the real frame the pipeline owes next.
                     pp_blit(cb, fg.realTex, drawable.texture, 1);
+                    drawOverlayIfNeeded();
                     if (present_dur > 0.0) {
                         [cb presentDrawable:drawable afterMinimumDuration:present_dur];
                         return 2;
@@ -785,6 +843,7 @@ int fnv_mtld3d_present_hook(
                     return 1;
                 }
                 pp_blit(cb, final_tex, drawable.texture, 1);
+                drawOverlayIfNeeded();
                 if (present_dur > 0.0) {
                     [cb presentDrawable:drawable afterMinimumDuration:present_dur];
                     return 2;
@@ -818,6 +877,7 @@ int fnv_mtld3d_present_hook(
                     }
                 }
                 pp_blit(cb, genTex, drawable.texture, 1);
+                drawOverlayIfNeeded();
                 if (slot_dur > 0.0) {
                     [cb presentDrawable:drawable afterMinimumDuration:slot_dur];
                 } else {
@@ -828,6 +888,7 @@ int fnv_mtld3d_present_hook(
                 return (min_dur > 0.0) ? 4 : 3;
             }
             pp_blit(cb, final_tex, drawable.texture, 1);
+            drawOverlayIfNeeded();
             if (present_dur > 0.0) {
                 [cb presentDrawable:drawable afterMinimumDuration:present_dur];
                 return 2;
@@ -838,6 +899,7 @@ int fnv_mtld3d_present_hook(
 
         if (pp_lsfg_last_ns) { pp_lsfg_last_ns = 0; fnv_lsfg_reset(); fnv_apple_fg_reset(); }
         pp_blit(cb, final_tex, drawable.texture, 1);
+        drawOverlayIfNeeded();
         if (present_dur > 0.0) {
             [cb presentDrawable:drawable afterMinimumDuration:present_dur];
             return 2;

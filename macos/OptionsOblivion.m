@@ -1,6 +1,8 @@
 #import "FNVOptions.h"
 #import "FNVLSFG.h"
 #import "FNVModManager.h"
+#import "FNVReShade.h"
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #ifndef FNV_PROBE
 
@@ -242,6 +244,8 @@ static void saveOblivionOptions(OblivionOptions opts) {
 @property (nonatomic, strong) NSPopUpButton *scalePopup;
 @property (nonatomic, strong) NSPopUpButton *upscalerPopup;
 @property (nonatomic, strong) NSPopUpButton *sharpnessPopup;
+@property (nonatomic, strong) NSPopUpButton *reshadePopup;
+@property (nonatomic, strong) NSPopUpButton *reshadeActionPopup;
 @property (nonatomic, strong) NSPopUpButton *aaPopup;
 @property (nonatomic, strong) NSTextField *resPreviewLabel;
 @property (nonatomic, strong) NSPopUpButton *effectsPopup;
@@ -431,6 +435,12 @@ static void saveOblivionOptions(OblivionOptions opts) {
     opts.skipLauncher = (self.skipLauncherCheck.state == NSControlStateValueOn);
     saveOblivionOptions(opts);
 
+    // Native ReShade preset selection (empty string == Off).
+    id reshadePick = self.reshadePopup.selectedItem.representedObject;
+    NSString *reshadePreset = [reshadePick isKindOfClass:[NSString class]] ? reshadePick : @"";
+    [NSUserDefaults.standardUserDefaults setObject:(reshadePreset ?: @"") forKey:prefKey(@"ReShadePreset")];
+    [NSUserDefaults.standardUserDefaults synchronize];
+
     const char *envScale = getenv("FNV_RENDER_SCALE");
     if (envScale && envScale[0]) {
         unsigned v = (unsigned)strtoul(envScale, NULL, 10);
@@ -497,13 +507,131 @@ static void saveOblivionOptions(OblivionOptions opts) {
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Native ReShade (Stage R1C): preset selector + folder / import controls.
+// ---------------------------------------------------------------------------------------------
+- (void)populateReShadePresets {
+    if (!self.reshadePopup) return;
+    NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:prefKey(@"ReShadePreset")];
+
+    [self.reshadePopup removeAllItems];
+    [self.reshadePopup addItemWithTitle:@"Off"];
+    self.reshadePopup.lastItem.representedObject = @"";
+    self.reshadePopup.lastItem.toolTip =
+        @"Off: no ReShade preset is applied. Pick a preset from this list, or import one with the Files menu.";
+
+    NSInteger match = 0;
+    NSString *savedName = saved.length > 0 ? saved.lastPathComponent : nil;
+    for (NSURL *preset in [FNVReShade availablePresetsForGameDir:GAME_DIR]) {
+        NSString *title = preset.lastPathComponent.stringByDeletingPathExtension;
+        [self.reshadePopup addItemWithTitle:(title.length > 0 ? title : preset.lastPathComponent)];
+        self.reshadePopup.lastItem.representedObject = preset.path;
+        if (saved.length > 0 &&
+            ([preset.path isEqualToString:saved] ||
+             (savedName && [preset.lastPathComponent caseInsensitiveCompare:savedName] == NSOrderedSame))) {
+            match = self.reshadePopup.numberOfItems - 1;
+        }
+    }
+    [self.reshadePopup selectItemAtIndex:match];
+}
+
+- (void)reshadeActionChanged:(id)sender {
+    // pullsDown menus deliver NSMenuItem on 10.x and the NSPopUpButton itself on newer AppKit.
+    NSInteger tag = 0;
+    if ([sender isKindOfClass:[NSMenuItem class]]) {
+        tag = ((NSMenuItem *)sender).tag;
+    } else if ([sender isKindOfClass:[NSPopUpButton class]]) {
+        NSPopUpButton *popup = (NSPopUpButton *)sender;
+        tag = popup.selectedItem.tag;
+        if (tag == 0) tag = popup.lastItem.tag;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+
+    if (tag == 1) {
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.title = @"Import a ReShade preset (.ini)";
+        panel.canChooseFiles = YES;
+        panel.canChooseDirectories = NO;
+        panel.allowsMultipleSelection = NO;
+        UTType *iniType = [UTType typeWithFilenameExtension:@"ini"];
+        if (iniType) panel.allowedContentTypes = @[iniType];
+        if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+
+        NSURL *presetDir = [FNVReShade presetsDirectoryForGameDir:GAME_DIR];
+        [fm createDirectoryAtURL:presetDir withIntermediateDirectories:YES attributes:nil error:NULL];
+        NSURL *dst = [presetDir URLByAppendingPathComponent:panel.URL.lastPathComponent];
+        [fm removeItemAtURL:dst error:NULL];
+        NSError *copyErr = nil;
+        if (![fm copyItemAtURL:panel.URL toURL:dst error:&copyErr]) {
+            fprintf(stderr, "[reshade] preset import failed: %s\n",
+                    copyErr.localizedDescription.UTF8String ?: "unknown error");
+            return;
+        }
+        fprintf(stderr, "[reshade] imported preset %s\n", dst.fileSystemRepresentation);
+        [self populateReShadePresets];
+        NSString *dstPath = dst.path;
+        for (NSMenuItem *item in self.reshadePopup.itemArray) {
+            if ([item.representedObject isKindOfClass:[NSString class]] &&
+                [item.representedObject isEqualToString:dstPath]) {
+                [self.reshadePopup selectItem:item];
+                break;
+            }
+        }
+        return;
+    }
+    if (tag == 2 || tag == 3) {
+        NSURL *dir = (tag == 2) ? [FNVReShade shadersDirectory] : [FNVReShade presetsDirectoryForGameDir:GAME_DIR];
+        [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:NULL];
+        [NSWorkspace.sharedWorkspace openURL:dir];
+        return;
+    }
+    if (tag == 4) {
+        [self populateReShadePresets];
+        return;
+    }
+    if (tag == 10 || tag == 11 || tag == 12) {
+        FNVReShadeShaderPack pack = (tag == 10) ? FNVReShadeShaderPackStandard
+                                  : (tag == 11) ? FNVReShadeShaderPackSweetFX
+                                                : FNVReShadeShaderPackQUINT;
+        NSString *packName = [FNVReShade displayNameForShaderPack:pack];
+        self.reshadeActionPopup.enabled = NO;
+        __weak typeof(self) weakSelf = self;
+        [FNVReShade downloadShaderPack:pack completion:^(BOOL ok, NSInteger installedFiles, NSError *error) {
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.reshadeActionPopup.enabled = YES;
+            NSAlert *alert = [NSAlert new];
+            if (ok) {
+                alert.alertStyle = NSAlertStyleInformational;
+                alert.messageText = [NSString stringWithFormat:@"%@ installed", packName];
+                alert.informativeText = installedFiles > 0
+                    ? [NSString stringWithFormat:@"Installed %ld shader/texture file(s). Press Shift+F2 (or Home) in-game to enable and configure effects.", (long)installedFiles]
+                    : @"All files from this pack are already up to date.";
+            } else {
+                alert.alertStyle = NSAlertStyleWarning;
+                alert.messageText = [NSString stringWithFormat:@"Failed to install %@", packName];
+                alert.informativeText = error.localizedDescription ?: @"Download or extraction failed.";
+            }
+            [alert addButtonWithTitle:@"OK"];
+            if (strongSelf.optionsWindow) {
+                [alert beginSheetModalForWindow:strongSelf.optionsWindow completionHandler:nil];
+            } else {
+                [alert runModal];
+            }
+            [strongSelf populateReShadePresets];
+        }];
+        return;
+    }
+}
+
 - (NSWindow *)presentWindowWithDelegate:(id<NSWindowDelegate>)delegate
                                  onPlay:(void (^)(FNVLaunchSettings settings))onPlay {
     self.onPlay = onPlay;
     OblivionOptions opts = loadOblivionOptions();
 
     const CGFloat casH = 31;
-    NSRect rect = NSMakeRect(0, 0, 480, 682 + casH);
+    const CGFloat rsH = 31;
+    NSRect rect = NSMakeRect(0, 0, 480, 682 + casH + rsH);
     self.optionsWindow = [[NSWindow alloc] initWithContentRect:rect
                                                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                        backing:NSBackingStoreBuffered
@@ -515,7 +643,7 @@ static void saveOblivionOptions(OblivionOptions opts) {
 
     NSTextField *title = [NSTextField labelWithString:@"Graphics & Input Options"];
     title.font = [NSFont boldSystemFontOfSize:15];
-    title.frame = NSMakeRect(24, 640 + casH, 432, 22);
+    title.frame = NSMakeRect(24, 640 + casH + rsH, 432, 22);
     [cv addSubview:title];
 
     NSString *dispStr = (self.backingW != self.nativeW || self.backingH != self.nativeH)
@@ -526,10 +654,10 @@ static void saveOblivionOptions(OblivionOptions opts) {
     NSTextField *sub = [NSTextField labelWithString:dispStr];
     sub.font = [NSFont systemFontOfSize:12];
     sub.textColor = NSColor.secondaryLabelColor;
-    sub.frame = NSMakeRect(24, 622 + casH, 432, 16);
+    sub.frame = NSMakeRect(24, 622 + casH + rsH, 432, 16);
     [cv addSubview:sub];
 
-    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(24, 613 + casH, 432, 1)];
+    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(24, 613 + casH + rsH, 432, 1)];
     sep1.boxType = NSBoxSeparator;
     [cv addSubview:sep1];
 
@@ -546,8 +674,8 @@ static void saveOblivionOptions(OblivionOptions opts) {
         return p;
     };
 
-    mkLabel(@"Quality Preset:", 582 + casH);
-    self.presetPopup = mkPopup(580 + casH);
+    mkLabel(@"Quality Preset:", 582 + casH + rsH);
+    self.presetPopup = mkPopup(580 + casH + rsH);
     [self.presetPopup addItemWithTitle:@"Ultra High (Recommended)"]; self.presetPopup.lastItem.tag = 5;
     [self.presetPopup addItemWithTitle:@"High"]; self.presetPopup.lastItem.tag = 4;
     [self.presetPopup addItemWithTitle:@"Medium"]; self.presetPopup.lastItem.tag = 3;
@@ -559,8 +687,8 @@ static void saveOblivionOptions(OblivionOptions opts) {
     self.presetPopup.action = @selector(presetChanged:);
     self.presetPopup.toolTip = @"Matches Oblivion's Windows launcher presets. Detailed quality sliders remain available in-game under Options → Video.";
 
-    mkLabel(@"Render Scale:", 551 + casH);
-    self.scalePopup = mkPopup(549 + casH);
+    mkLabel(@"Render Scale:", 551 + casH + rsH);
+    self.scalePopup = mkPopup(549 + casH + rsH);
     [self.scalePopup addItemWithTitle:@"100% (Native)"]; self.scalePopup.lastItem.tag = 100;
     [self.scalePopup addItemWithTitle:@"85% (Ultra Quality)"]; self.scalePopup.lastItem.tag = 85;
     [self.scalePopup addItemWithTitle:@"75% (Quality)"]; self.scalePopup.lastItem.tag = 75;
@@ -573,25 +701,48 @@ static void saveOblivionOptions(OblivionOptions opts) {
     self.resPreviewLabel = [NSTextField labelWithString:@""];
     self.resPreviewLabel.font = [NSFont systemFontOfSize:11];
     self.resPreviewLabel.textColor = NSColor.secondaryLabelColor;
-    self.resPreviewLabel.frame = NSMakeRect(198, 530 + casH, 258, 15);
+    self.resPreviewLabel.frame = NSMakeRect(198, 530 + casH + rsH, 258, 15);
     [cv addSubview:self.resPreviewLabel];
 
-    mkLabel(@"Upscaler:", 504 + casH);
-    self.upscalerPopup = mkPopup(502 + casH);
+    mkLabel(@"Upscaler:", 504 + casH + rsH);
+    self.upscalerPopup = mkPopup(502 + casH + rsH);
     [self.upscalerPopup addItemWithTitle:@"MetalFX Spatial"]; self.upscalerPopup.lastItem.tag = 1;
     [self.upscalerPopup addItemWithTitle:@"Bilinear"]; self.upscalerPopup.lastItem.tag = 0;
     [self.upscalerPopup selectItemWithTag:opts.upscaler];
     self.upscalerPopup.target = self;
     self.upscalerPopup.action = @selector(upscalerChanged:);
 
-    mkLabel(@"Sharpness (CAS):", 504);
-    self.sharpnessPopup = mkPopup(502);
+    mkLabel(@"Sharpness (CAS):", 504 + rsH);
+    self.sharpnessPopup = mkPopup(502 + rsH);
     [self.sharpnessPopup addItemWithTitle:@"Off"]; self.sharpnessPopup.lastItem.tag = 0;
     [self.sharpnessPopup addItemWithTitle:@"Light"]; self.sharpnessPopup.lastItem.tag = 1;
     [self.sharpnessPopup addItemWithTitle:@"Balanced"]; self.sharpnessPopup.lastItem.tag = 2;
     [self.sharpnessPopup addItemWithTitle:@"Strong"]; self.sharpnessPopup.lastItem.tag = 3;
     if (![self.sharpnessPopup selectItemWithTag:opts.sharpness]) [self.sharpnessPopup selectItemWithTag:0];
     self.sharpnessPopup.toolTip = @"FidelityFX Contrast Adaptive Sharpening (CAS). Restores fine detail after upscaling or post-process anti-aliasing with minimal GPU cost.";
+
+    // Native ReShade (Stage R1C): preset selector plus folder / import controls.
+    mkLabel(@"ReShade:", 504);
+    self.reshadePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 502, 186, 26) pullsDown:NO];
+    [cv addSubview:self.reshadePopup];
+    self.reshadePopup.toolTip = [FNVReShade isCompilerAvailable]
+        ? @"Native Metal ReShade shaders. Press Shift+F2 (or Home) in-game for the overlay, Shift+F10 to toggle effects."
+        : @"libmacbeth_reshade.dylib not found. Build or bundle it to enable native ReShade.";
+    self.reshadeActionPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(388, 502, 68, 26) pullsDown:YES];
+    self.reshadeActionPopup.menu.autoenablesItems = NO;
+    [cv addSubview:self.reshadeActionPopup];
+    [self.reshadeActionPopup addItemWithTitle:@"Files"];
+    [self.reshadeActionPopup addItemWithTitle:@"Import Preset (.ini)…"]; self.reshadeActionPopup.lastItem.tag = 1;
+    [self.reshadeActionPopup addItemWithTitle:@"Open Shaders Folder"]; self.reshadeActionPopup.lastItem.tag = 2;
+    [self.reshadeActionPopup addItemWithTitle:@"Open Presets Folder"]; self.reshadeActionPopup.lastItem.tag = 3;
+    [self.reshadeActionPopup addItemWithTitle:@"Refresh Presets"]; self.reshadeActionPopup.lastItem.tag = 4;
+    [self.reshadeActionPopup.menu addItem:[NSMenuItem separatorItem]];
+    [self.reshadeActionPopup addItemWithTitle:@"Download Standard Shaders (crosire)…"]; self.reshadeActionPopup.lastItem.tag = 10;
+    [self.reshadeActionPopup addItemWithTitle:@"Download SweetFX Shaders…"]; self.reshadeActionPopup.lastItem.tag = 11;
+    [self.reshadeActionPopup addItemWithTitle:@"Download qUINT Shaders…"]; self.reshadeActionPopup.lastItem.tag = 12;
+    self.reshadeActionPopup.target = self;
+    self.reshadeActionPopup.action = @selector(reshadeActionChanged:);
+    [self populateReShadePresets];
 
     mkLabel(@"Anti-Aliasing:", 473);
     self.aaPopup = mkPopup(471);

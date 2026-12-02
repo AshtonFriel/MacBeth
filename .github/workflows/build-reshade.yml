@@ -1,0 +1,79 @@
+name: Build Native ReShade Compiler (macOS arm64)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - 'tools/reshade/**'
+      - 'macos/FNVReShadeBridge.h'
+      - '.github/workflows/build-reshade.yml'
+
+permissions:
+  contents: read
+
+env:
+  RESHADE_CACHE_DIR: ${{ github.workspace }}/.reshade-cache
+  DYLIB_NAME: libmacbeth_reshade.dylib
+
+jobs:
+  build-native-reshade:
+    runs-on: macos-15
+    steps:
+      - name: Checkout port repository
+        uses: actions/checkout@v4
+
+      - name: Install cmake if needed
+        run: |
+          if ! command -v cmake >/dev/null 2>&1; then
+            brew install cmake
+          fi
+          cmake --version
+
+      - name: Cache pinned ReShade / SPIRV-Cross sources and build tree
+        uses: actions/cache@v4
+        with:
+          path: |
+            ${{ github.workspace }}/.reshade-cache/src
+            ${{ github.workspace }}/.reshade-cache/build
+          key: reshade-${{ runner.os }}-${{ hashFiles('tools/reshade/build_reshade.sh', 'tools/reshade/CMakeLists.txt', 'tools/reshade/bridge.cpp', 'tools/reshade/overlay.mm', 'macos/FNVReShadeBridge.h') }}
+          restore-keys: |
+            reshade-${{ runner.os }}-
+
+      # tools/reshade/build_reshade.sh only accepts --clean/--help, so the output
+      # directory is selected through OUT_DIR instead of a --out flag.
+      - name: Build libmacbeth_reshade.dylib
+        run: |
+          OUT_DIR="${GITHUB_WORKSPACE}/dist" bash tools/reshade/build_reshade.sh
+          test -f "dist/${DYLIB_NAME}"
+
+      - name: Verify architecture, linkage and signature
+        run: |
+          DYLIB="dist/${DYLIB_NAME}"
+          lipo -info "${DYLIB}"
+          lipo -archs "${DYLIB}" | grep -q "arm64"
+          otool -L "${DYLIB}"
+          otool -D "${DYLIB}"
+          codesign --verify --strict "${DYLIB}"
+          nm -gU "${DYLIB}" | grep -q "_fnv_reshade_bridge_version$"
+          nm -gU "${DYLIB}" | grep -q "_fnv_reshade_compile_fx$"
+          # Overlay ABI (Stage R2A)
+          nm -gU "${DYLIB}" | grep -q "_fnv_reshade_overlay_render$"
+
+      - name: Run ReShade FX compiler regression test
+        run: |
+          python3 tests/reshade_compiler_test.py --dylib "dist/${DYLIB_NAME}"
+
+      - name: Compute SHA-256
+        run: |
+          cd dist
+          shasum -a 256 "${DYLIB_NAME}" > "${DYLIB_NAME}.sha256"
+          cat "${DYLIB_NAME}.sha256"
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libmacbeth_reshade-macos-arm64
+          path: |
+            dist/libmacbeth_reshade.dylib
+            dist/libmacbeth_reshade.dylib.sha256
