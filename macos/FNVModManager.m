@@ -3047,47 +3047,77 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
     }
 }
 
+- (void)openProfileSavesClicked:(id)sender {
+    (void)sender;
+    NSString *dir = [self profileSavesDir];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir
+                            withIntermediateDirectories:YES attributes:nil error:NULL];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:dir isDirectory:YES]];
+}
+
+- (void)openProfileIniClicked:(id)sender {
+    (void)sender;
+    [self seedProfileIniDir];
+    [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:[self profileIniDir] isDirectory:YES]];
+}
+
 - (void)profileSettingsClicked:(id)sender {
     (void)sender;
+    NSString *game = self.gameDir.length ? self.gameDir : @"FalloutNV";
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = [NSString stringWithFormat:@"Profile Settings — %@",
                          self.activeProfile ?: kFNVDefaultProfileName];
     alert.informativeText = @"Isolated data lives inside this profile's folder. Toggling an option "
                             @"never deletes existing saves or INIs.";
-    NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 56)];
-    NSButton *saves = [NSButton checkboxWithTitle:
-        @"Profile-specific Save Games (isolates My Games/<Game>/Saves per profile)"
+
+    NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 128)];
+
+    NSButton *saves = [NSButton checkboxWithTitle:@"Profile-specific Save Games"
                                           target:nil action:nil];
-    saves.frame = NSMakeRect(0, 32, 420, 20);
+    saves.frame = NSMakeRect(0, 106, 420, 20);
     saves.state = self.profileSpecificSaves ? NSControlStateValueOn : NSControlStateValueOff;
     [accessory addSubview:saves];
-    NSButton *ini = [NSButton checkboxWithTitle:
-        @"Profile-specific INI Files (isolates *.ini under My Games/<Game>/ per profile)"
+
+    NSTextField *savesHint = [NSTextField wrappingLabelWithString:
+        [NSString stringWithFormat:@"Isolates My Games/%@/Saves inside this profile's folder.", game]];
+    savesHint.frame = NSMakeRect(20, 82, 400, 22);
+    savesHint.font = [NSFont systemFontOfSize:11];
+    savesHint.textColor = NSColor.secondaryLabelColor;
+    [accessory addSubview:savesHint];
+
+    NSButton *ini = [NSButton checkboxWithTitle:@"Profile-specific INI Files"
                                        target:nil action:nil];
-    ini.frame = NSMakeRect(0, 8, 420, 20);
+    ini.frame = NSMakeRect(0, 56, 420, 20);
     ini.state = self.profileSpecificIni ? NSControlStateValueOn : NSControlStateValueOff;
     [accessory addSubview:ini];
+
+    NSTextField *iniHint = [NSTextField wrappingLabelWithString:
+        [NSString stringWithFormat:@"Isolates *.ini files under My Games/%@/ inside this profile's folder.", game]];
+    iniHint.frame = NSMakeRect(20, 32, 400, 22);
+    iniHint.font = [NSFont systemFontOfSize:11];
+    iniHint.textColor = NSColor.secondaryLabelColor;
+    [accessory addSubview:iniHint];
+
+    NSButton *openSavesBtn = [NSButton buttonWithTitle:@"Open Profile Saves"
+                                                target:self
+                                                action:@selector(openProfileSavesClicked:)];
+    openSavesBtn.frame = NSMakeRect(0, 0, 152, 26);
+    openSavesBtn.controlSize = NSControlSizeSmall;
+    openSavesBtn.font = [NSFont systemFontOfSize:11];
+    [accessory addSubview:openSavesBtn];
+
+    NSButton *openIniBtn = [NSButton buttonWithTitle:@"Open Profile INI"
+                                              target:self
+                                              action:@selector(openProfileIniClicked:)];
+    openIniBtn.frame = NSMakeRect(160, 0, 140, 26);
+    openIniBtn.controlSize = NSControlSizeSmall;
+    openIniBtn.font = [NSFont systemFontOfSize:11];
+    [accessory addSubview:openIniBtn];
+
     alert.accessoryView = accessory;
     [alert addButtonWithTitle:@"Save"];
-    [alert addButtonWithTitle:@"Open Profile Saves"];
-    [alert addButtonWithTitle:@"Open Profile INI"];
     [alert addButtonWithTitle:@"Cancel"];
-    NSModalResponse response = [alert runModal];
-
-    if (response == NSAlertSecondButtonReturn) {
-        [NSFileManager.defaultManager createDirectoryAtPath:[self profileSavesDir]
-                                withIntermediateDirectories:YES attributes:nil error:NULL];
-        [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:[self profileSavesDir]
-                                                       isDirectory:YES]];
-        return;
-    }
-    if (response == NSAlertThirdButtonReturn) {
-        [self seedProfileIniDir];
-        [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:[self profileIniDir]
-                                                       isDirectory:YES]];
-        return;
-    }
-    if (response != NSAlertFirstButtonReturn) return;
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
 
     self.profileSpecificSaves = (saves.state == NSControlStateValueOn);
     self.profileSpecificIni = (ini.state == NSControlStateValueOn);
