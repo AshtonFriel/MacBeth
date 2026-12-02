@@ -78,6 +78,10 @@ This repository adapts **[FNV-iOS-Shim](https://github.com/arjuk95-dot/FNV-iOS-S
     * **Fallout: New Vegas:** `~/Library/Application Support/FalloutNV/` & `~/Library/Logs/FalloutNV/fnv.log`
     * **Skyrim:** `~/Library/Application Support/Skyrim/` & `~/Library/Logs/Skyrim/skyrim.log`
     * **Oblivion:** `~/Library/Application Support/Oblivion/` & `~/Library/Logs/Oblivion/oblivion.log`
+* **Built-in native mod manager (`macos/FNVModManager.m`, `macos/FNVFomodInstaller.{h,m}`, `macos/FNVPluginSorter.{h,m}`, `macos/FNVNexusClient.{h,m}`, `macos/FNVModlistIO.{h,m}`, `upstream/recomp/host/shims_files.c`):**
+  * A **`Mods…`** button in all four launchers opens an MO2-style mod manager that mounts mods **without touching the signed `.app`**: mod folders under `~/Library/Application Support/MacBeth/Mods/<Game>/mods/` are overlaid onto the game's `Data/` by the host VFS in `shims_files.c`, and runtime writes into `Data/` are redirected copy-on-write into `overwrite/`.
+  * Guided **FOMOD wizard**, archive install (`.zip`/`.7z`/`.rar`/`.tar.*` via `bsdtar`, with `7zz`/`7z`/`unar` fallback), conflict detection with MO2-style `.mohidden` hiding, `plugins.txt` load order with drag-and-drop and **LOOT v0.26 auto-sort** plus custom `userlist.json` rules, **Nexus Mods `nxm://` 1-click download** with automatic cross-game handoff, per-game **profiles** (shared `mods/`, optional isolated saves/INIs), and portable `.macbethlist.json` export/import plus a Wabbajack / Nexus Collections ARM64 compatibility inspector.
+  * See [docs/MOD-MANAGER.md](docs/MOD-MANAGER.md) for the storage layout, the VFS implementation and the test suite.
 * **Benchmarking harness (`tools/bench/`):**
   * Dedicated performance/benchmarking tooling for profiling recompilation and Metal throughput.
 
@@ -329,6 +333,37 @@ On MacBooks with a camera housing (notch), the app opts out of macOS's compatibi
 
 ---
 
+## Built-in Native Mod Manager
+
+Every launcher — **Fallout 3**, **Fallout: New Vegas**, **Skyrim** and **Oblivion** — has a **`Mods…`** button next to the graphics/input controls. It opens a native macOS mod manager: install archives, reorder mods and plugins, resolve conflicts, download from Nexus, and switch profiles, all without editing the game bundle by hand.
+
+### Non-destructive VFS overlay
+
+Mods are **not** unpacked into `Contents/Resources/GameData/Data/`. They live outside the bundle under `~/Library/Application Support/MacBeth/Mods/<Game>/`, and the host file shims (`upstream/recomp/host/shims_files.c`) present an ascending-priority overlay of `mods/<identifier>/` + `overwrite/` on top of the vanilla `Data/` tree at runtime.
+
+* The signed `.app` keeps its original files, so `codesign --verify --deep --strict` still passes after installing mods.
+* Nothing is duplicated: profiles share the same `mods/` folders and only store their own `modlist.json` / `plugins.txt`.
+* Files the game writes into `Data/` at runtime (generated files and logs) are redirected **copy-on-write** into `overwrite/`, which is the highest-priority layer.
+
+### Key features
+
+* **Archive install:** `.zip`, `.7z`, `.rar`, and `.tar.*` through `/usr/bin/bsdtar`, with `7zz` / `7z` / `unar` as fallbacks for RAR5 and solid archives. The archive's `Data/` root is detected and unwrapped MO2-style, so packages that ship a nested `Data/` folder (or a bare `Data/`-relative tree) land correctly.
+* **Guided FOMOD wizard (`FNVFomodInstaller`):** full `fomod/ModuleConfig.xml` (+ optional `info.xml`) support — every dependency type, condition flags, `conditionalFileInstalls`, all group types, and priority-ordered merges — rendered as a native wizard. Choices are recorded so a modlist can be replayed headlessly later.
+* **Conflict detection:** the mod list marks rows with **`▲`** (overwrites files from lower-priority mods), **`▼`** (is overwritten), and **`◆`** (both). **View Conflicts…** lists the exact contested paths; **Browse & Hide Files…** browses a mod's files and renames a file to `<name>.mohidden` (MO2 convention) to hide it from the game's VFS.
+* **Load order & LOOT:** `plugins.txt` with drag-and-drop reordering, `TES4`/`MAST` header validation (missing masters, wrong order) and **LOOT v0.26 Auto-Sort** — the official masterlist is downloaded and cached, parsed natively (groups, `after`/`req`/`inc`, message anchors, regex rules, tri-state conditions), then merged with a stable topological sort over the `TES4` master graph. Custom per-plugin rules are stored in `userlist.json` and outrank the masterlist; sorting works **fully offline** (TES4 dependencies + canonical DLC order) when no masterlist is cached.
+* **Nexus Mods integration (`FNVNexusClient`):** the bundle declares `nxm://` in `CFBundleURLTypes`, so a **“Mod Manager Download”** click on Nexus opens MacBeth directly. Links are routed to the `.app` that owns the target game — a Skyrim `nxm://` click while playing Fallout: New Vegas hands off to `Skyrim.app` automatically. A Personal (or MO2) API key is validated and stored `0600` in `~/Library/Application Support/MacBeth/nexus.json`; the manager also checks installed mods for updates and can reinstall from the cached archive. A settings panel switches the system `nxm://` handler between the four apps or unregisters one via `lsregister -u`.
+* **Profiles:** create, clone, rename and delete profiles that share one `mods/` tree, with optional per-profile **Save Games** and **INI** isolation (`FNV_SAVES_DIR` / `FNV_PROFILE_INI_DIR` redirection).
+* **Modlists:** export/import a portable `.macbethlist.json` (schema v1) that records mods, enabled state, priorities, plugin order and FOMOD choices — archives are located by name or streamed SHA-256 from `~/Library/Application Support/MacBeth/Downloads/<Game>/`. The same menu can **inspect** a Wabbajack `.wabbajack` package or a Nexus `collection.json` and flag every entry that would need Windows-only native code on ARM64.
+* **Productivity:** instant search filters for both lists, cosmetic category separators (priority-list rows that are never installed), and an *Overwrite* pull-down to open, clear it or turn its contents into a new mod.
+
+### A note on `.dll` plugins
+
+Archives are scanned on install and any Windows x86 `.dll` is badged `⚠️ DLL`. Script extender and native-code DLLs (`NVSE`, `FOSE`, `OBSE`, `SKSE`, ENB/ReShade wrappers) are x86 PE binaries and **cannot execute on ARM64** — nothing in the manager can change that. Everything else works: textures, meshes, BSAs, audio, INI/config mods, pure-script mods, and `.esp`/`.esm` plugins. For Fallout: New Vegas, the launcher's experimental **NVSE mode** covers a native subset of pure-script mods without any DLL (see [Launcher Options, Graphics, FOV & Environment Overrides](#launcher-options-graphics-fov--environment-overrides)).
+
+See [docs/MOD-MANAGER.md](docs/MOD-MANAGER.md) for the storage layout, VFS internals and verification suite.
+
+---
+
 ## Notes on Cleanup
 
 **None of the Homebrew packages or build tools are needed to play once the `.app` is built.** `libunicorn.a` is statically linked into the app binary, `.bik` cutscenes are already converted to `.mp4`, Ghidra only runs during translation, and Skyrim's FFmpeg xWMA decoders (`libavcodec`, `libswresample`, `libavutil` and dependencies) are bundled directly inside `Skyrim.app/Contents/Frameworks/`.
@@ -362,6 +397,7 @@ If you only installed Apple Command Line Tools (`sudo rm -rf /Library/Developer/
 **Keep these files to continue playing:**
 * `~/Applications/Fallout 3.app`, `~/Applications/Fallout New Vegas.app`, `~/Applications/Skyrim.app`, and/or `~/Applications/Oblivion.app`.
 * `~/Library/Application Support/Fallout3/`, `~/Library/Application Support/FalloutNV/`, `~/Library/Application Support/Skyrim/`, and/or `~/Library/Application Support/Oblivion/` (saves, `.ini` settings, and `plugins.txt`).
+* `~/Library/Application Support/MacBeth/` — installed mods and profiles (`Mods/<Game>/`), cached archives (`Downloads/<Game>/`), LOOT masterlist cache and `userlist.json` rules (`LOOT/<Game>/`), the Nexus API key (`nexus.json`), and the Lossless Scaling `Lossless.dll` (`LosslessScaling/`).
 
 ---
 
@@ -387,6 +423,13 @@ python3 tests/movie_draw_test.py
 
 # Exercise the 32-bit guest ↔ 64-bit mtld3d bridge (needs a built libmtld3d.dylib)
 python3 tests/mtld3d_bridge_test.py --dylib /path/to/libmtld3d.dylib
+
+# Native mod manager test suites (no game files or network required)
+python3 tests/vfs_overlay_test.py      # file-shim VFS overlay, overwrite CoW, hidden files, profile redirects
+python3 tests/fomod_parser_test.py     # FOMOD ModuleConfig/info parser, dependency graph, install plans
+python3 tests/plugin_sorter_test.py    # TES4 header parsing, LOOT v0.26 masterlist, topological sort
+python3 tests/nexus_client_test.py     # nxm:// parsing, API key store, JSON parsers, nexus.json permissions
+python3 tests/modlist_io_test.py       # .macbethlist.json schema, SHA-256 scan, Wabbajack/Collection inspector
 ```
 
 The mtld3d dylib itself is built by the [`Build mtld3d Native Dylib`](.github/workflows/build-mtld3d.yml) workflow (arm64 runner, Rust stable): it clones `athei/mtld3d` PR #1276 at the pinned commit, applies `patches/mtld3d/*.patch`, builds with `MACOSX_DEPLOYMENT_TARGET=14.0`, verifies the exported symbols (`Direct3DCreate9`, `Direct3DCreate9Ex`, `mtld3d_set_present_hook`) and the `minos 14.0` load command, and attaches `libmtld3d-macos-arm64.dylib` plus its `.sha256` to a GitHub release. Rebuild locally with the recipe in [patches/mtld3d/README.md](patches/mtld3d/README.md).
@@ -394,13 +437,13 @@ The mtld3d dylib itself is built by the [`Build mtld3d Native Dylib`](.github/wo
 ### Repository layout
 
 * `quick-install.sh` — Interactive & CLI builder/packager for all four games (`--game fnv|fallout3|skyrim|oblivion`), including the mtld3d dylib download/verification and `--no-mtld3d` / `--mtld3d-dylib` overrides.
-* `macos/` — AppKit/Metal window & input host (`FNVApp.m`), modular Options launchers (`FNVOptions.h`, `OptionsFallout.m`, `OptionsSkyrim.m`, `OptionsOblivion.m`), the shared present/post-process hook (`FNVPostProcess.h`, `FNVPostProcess.m`: SMAA/FXAA, MetalFX Spatial, **CAS**, LSFG 3.1, hardware recording), 2×/4× Frame Generation (`FNVLSFG.h`, `FNVLSFG.m`, and the native engines in `FNVAppleFG.h`, `FNVAppleFG.m`), native audio/XAudio2 mixers (`FNVAudioMixer.c`, `FNVXAudioMixer.c`), AVFoundation video (`FNVNativeVideo.m`), `GameController` gamepad bridge (`FNVPad.c`), Steam Overlay launcher (`FNVSteamLauncher.c`), and app icons (`Assets/`).
+* `macos/` — AppKit/Metal window & input host (`FNVApp.m`), modular Options launchers (`FNVOptions.h`, `OptionsFallout.m`, `OptionsSkyrim.m`, `OptionsOblivion.m`), the shared present/post-process hook (`FNVPostProcess.h`, `FNVPostProcess.m`: SMAA/FXAA, MetalFX Spatial, **CAS**, LSFG 3.1, hardware recording), 2×/4× Frame Generation (`FNVLSFG.h`, `FNVLSFG.m`, and the native engines in `FNVAppleFG.h`, `FNVAppleFG.m`), native audio/XAudio2 mixers (`FNVAudioMixer.c`, `FNVXAudioMixer.c`), AVFoundation video (`FNVNativeVideo.m`), `GameController` gamepad bridge (`FNVPad.c`), Steam Overlay launcher (`FNVSteamLauncher.c`), the **native mod manager** (`FNVModManager.{h,m}`, `FNVFomodInstaller.{h,m}`, `FNVPluginSorter.{h,m}`, `FNVNexusClient.{h,m}`, `FNVModlistIO.{h,m}`), and app icons (`Assets/`).
 * `upstream/recomp/` — Static recompiler runtime (`rt_dispatch.c`), **the mtld3d bridge (`host/d3d9_mtld3d.c`) plus the legacy D3D9 → Metal renderer & SM 1–3 translator (`host/d3d9.c`, `host/d3d9_metal.m`, `host/d3dx9.c`, `host/sm2msl.c`)**, Win32/COM/DirectSound/XAudio2/GFWL/Steam/Winsock shims (`host/shims_*.c`, `host/dsound.c`, `host/xaudio2.c`), and Unicorn fallback (`host/fallback.c`).
 * `patches/mtld3d/` — Pinned patch series applied on top of `athei/mtld3d` PR #1276 (shader-cache relocation, macOS 14 `setMathMode:` guard, optional C present hook) plus the rebuild recipe.
 * `tools/` — Apple Clang bundle builder & icon/codec helpers (`build.py`, `app_icon.py`, `build_codecs.py`, `game_inputs.py`), P-code → C translator (`tools/translate/emit.py`), Ghidra scripts (`tools/ghidra/*.java`), the Oblivion SteamStub helper (`tools/steamless/OblivionUnpack.cs`), and profiling harness (`tools/bench/`).
 * `symbols/` — Precomputed function & jump-table symbol maps (`fallout3/`, `fallout3-steam/`, `fnv/`, `fnv-steam/`, `skyrim/`, `oblivion-steam/`, `oblivion-gog/`).
-* `tests/` — Native host, media, allocator, case-folding, video, and mtld3d bridge unit tests.
-* `docs/` — Game Mode icon-cache notes ([GAME-MODE-ICONS.md](docs/GAME-MODE-ICONS.md)), the native frame-generation pipeline ([APPLE-FRAME-GEN.md](docs/APPLE-FRAME-GEN.md)), the mtld3d bring-up handoff ([HANDOFF-MTLD3D-BACKEND-2026-11-29.md](docs/HANDOFF-MTLD3D-BACKEND-2026-11-29.md)), build/performance docs, and porting session logs.
+* `tests/` — Native host, media, allocator, case-folding, video, and mtld3d bridge unit tests, plus the five mod manager suites (`vfs_overlay_test.py`, `fomod_parser_test.py`, `plugin_sorter_test.py`, `nexus_client_test.py`, `modlist_io_test.py`).
+* `docs/` — Game Mode icon-cache notes ([GAME-MODE-ICONS.md](docs/GAME-MODE-ICONS.md)), the native frame-generation pipeline ([APPLE-FRAME-GEN.md](docs/APPLE-FRAME-GEN.md)), the native mod manager ([MOD-MANAGER.md](docs/MOD-MANAGER.md)), the mtld3d bring-up handoff ([HANDOFF-MTLD3D-BACKEND-2026-11-29.md](docs/HANDOFF-MTLD3D-BACKEND-2026-11-29.md)), build/performance docs, and porting session logs.
 
 ---
 
