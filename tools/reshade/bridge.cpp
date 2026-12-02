@@ -1048,9 +1048,10 @@ FNVReShadeCompileResult *failure_result(const std::string &errors)
 
 FNV_RESHADE_EXPORT int fnv_reshade_bridge_version(void)
 {
-	// ABI v2: adds the Dear ImGui + Metal overlay surface
+	// ABI v3: adds the Depth tab and depth callbacks to the overlay
+	// (FNVReShadeOverlayDepthInfo, on_set_depth_*). ABI v2 added the overlay
 	// (fnv_reshade_overlay_* in macos/FNVReShadeBridge.h).
-	return 2;
+	return 3;
 }
 
 FNV_RESHADE_EXPORT FNVReShadeCompileResult *fnv_reshade_compile_fx(

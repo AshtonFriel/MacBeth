@@ -43,12 +43,17 @@ typedef void *(*Direct3DCreate9Fn)(uint32_t sdk_version);
 typedef int32_t (*Direct3DCreate9ExFn)(uint32_t sdk_version, void **out);
 typedef int (*MtlD3DPresentHookFn)(uint32_t, void *, void *, void *, void *, void *, void *, uint64_t, void *);
 typedef void (*MtlD3DSetPresentHookFn)(MtlD3DPresentHookFn, void *);
+typedef void (*MtlD3DSetDepthCaptureFn)(int);
+typedef void *(*MtlD3DGetPresentDepthFn)(void);
 
 static pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_mode_state = -1; // -1 = unknown, 0 = legacy, 1 = mtld3d
 static void *g_dylib;
 static Direct3DCreate9Fn g_host_create9;
 static Direct3DCreate9ExFn g_host_create9_ex;
+// Optional scene depth exports (NULL when the dylib predates them).
+static MtlD3DSetDepthCaptureFn g_host_set_depth_capture;
+static MtlD3DGetPresentDepthFn g_host_get_present_depth;
 static uint64_t g_present_frames;
 
 static const char *game_tag(void) {
@@ -172,8 +177,20 @@ static int ensure_loaded(void) {
         set_hook(fnv_mtld3d_present_hook, NULL);
         fprintf(stderr, "[mtld3d-bridge] registered post-process present hook\n");
     }
+    g_host_set_depth_capture = (MtlD3DSetDepthCaptureFn)dlsym(g_dylib, "mtld3d_set_depth_capture_enabled");
+    g_host_get_present_depth = (MtlD3DGetPresentDepthFn)dlsym(g_dylib, "mtld3d_get_present_depth");
     pthread_mutex_unlock(&g_init_mu);
     return 1;
+}
+
+void d3d9_mtld3d_set_depth_capture(int enabled) {
+    if (!g_dylib || !g_host_set_depth_capture) return;
+    g_host_set_depth_capture(enabled != 0);
+}
+
+void *d3d9_mtld3d_get_present_depth(void) {
+    if (!g_dylib || !g_host_get_present_depth) return NULL;
+    return g_host_get_present_depth();
 }
 
 int d3d9_mtld3d_active(void) {

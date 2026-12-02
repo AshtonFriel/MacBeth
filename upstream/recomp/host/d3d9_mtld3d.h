@@ -3,6 +3,14 @@
 #include "com.h"
 
 int d3d9_mtld3d_active(void);
+
+// Scene depth capture for host post-processing (ReShade DEPTH). Optional: older
+// libmtld3d.dylib builds without the exports make both calls no-ops (NULL).
+// set_depth_capture(1) makes the submit path snapshot the scene depth buffer;
+// get_present_depth() returns the borrowed MTLTexture of the frame being
+// presented, and is only non-NULL inside the phase-0 present hook.
+void d3d9_mtld3d_set_depth_capture(int enabled);
+void *d3d9_mtld3d_get_present_depth(void);
 void d3d9_mtld3d_create9(CPU *c);
 void d3d9_mtld3d_create9_ex(CPU *c);
 

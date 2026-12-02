@@ -727,6 +727,49 @@ void draw_statistics_tab(const FNVReShadeOverlayModel &model)
     }
 }
 
+// Depth tab (ABI v3): live depth status, the DisplayDepth preview toggle and the
+// PreprocessorDefinitions that linearize the scene depth for effects (MXAO, DoF,
+// RTGI, ...). Every change is reported through on_set_depth_options, so the host
+// recompiles the depth-using effects immediately.
+void draw_depth_tab(const FNVReShadeOverlayModel &model, const FNVReShadeOverlayCallbacks *cb)
+{
+    const FNVReShadeOverlayDepthInfo &d = model.depth;
+    if (d.available != 0) {
+        ImGui::Text("Active: %dx%d (%s, %dx)", d.width, d.height,
+                    d.format_name != nullptr ? d.format_name : "unknown", d.sample_count);
+    } else {
+        ImGui::TextDisabled("Inactive (enable a depth shader or DisplayDepth preview)");
+    }
+
+    bool preview = d.preview_enabled != 0;
+    if (ImGui::Checkbox("Show Depth Preview (DisplayDepth)", &preview) &&
+        cb != nullptr && cb->on_set_depth_preview != nullptr)
+        cb->on_set_depth_preview(cb->user_data, preview ? 1 : 0);
+
+    ImGui::Separator();
+    ImGui::TextUnformatted("Linearization (PreprocessorDefinitions)");
+
+    bool reversed = d.reversed != 0;
+    bool upside_down = d.upside_down != 0;
+    bool logarithmic = d.logarithmic != 0;
+    float far_plane = d.far_plane;
+    bool changed = false;
+    changed |= ImGui::Checkbox("Reversed depth (RESHADE_DEPTH_INPUT_IS_REVERSED)", &reversed);
+    changed |= ImGui::Checkbox("Upside down (RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN)", &upside_down);
+    changed |= ImGui::Checkbox("Logarithmic depth (RESHADE_DEPTH_INPUT_IS_LOGARITHMIC)", &logarithmic);
+    changed |= ImGui::SliderFloat("Far plane", &far_plane, 10.0f, 5000.0f, "%.1f");
+    if (ImGui::Button("Reset to D3D9 Defaults (Fallout/TES)")) {
+        reversed = false;
+        upside_down = false;
+        logarithmic = false;
+        far_plane = 1000.0f;
+        changed = true;
+    }
+    if (changed && cb != nullptr && cb->on_set_depth_options != nullptr)
+        cb->on_set_depth_options(cb->user_data, reversed ? 1 : 0, upside_down ? 1 : 0,
+                                 logarithmic ? 1 : 0, far_plane);
+}
+
 void draw_overlay_window(const FNVReShadeOverlayModel &model, const FNVReShadeOverlayCallbacks *cb,
                          float display_w, float display_h)
 {
@@ -753,6 +796,10 @@ void draw_overlay_window(const FNVReShadeOverlayModel &model, const FNVReShadeOv
         }
         if (ImGui::BeginTabItem("Statistics")) {
             draw_statistics_tab(model);
+            ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Depth")) {
+            draw_depth_tab(model, cb);
             ImGui::EndTabItem();
         }
         ImGui::EndTabBar();

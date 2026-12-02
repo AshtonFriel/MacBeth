@@ -34,6 +34,16 @@ extern int fnv_reshade_overlay_wants_present(void) __attribute__((weak));
 extern void fnv_reshade_draw_overlay(void *device, void *cmd_buf, void *target_tex,
                                      float display_w, float display_h, float scale_factor, float dt_sec) __attribute__((weak));
 
+// Scene depth (Stage R3B): mtld3d captures the scene depth on request; ReShade
+// binds it to DEPTH textures and drives the DisplayDepth preview. Weak: older
+// libmtld3d.dylib builds and ABI < 3 bridges lack these entry points.
+extern void d3d9_mtld3d_set_depth_capture(int enabled) __attribute__((weak));
+extern void *d3d9_mtld3d_get_present_depth(void) __attribute__((weak));
+extern int fnv_reshade_needs_depth(void) __attribute__((weak));
+extern int fnv_reshade_depth_preview(void) __attribute__((weak));
+extern void *fnv_reshade_apply_with_depth(void *device, void *cmd_buf, void *source_tex, void *depth_tex,
+                                          double dt_seconds) __attribute__((weak));
+
 // ---- Per-device cached pipelines & render targets (presenter thread only) ----------------------
 static id<MTLDevice> pp_dev;
 static id<MTLRenderPipelineState> pp_blit_pso;
@@ -66,10 +76,14 @@ static double pp_lsfg_ema_dt = 1.0 / 30.0;
 static int pp_logged_active;
 static uint64_t pp_reshade_last_ns;
 static uint64_t pp_overlay_last_ns;
+// Last scene depth capture state sent to mtld3d (-1: not sent since the device changed).
+static int pp_depth_capture_sent = -1;
 
 static void pp_reset_device(id<MTLDevice> dev) {
     if (pp_dev == dev) return;
     pp_dev = dev;
+    pp_depth_capture_sent = -1;
+    if (d3d9_mtld3d_set_depth_capture) d3d9_mtld3d_set_depth_capture(0);
     pp_blit_pso = nil;
     pp_nearest_samp = nil;
     pp_linear_samp = nil;
@@ -687,10 +701,14 @@ int fnv_mtld3d_present_hook(
         int lsfg_on = (fnv_lsfg_mode() > 0);
         // ReShade: both entry points must be linked AND report an active preset
         // with effects toggled on. Weak-linked, so absent in probe builds.
+        // The DisplayDepth preview is a ReShade output of its own: it runs with no effects active.
+        int depth_preview = (fnv_reshade_depth_preview && fnv_reshade_depth_preview()) ? 1 : 0;
+        int want_depth = (fnv_reshade_needs_depth && fnv_reshade_needs_depth()) ? 1 : 0;
         int reshade_on = 0;
         if (fnv_reshade_is_enabled && fnv_reshade_effects_toggled) {
             reshade_on = fnv_reshade_is_enabled() && fnv_reshade_effects_toggled();
         }
+        reshade_on = (reshade_on || depth_preview) ? 1 : 0;
         int overlay_visible = (fnv_reshade_overlay_is_visible && fnv_reshade_overlay_is_visible()) ? 1 : 0;
         int overlay_wants = (fnv_reshade_overlay_wants_present && fnv_reshade_overlay_wants_present()) ? 1 : 0;
         const char *rec_env = getenv("FNV_RECORD");
@@ -699,13 +717,19 @@ int fnv_mtld3d_present_hook(
         NSUInteger outH = drawable.texture.height;
         int want_mfx = (fnv_graphics_upscaler() == 1 && (src.width != outW || src.height != outH));
 
+        // Per-device state first, so a device change resets the depth capture before it is synced.
+        pp_reset_device(dev);
+        if (want_depth != pp_depth_capture_sent && d3d9_mtld3d_set_depth_capture) {
+            d3d9_mtld3d_set_depth_capture(want_depth);
+            pp_depth_capture_sent = want_depth;
+        }
+
         // Fast-path: nothing active -> let mtld3d run its own native present route.
         if (!aa && !cas && !lsfg_on && !want_mfx && !want_rec && !reshade_on && !overlay_wants) {
             if (pp_lsfg_last_ns) { pp_lsfg_last_ns = 0; fnv_lsfg_reset(); fnv_apple_fg_reset(); }
             return 0;
         }
 
-        pp_reset_device(dev);
         if (!pp_ensure_common(dev, drawable.texture.pixelFormat)) return 0;
 
         if (!pp_logged_active) {
@@ -731,7 +755,7 @@ int fnv_mtld3d_present_hook(
             if (up) final_tex = up;
         }
         if (cas > 0) final_tex = pp_run_cas(dev, cb, final_tex, cas) ?: final_tex;
-        if (reshade_on && fnv_reshade_apply) {
+        if (reshade_on && (fnv_reshade_apply_with_depth || fnv_reshade_apply)) {
             // Frame delta for the ReShade dynamic uniforms (frametime/timer).
             uint64_t rs_now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             double rs_dt = 0.0;
@@ -741,8 +765,14 @@ int fnv_mtld3d_present_hook(
             pp_reshade_last_ns = rs_now;
             if (rs_dt < 0.0001) rs_dt = 0.0001;
             if (rs_dt > 0.25) rs_dt = 0.25;
-            void *rs = fnv_reshade_apply((__bridge void *)dev, (__bridge void *)cb,
-                                         (__bridge void *)final_tex, rs_dt);
+            // The scene depth of this present, only while a DEPTH consumer is active
+            // (mtld3d returns it only inside this phase-0 hook call).
+            void *depth_tex = (want_depth && d3d9_mtld3d_get_present_depth) ? d3d9_mtld3d_get_present_depth() : NULL;
+            void *rs = fnv_reshade_apply_with_depth
+                ? fnv_reshade_apply_with_depth((__bridge void *)dev, (__bridge void *)cb,
+                                               (__bridge void *)final_tex, depth_tex, rs_dt)
+                : fnv_reshade_apply((__bridge void *)dev, (__bridge void *)cb,
+                                    (__bridge void *)final_tex, rs_dt);
             if (rs) final_tex = (__bridge id<MTLTexture>)rs;
         }
         if (want_rec) pp_rec_frame(dev, cb, final_tex);

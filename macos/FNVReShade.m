@@ -75,12 +75,15 @@ static rs_overlay_char_fn rs_overlay_char;
 static rs_overlay_render_fn rs_overlay_render;
 
 #define RS_BRIDGE_ABI_MIN 1
-#define RS_BRIDGE_ABI_MAX 2
+// ABI 3 adds the scene depth overlay model and depth callbacks (Stage R3B).
+#define RS_BRIDGE_ABI_MAX 3
 
 // 0 = not loaded yet, 1 = available, -1 = unavailable (do not retry).
 static int rs_bridge_state;
 // 1 when the bridge exports the ABI v2 overlay entry points.
 static int rs_overlay_available;
+// ABI of the loaded bridge (1..3); 0 until a bridge is loaded.
+static int rs_bridge_abi;
 static void *rs_bridge_handle;   // kept open for the process lifetime
 static pthread_once_t rs_bridge_once = PTHREAD_ONCE_INIT;
 static NSString *rs_string_from_env(const char *name) {
@@ -152,6 +155,7 @@ static void rs_try_bridge(const char *path) {
     // Never dlclose(): the compiler may keep long-lived caches, and the handle
     // intentionally lives as long as the process.
     rs_bridge_handle = handle;
+    rs_bridge_abi = abi;
     rs_bridge_state = 1;
     fprintf(stderr, "[reshade] native compiler loaded from %s (ABI %d)\n", path, abi);
 }
@@ -845,7 +849,6 @@ static void rs_decode_filter(NSString *filter, MTLSamplerMinMagFilter *min, MTLS
 @property (nonatomic, strong) NSMutableData *uniformData;
 @property (nonatomic, strong) NSData *uniformBase;
 @property (nonatomic, strong) id<MTLBuffer> uniformBuffer;
-@property (nonatomic, strong) id<MTLTexture> whiteTexture;
 @property (nonatomic) uint64_t uniformsFrame;   // frame token of the last update
 @end
 
@@ -858,6 +861,94 @@ static void rs_decode_filter(NSString *filter, MTLSamplerMinMagFilter *min, MTLS
 
 // Extracts every numeric literal from a preset value string, ignoring type
 // prefixes such as "float3(" (their digits are part of an identifier).
+// ---------------------------------------------------------------------------
+// Scene depth (Stage R3B)
+// ---------------------------------------------------------------------------
+
+// Built-in Metal for the depth normalization and DisplayDepth passes. Compiled
+// once per device, lazily, on the first frame that needs it.
+static NSString *const kRSDepthMSL =
+    @"#include <metal_stdlib>\n"
+    "using namespace metal;\n"
+    "struct RSDepthVSOut {\n"
+    "    float4 position [[position]];\n"
+    "    float2 uv;\n"
+    "};\n"
+    "vertex RSDepthVSOut rs_depth_vs(uint vid [[vertex_id]]) {\n"
+    "    float2 q = float2((vid << 1) & 2, vid & 2);\n"
+    "    RSDepthVSOut o;\n"
+    "    o.position = float4(q * 2.0 - 1.0, 0.0, 1.0);\n"
+    "    o.position.y = -o.position.y;\n"
+    "    o.uv = q;\n"
+    "    return o;\n"
+    "}\n"
+    "fragment float4 rs_depth_norm_ss(RSDepthVSOut v [[stage_in]],\n"
+    "                                 depth2d<float> src [[texture(0)]]) {\n"
+    "    return float4(src.read(uint2(v.position.xy)), 0.0, 0.0, 1.0);\n"
+    "}\n"
+    "fragment float4 rs_depth_norm_ms(RSDepthVSOut v [[stage_in]],\n"
+    "                                 depth2d_ms<float> src [[texture(0)]]) {\n"
+    "    return float4(src.read(uint2(v.position.xy), 0), 0.0, 0.0, 1.0);\n"
+    "}\n"
+    "// opts: x = far plane, y = reversed, z = upside down, w = logarithmic.\n"
+    "fragment float4 rs_depth_preview_fs(RSDepthVSOut v [[stage_in]],\n"
+    "                                    texture2d<float> depth [[texture(0)]],\n"
+    "                                    constant float4 &opts [[buffer(0)]]) {\n"
+    "    float2 uv = v.uv;\n"
+    "    if (opts.z > 0.5) uv.y = 1.0 - uv.y;\n"
+    "    uint2 size = uint2(depth.get_width(), depth.get_height());\n"
+    "    uint2 p = min(uint2(uv * float2(size)), size - 1u);\n"
+    "    float d = depth.read(p).r;\n"
+    "    if (opts.w > 0.5) d = (exp(d * log(1.01)) - 1.0) / 0.01;\n"
+    "    if (opts.y > 0.5) d = 1.0 - d;\n"
+    "    const float farPlane = opts.x;\n"
+    "    const float z = d / max(farPlane - d * (farPlane - 1.0), 1e-6);\n"
+    "    // Left half: log-scaled grayscale of the linear depth (near = dark, far = white).\n"
+    "    const float g = saturate(1.0 + log2(max(z, 1.0 / 4096.0)) / 12.0);\n"
+    "    // Right half: normals from the screen-space derivatives of the linear depth.\n"
+    "    const float zx = dfdx(z) * farPlane;\n"
+    "    const float zy = dfdy(z) * farPlane;\n"
+    "    const float3 n = normalize(float3(-zx, -zy, 1.0));\n"
+    "    const float3 color = v.uv.x < 0.5 ? float3(g) : 0.5 + 0.5 * n;\n"
+    "    return float4(color, 1.0);\n"
+    "}\n";
+
+// Depth24Unorm_Stencil8 is deprecated by newer SDKs (Apple GPUs never create it), but
+// it is still a valid pixel format that a host may pass, so it stays recognized.
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+static BOOL rs_is_depth_format(MTLPixelFormat format) {
+    switch (format) {
+        case MTLPixelFormatDepth32Float:
+        case MTLPixelFormatDepth32Float_Stencil8:
+        case MTLPixelFormatDepth24Unorm_Stencil8:
+        case MTLPixelFormatDepth16Unorm:
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+static NSString *rs_depth_format_name(MTLPixelFormat format) {
+    switch (format) {
+        case MTLPixelFormatDepth32Float: return @"Depth32Float";
+        case MTLPixelFormatDepth32Float_Stencil8: return @"Depth32Float_Stencil8";
+        case MTLPixelFormatDepth24Unorm_Stencil8: return @"Depth24Unorm_Stencil8";
+        case MTLPixelFormatDepth16Unorm: return @"Depth16Unorm";
+        case MTLPixelFormatR32Float: return @"R32Float";
+        default: return [NSString stringWithFormat:@"format %lu", (unsigned long)format];
+    }
+}
+#pragma clang diagnostic pop
+
+// True when an effect declares a texture with the DEPTH semantic.
+static BOOL rs_effect_declares_depth(RSEffect *effect) {
+    for (NSDictionary *info in effect.texturesByUniqueName.allValues) {
+        if ([info[@"semantic"] isEqualToString:@"DEPTH"]) return YES;
+    }
+    return NO;
+}
+
 static NSArray<NSNumber *> *rs_parse_numbers(NSString *raw) {
     NSMutableArray<NSNumber *> *out = [NSMutableArray array];
     if (raw.length == 0) return out;
@@ -990,11 +1081,44 @@ static void rs_store_uniform(NSMutableData *data, NSDictionary *uniform, NSArray
 @property (nonatomic) float emaFrameMs;
 @property (nonatomic) BOOL scannedShaders;
 
+// Stage R3B: scene depth and the DisplayDepth preview.
+@property (nonatomic) BOOL depthPreview;         // DisplayDepth preview is on
+@property (nonatomic) BOOL depthReversed;        // RESHADE_DEPTH_INPUT_IS_REVERSED
+@property (nonatomic) BOOL depthUpsideDown;      // RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN
+@property (nonatomic) BOOL depthLogarithmic;     // RESHADE_DEPTH_INPUT_IS_LOGARITHMIC
+@property (nonatomic) float depthFarPlane;       // RESHADE_DEPTH_LINEARIZATION_FAR_PLANE
+@property (nonatomic) NSUInteger buildWidth;     // backbuffer size the effects were compiled for
+@property (nonatomic) NSUInteger buildHeight;
+@property (nonatomic) BOOL depthAvailable;       // the last applied frame carried a scene depth
+@property (nonatomic) NSUInteger depthWidth;
+@property (nonatomic) NSUInteger depthHeight;
+@property (nonatomic) NSUInteger depthSamples;
+@property (nonatomic, copy) NSString *depthFormatName;
+@property (nonatomic, strong) id<MTLTexture> frameDepth;        // R32Float depth for the current apply
+@property (nonatomic, strong) id<MTLTexture> depthNorm;         // cached normalized copy (R32Float)
+@property (nonatomic, strong) id<MTLTexture> depthWhite;        // 1x1 1.0 fallback (R32Float)
+@property (nonatomic, strong) id<MTLLibrary> depthLibrary;
+@property (nonatomic, strong) id<MTLRenderPipelineState> depthNormSSPSO;
+@property (nonatomic, strong) id<MTLRenderPipelineState> depthNormMSPSO;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *depthPreviewPSOs;
+
 - (BOOL)configureWithGameDir:(NSString *)gameDir presetPath:(NSString *)presetPath;
 - (id<MTLTexture>)applyWithDevice:(id<MTLDevice>)device
                        commandBuf:(id<MTLCommandBuffer>)cb
                         sourceTex:(id<MTLTexture>)source
+                         depthTex:(id<MTLTexture>)depthTex
                                dt:(double)dt;
+- (BOOL)activeUsesDepth;
+- (id<MTLTexture>)prepareDepth:(id<MTLTexture>)depthTex device:(id<MTLDevice>)device
+                    commandBuf:(id<MTLCommandBuffer>)cb;
+- (id<MTLLibrary>)depthShaderLibrary;
+- (id<MTLRenderPipelineState>)depthNormPipelineMultisample:(BOOL)multisample;
+- (id<MTLRenderPipelineState>)depthPreviewPipelineForFormat:(MTLPixelFormat)format;
+- (id<MTLTexture>)depthWhiteTexture;
+- (BOOL)encodeDepthPreviewTo:(id<MTLTexture>)target commandBuf:(id<MTLCommandBuffer>)cb;
+- (void)recompileEffectsUsingDepth;
+- (void)setDepthReversed:(BOOL)reversed upsideDown:(BOOL)upsideDown logarithmic:(BOOL)logarithmic
+                farPlane:(float)farPlane;
 
 // Live editing. All of these are called with rs_lock held.
 - (void)scanAvailableShaders;
@@ -1315,6 +1439,8 @@ static NSArray<NSURL *> *rs_all_fx_files(NSArray<NSURL *> *dirs) {
     _presetDefinitions = @{};
     _presetSections = @{};
     _statusMessage = @"";
+    _depthFarPlane = 1000.0f;
+    _depthPreviewPSOs = [NSMutableDictionary dictionary];
     return self;
 }
 
@@ -1329,6 +1455,15 @@ static NSArray<NSURL *> *rs_all_fx_files(NSArray<NSURL *> *dirs) {
     self.device = nil;
     self.ppWidth = self.ppHeight = 0;
     self.ppFormat = MTLPixelFormatInvalid;
+    // Scene depth objects are device-bound as well.
+    self.frameDepth = nil;
+    self.depthNorm = nil;
+    self.depthWhite = nil;
+    self.depthLibrary = nil;
+    self.depthNormSSPSO = nil;
+    self.depthNormMSPSO = nil;
+    [self.depthPreviewPSOs removeAllObjects];
+    self.depthAvailable = NO;
 }
 
 - (BOOL)configureWithGameDir:(NSString *)gameDir presetPath:(NSString *)presetPath {
@@ -1343,6 +1478,10 @@ static NSArray<NSURL *> *rs_all_fx_files(NSArray<NSURL *> *dirs) {
     self.presetDefinitions = @{};
     self.presetSections = @{};
     self.scannedShaders = NO;
+    self.depthReversed = NO;
+    self.depthUpsideDown = NO;
+    self.depthLogarithmic = NO;
+    self.depthFarPlane = 1000.0f;
 
     // The shader/texture layout is fixed even without a preset so the overlay's
     // scanner (and a later preset switch) can use it.
@@ -1367,6 +1506,14 @@ static NSArray<NSURL *> *rs_all_fx_files(NSArray<NSURL *> *dirs) {
     if (!preset) return NO;
     self.presetDefinitions = preset.definitions;
     self.presetSections = preset.sections;
+
+    // Scene depth options come from the preset's PreprocessorDefinitions (ReShade defaults).
+    NSDictionary<NSString *, NSString *> *defs = preset.definitions;
+    self.depthReversed = [defs[@"RESHADE_DEPTH_INPUT_IS_REVERSED"] integerValue] != 0;
+    self.depthUpsideDown = [defs[@"RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN"] integerValue] != 0;
+    self.depthLogarithmic = [defs[@"RESHADE_DEPTH_INPUT_IS_LOGARITHMIC"] integerValue] != 0;
+    const float farPlane = [defs[@"RESHADE_DEPTH_LINEARIZATION_FAR_PLANE"] floatValue];
+    self.depthFarPlane = farPlane > 0.0f ? farPlane : 1000.0f;
 
     NSURL *presetDir = presetURL.URLByDeletingLastPathComponent;
     for (NSString *raw in preset.effectSearchPaths) {
@@ -1394,6 +1541,8 @@ static NSArray<NSURL *> *rs_all_fx_files(NSArray<NSURL *> *dirs) {
     self.ppWidth = width;
     self.ppHeight = height;
     self.ppFormat = MTLPixelFormatBGRA8Unorm;
+    self.buildWidth = width;
+    self.buildHeight = height;
 
     // 1) Effects explicitly referenced as "Technique@Effect.fx".
     NSMutableArray<NSURL *> *fxFiles = [NSMutableArray array];
@@ -2031,22 +2180,9 @@ static int rs_uniform_components(NSDictionary *uniform) {
         return nil;
     }
     if ([semantic isEqualToString:@"DEPTH"]) {
-        // Fallback until Phase R3 exposes the real depth buffer.
-        if (!gpu.whiteTexture) {
-            MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
-                                                                                            width:1 height:1 mipmapped:NO];
-            desc.storageMode = MTLStorageModeShared;
-            desc.usage = MTLTextureUsageShaderRead;
-            gpu.whiteTexture = [self.device newTextureWithDescriptor:desc];
-            if (gpu.whiteTexture) {
-                const float one = 1.0f;
-                [gpu.whiteTexture replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0
-                                      withBytes:&one bytesPerRow:sizeof(float)];
-            }
-        }
-        holder.texture = gpu.whiteTexture;
-        gpu.textures[uniqueName] = holder;
-        return holder;
+        // Bound per pass from the frame's scene depth (see bindSamplers); the
+        // 1.0 fallback is never stored on the slot.
+        return nil;
     }
 
     if (source.length > 0) {
@@ -2327,9 +2463,12 @@ static int rs_uniform_components(NSDictionary *uniform) {
         BOOL srgbTexture = NO;
         if (boundTexture.length > 0) {
             NSDictionary *textureInfo = effect.texturesByUniqueName[boundTexture];
-            BOOL isColor = [textureInfo[@"semantic"] isEqualToString:@"COLOR"];
+            NSString *semantic = textureInfo[@"semantic"];
+            BOOL isColor = [semantic isEqualToString:@"COLOR"];
             if (isColor) {
                 texture = current;
+            } else if ([semantic isEqualToString:@"DEPTH"]) {
+                texture = self.frameDepth ?: [self depthWhiteTexture];
             } else {
                 RSTexHolder *holder = [self holderNamed:boundTexture effect:effect gpu:gpu current:current];
                 texture = holder.texture;
@@ -2444,8 +2583,10 @@ static int rs_uniform_components(NSDictionary *uniform) {
 - (id<MTLTexture>)applyWithDevice:(id<MTLDevice>)device
                        commandBuf:(id<MTLCommandBuffer>)cb
                         sourceTex:(id<MTLTexture>)source
+                         depthTex:(id<MTLTexture>)depthTex
                                dt:(double)dt {
-    if (!self.enabled || !self.toggled || self.active.count == 0) return source;
+    const BOOL effectsOn = self.enabled && self.toggled && self.active.count > 0;
+    if (!effectsOn && !self.depthPreview) return source;
     if (!device || !cb || !source) return source;
 
     [self bindDevice:device];
@@ -2460,73 +2601,326 @@ static int rs_uniform_components(NSDictionary *uniform) {
     }
     const uint64_t frameToken = ++self.frameToken;
 
+    // The frame's scene depth is normalized (MSAA resolved, R32Float) before any
+    // pass samples it. Without one, DEPTH bindings read the 1.0 fallback.
+    self.depthAvailable = depthTex != nil;
+    self.frameDepth = depthTex ? [self prepareDepth:depthTex device:device commandBuf:cb] : nil;
+
+    id<MTLTexture> pp0 = [self pingPongTextureIndex:0 like:source];
+    if (!pp0) {
+        self.frameDepth = nil;
+        return source;
+    }
     id<MTLTexture> current = source;
 
-    // Copy the backbuffer into ping-pong[0] so the first pass never reads and
-    // writes the same texture, and so COLOR==current is always valid.
-    id<MTLTexture> pp0 = [self pingPongTextureIndex:0 like:source];
-    if (!pp0) return source;
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    if (!blit) return source;
-    [blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-                sourceSize:MTLSizeMake(source.width, source.height, 1)
-                 toTexture:pp0 destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [blit endEncoding];
-    current = pp0;
-    int writeIndex = 1;
-
-    // self.active is already in TechniqueSorting order, so iterate it directly
-    // (grouping by effect here would silently undo the preset's ordering).
-    for (NSDictionary *entry in self.active) {
-        RSEffect *effect = entry[@"effect"];
-        NSDictionary *technique = entry[@"technique"];
-        const NSUInteger effectIndex = [self.effects indexOfObjectIdenticalTo:effect];
-        if (effectIndex == NSNotFound) continue;
-        RSEffectGPU *gpu = [self gpuForEffect:effect index:effectIndex];
-        if (!gpu) continue;
-
-        // Dynamic uniform sources (frametime/timer/framecount/...) advance once
-        // per frame, not once per pass.
-        if (gpu.uniformsFrame != frameToken) {
-            [self updateUniforms:gpu effect:effect dt:self.pendingDT];
-            gpu.uniformsFrame = frameToken;
+    if (effectsOn) {
+        // Copy the backbuffer into ping-pong[0] so the first pass never reads and
+        // writes the same texture, and so COLOR==current is always valid.
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) {
+            self.frameDepth = nil;
+            return source;
         }
+        [blit copyFromTexture:source sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                    sourceSize:MTLSizeMake(source.width, source.height, 1)
+                     toTexture:pp0 destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        current = pp0;
+        int writeIndex = 1;
 
-        NSString *techName = technique[@"name"] ?: effect.fileName;
-        NSUInteger passIndex = 0;
-        for (NSDictionary *pass in technique[@"passes"]) {
-            NSArray *targets = pass[@"render_targets"];
-            NSString *targetName = targets.count > 0 ? targets[0] : nil;
-            if (targets.count > 1) {
-                rs_log_once(self, [NSString stringWithFormat:
-                    @"%@/%@#%lu declares %lu render targets; only the first is written",
-                    techName, pass[@"name"] ?: @"", (unsigned long)passIndex,
-                    (unsigned long)targets.count]);
-            }
-            id<MTLTexture> target = nil;
-            BOOL pingPongTarget = NO;
-            if (targetName.length > 0) {
-                RSTexHolder *holder = [self holderNamed:targetName effect:effect gpu:gpu current:current];
-                target = holder.texture;
-            }
-            if (!target) {
-                // Backbuffer pass: alternate the ping-pong textures so the pass
-                // never reads and writes the same texture.
-                target = [self pingPongTextureIndex:(NSUInteger)writeIndex like:current];
-                pingPongTarget = YES;
-            }
-            if (!target) { passIndex++; continue; }
+        // self.active is already in TechniqueSorting order, so iterate it directly
+        // (grouping by effect here would silently undo the preset's ordering).
+        for (NSDictionary *entry in self.active) {
+            RSEffect *effect = entry[@"effect"];
+            NSDictionary *technique = entry[@"technique"];
+            const NSUInteger effectIndex = [self.effects indexOfObjectIdenticalTo:effect];
+            if (effectIndex == NSNotFound) continue;
+            RSEffectGPU *gpu = [self gpuForEffect:effect index:effectIndex];
+            if (!gpu) continue;
 
-            [self encodePass:pass effect:effect gpu:gpu cb:cb current:current target:target
-                        tech:techName passIndex:passIndex];
-            if (pingPongTarget) {
-                current = target;
-                writeIndex ^= 1;
+            // Dynamic uniform sources (frametime/timer/framecount/...) advance once
+            // per frame, not once per pass.
+            if (gpu.uniformsFrame != frameToken) {
+                [self updateUniforms:gpu effect:effect dt:self.pendingDT];
+                gpu.uniformsFrame = frameToken;
             }
-            passIndex++;
+
+            NSString *techName = technique[@"name"] ?: effect.fileName;
+            NSUInteger passIndex = 0;
+            for (NSDictionary *pass in technique[@"passes"]) {
+                NSArray *targets = pass[@"render_targets"];
+                NSString *targetName = targets.count > 0 ? targets[0] : nil;
+                if (targets.count > 1) {
+                    rs_log_once(self, [NSString stringWithFormat:
+                        @"%@/%@#%lu declares %lu render targets; only the first is written",
+                        techName, pass[@"name"] ?: @"", (unsigned long)passIndex,
+                        (unsigned long)targets.count]);
+                }
+                id<MTLTexture> target = nil;
+                BOOL pingPongTarget = NO;
+                if (targetName.length > 0) {
+                    RSTexHolder *holder = [self holderNamed:targetName effect:effect gpu:gpu current:current];
+                    target = holder.texture;
+                }
+                if (!target) {
+                    // Backbuffer pass: alternate the ping-pong textures so the pass
+                    // never reads and writes the same texture.
+                    target = [self pingPongTextureIndex:(NSUInteger)writeIndex like:current];
+                    pingPongTarget = YES;
+                }
+                if (!target) { passIndex++; continue; }
+
+                [self encodePass:pass effect:effect gpu:gpu cb:cb current:current target:target
+                            tech:techName passIndex:passIndex];
+                if (pingPongTarget) {
+                    current = target;
+                    writeIndex ^= 1;
+                }
+                passIndex++;
+            }
         }
     }
+
+    // DisplayDepth replaces the presented image with the depth view. It reads
+    // only the depth, so it runs with or without effects and writes into the
+    // ping-pong texture that is not the current one.
+    if (self.depthPreview) {
+        id<MTLTexture> target = [self pingPongTextureIndex:(current == pp0 ? 1 : 0) like:source];
+        if (target && [self encodeDepthPreviewTo:target commandBuf:cb]) current = target;
+    }
+    self.frameDepth = nil;
     return current;
+}
+
+// Normalizes depthTex to R32Float and returns the texture DEPTH bindings sample.
+// A single-sample R32Float that the GPU can sample is used as-is; any other
+// supported depth format is copied into depthNorm, with MSAA resolved to sample 0.
+- (id<MTLTexture>)prepareDepth:(id<MTLTexture>)depthTex
+                        device:(id<MTLDevice>)device
+                    commandBuf:(id<MTLCommandBuffer>)cb {
+    self.depthWidth = depthTex.width;
+    self.depthHeight = depthTex.height;
+    self.depthSamples = depthTex.sampleCount;
+    self.depthFormatName = rs_depth_format_name(depthTex.pixelFormat);
+
+    if (depthTex.pixelFormat == MTLPixelFormatR32Float && depthTex.sampleCount == 1 &&
+        (depthTex.usage & MTLTextureUsageShaderRead)) {
+        return depthTex;
+    }
+    if (!rs_is_depth_format(depthTex.pixelFormat)) {
+        rs_log_once(self, [NSString stringWithFormat:@"scene depth format %@ cannot be sampled as DEPTH",
+                                                    self.depthFormatName]);
+        return nil;
+    }
+    id<MTLRenderPipelineState> pso = [self depthNormPipelineMultisample:depthTex.sampleCount > 1];
+    if (!pso) return nil;
+
+    const NSUInteger width = depthTex.width;
+    const NSUInteger height = depthTex.height;
+    if (!self.depthNorm || self.depthNorm.width != width || self.depthNorm.height != height) {
+        self.depthNorm = rs_make_texture(device, MTLPixelFormatR32Float, width, height, 1,
+                                         MTLTextureUsageRenderTarget, MTLStorageModePrivate);
+    }
+    id<MTLTexture> out = self.depthNorm;
+    if (!out) return nil;
+
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = out;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!encoder) return nil;
+    encoder.label = @"ReShade scene depth normalize";
+    [encoder setRenderPipelineState:pso];
+    [encoder setViewport:(MTLViewport){ 0.0, 0.0, (double)width, (double)height, 0.0, 1.0 }];
+    [encoder setFragmentTexture:depthTex atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+    return out;
+}
+
+- (id<MTLLibrary>)depthShaderLibrary {
+    if (self.depthLibrary) return self.depthLibrary;
+    MTLCompileOptions *options = [MTLCompileOptions new];
+    options.languageVersion = MTLLanguageVersion2_3;
+    NSError *error = nil;
+    id<MTLLibrary> library = [self.device newLibraryWithSource:kRSDepthMSL options:options error:&error];
+    if (!library) {
+        rs_log_once(self, [NSString stringWithFormat:@"built-in depth shaders rejected: %@",
+                                                    error.localizedDescription ?: @"unknown error"]);
+        return nil;
+    }
+    self.depthLibrary = library;
+    return library;
+}
+
+- (id<MTLRenderPipelineState>)depthNormPipelineMultisample:(BOOL)multisample {
+    id<MTLRenderPipelineState> cached = multisample ? self.depthNormMSPSO : self.depthNormSSPSO;
+    if (cached) return cached;
+    id<MTLLibrary> library = [self depthShaderLibrary];
+    if (!library) return nil;
+
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.label = multisample ? @"rs-depth-norm-ms" : @"rs-depth-norm-ss";
+    desc.vertexFunction = [library newFunctionWithName:@"rs_depth_vs"];
+    desc.fragmentFunction = [library newFunctionWithName:multisample ? @"rs_depth_norm_ms" : @"rs_depth_norm_ss"];
+    desc.colorAttachments[0].pixelFormat = MTLPixelFormatR32Float;
+    NSError *error = nil;
+    id<MTLRenderPipelineState> pso = [self.device newRenderPipelineStateWithDescriptor:desc error:&error];
+    if (!pso) {
+        rs_log_once(self, [NSString stringWithFormat:@"depth normalize pipeline failed: %@",
+                                                    error.localizedDescription ?: @"unknown error"]);
+        return nil;
+    }
+    if (multisample) self.depthNormMSPSO = pso;
+    else self.depthNormSSPSO = pso;
+    return pso;
+}
+
+- (id<MTLRenderPipelineState>)depthPreviewPipelineForFormat:(MTLPixelFormat)format {
+    NSNumber *key = @(format);
+    id<MTLRenderPipelineState> cached = self.depthPreviewPSOs[key];
+    if (cached) return cached;
+    id<MTLLibrary> library = [self depthShaderLibrary];
+    if (!library) return nil;
+
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.label = @"rs-depth-preview";
+    desc.vertexFunction = [library newFunctionWithName:@"rs_depth_vs"];
+    desc.fragmentFunction = [library newFunctionWithName:@"rs_depth_preview_fs"];
+    desc.colorAttachments[0].pixelFormat = format;
+    NSError *error = nil;
+    id<MTLRenderPipelineState> pso = [self.device newRenderPipelineStateWithDescriptor:desc error:&error];
+    if (!pso) {
+        rs_log_once(self, [NSString stringWithFormat:@"DisplayDepth pipeline failed: %@",
+                                                    error.localizedDescription ?: @"unknown error"]);
+        return nil;
+    }
+    self.depthPreviewPSOs[key] = pso;
+    return pso;
+}
+
+// The 1x1 1.0 fallback that DEPTH bindings read when no scene depth is present.
+- (id<MTLTexture>)depthWhiteTexture {
+    if (!self.depthWhite) {
+        MTLTextureDescriptor *desc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatR32Float
+                                                                                        width:1 height:1 mipmapped:NO];
+        desc.storageMode = MTLStorageModeShared;
+        desc.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> white = [self.device newTextureWithDescriptor:desc];
+        if (white) {
+            const float one = 1.0f;
+            [white replaceRegion:MTLRegionMake2D(0, 0, 1, 1) mipmapLevel:0
+                       withBytes:&one bytesPerRow:sizeof(float)];
+        }
+        self.depthWhite = white;
+    }
+    return self.depthWhite;
+}
+
+// Encodes the DisplayDepth view of the frame's depth into target.
+- (BOOL)encodeDepthPreviewTo:(id<MTLTexture>)target commandBuf:(id<MTLCommandBuffer>)cb {
+    id<MTLRenderPipelineState> pso = [self depthPreviewPipelineForFormat:target.pixelFormat];
+    id<MTLTexture> depth = self.frameDepth ?: [self depthWhiteTexture];
+    if (!pso || !depth) return NO;
+
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = target;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!encoder) return NO;
+    encoder.label = @"ReShade DisplayDepth";
+    [encoder setRenderPipelineState:pso];
+    [encoder setViewport:(MTLViewport){ 0.0, 0.0, (double)target.width, (double)target.height, 0.0, 1.0 }];
+    [encoder setFragmentTexture:depth atIndex:0];
+    const float options[4] = {
+        self.depthFarPlane,
+        self.depthReversed ? 1.0f : 0.0f,
+        self.depthUpsideDown ? 1.0f : 0.0f,
+        self.depthLogarithmic ? 1.0f : 0.0f,
+    };
+    [encoder setFragmentBytes:options length:sizeof options atIndex:0];
+    [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [encoder endEncoding];
+    return YES;
+}
+
+- (BOOL)activeUsesDepth {
+    for (NSDictionary *entry in self.active) {
+        if (rs_effect_declares_depth(entry[@"effect"])) return YES;
+    }
+    return NO;
+}
+
+// Stores the depth options and mirrors them into the PreprocessorDefinitions
+// (so they persist through savePreset), then recompiles the effects that read
+// DEPTH so the change shows immediately.
+- (void)setDepthReversed:(BOOL)reversed upsideDown:(BOOL)upsideDown logarithmic:(BOOL)logarithmic
+                farPlane:(float)farPlane {
+    if (!(farPlane > 0.0f)) farPlane = 1000.0f;
+    self.depthReversed = reversed;
+    self.depthUpsideDown = upsideDown;
+    self.depthLogarithmic = logarithmic;
+    self.depthFarPlane = farPlane;
+
+    NSMutableDictionary<NSString *, NSString *> *defs = [self.presetDefinitions mutableCopy];
+    if (!defs) defs = [NSMutableDictionary dictionary];
+    defs[@"RESHADE_DEPTH_INPUT_IS_REVERSED"] = reversed ? @"1" : @"0";
+    defs[@"RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN"] = upsideDown ? @"1" : @"0";
+    defs[@"RESHADE_DEPTH_INPUT_IS_LOGARITHMIC"] = logarithmic ? @"1" : @"0";
+    defs[@"RESHADE_DEPTH_LINEARIZATION_FAR_PLANE"] = [NSString stringWithFormat:@"%g", (double)farPlane];
+    self.presetDefinitions = defs;
+    self.presetDirty = YES;
+    [self recompileEffectsUsingDepth];
+}
+
+// Recompiles every loaded effect that declares a DEPTH texture against the current
+// preset definitions. Techniques keep their enabled state and their order; uniform
+// overrides carry over; the GPU state of the replaced effects is dropped.
+- (void)recompileEffectsUsingDepth {
+    if (self.effects.count == 0 || self.presetPath.length == 0) return;
+    NSURL *presetDir = [NSURL fileURLWithPath:self.presetPath].URLByDeletingLastPathComponent;
+
+    NSMutableArray<RSEffect *> *effects = [self.effects mutableCopy];
+    NSMutableDictionary<NSValue *, RSEffect *> *replaced = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < effects.count; i++) {
+        RSEffect *old = effects[i];
+        if (!rs_effect_declares_depth(old)) continue;
+        NSDictionary *json = rs_compile_effect_json(old.url, presetDir, self.buildWidth, self.buildHeight,
+                                                    self.presetDefinitions, self.shaderDirs);
+        if (!json) continue;   // keep the previous compile on failure
+        RSEffect *fresh = [[RSEffect alloc] initWithURL:old.url json:json overrides:old.overrides];
+        effects[i] = fresh;
+        replaced[[NSValue valueWithNonretainedObject:old]] = fresh;
+        [self.gpu removeObjectForKey:@(i)];
+    }
+    if (replaced.count == 0) return;
+
+    NSMutableArray<NSDictionary *> *catalog = [NSMutableArray array];
+    for (NSDictionary *entry in self.allTechniques) {
+        RSEffect *fresh = replaced[[NSValue valueWithNonretainedObject:entry[@"effect"]]];
+        if (!fresh) {
+            [catalog addObject:entry];
+            continue;
+        }
+        NSString *name = entry[@"technique"][@"name"];
+        NSDictionary *match = nil;
+        for (NSDictionary *candidate in fresh.techniques) {
+            if ([candidate[@"name"] isEqualToString:name]) {
+                match = candidate;
+                break;
+            }
+        }
+        if (!match) continue;
+        NSMutableDictionary *updated = [entry mutableCopy];
+        updated[@"effect"] = fresh;
+        updated[@"technique"] = match;
+        [catalog addObject:updated];
+    }
+    self.effects = effects;
+    self.allTechniques = catalog;
+    [self rebuildActiveFromCatalog];
 }
 
 @end
@@ -2584,22 +2978,63 @@ const char *fnv_reshade_active_preset_path(void) {
 }
 
 void *fnv_reshade_apply(void *device, void *cmd_buf, void *source_tex, double dt_seconds) {
+    return fnv_reshade_apply_with_depth(device, cmd_buf, source_tex, NULL, dt_seconds);
+}
+
+void *fnv_reshade_apply_with_depth(void *device, void *cmd_buf, void *source_tex, void *depth_tex,
+                                   double dt_seconds) {
     id<MTLTexture> result = nil;
     @autoreleasepool {
         pthread_mutex_lock(&rs_lock);
         RSRuntime *runtime = rs_shared_runtime();
-        if (!runtime.enabled || !runtime.toggled) {
+        // Effects need the master toggle; the DisplayDepth preview runs on its own,
+        // so the depth can be inspected with no effects active.
+        if (!(runtime.enabled && runtime.toggled) && !runtime.depthPreview) {
             pthread_mutex_unlock(&rs_lock);
             return source_tex;
         }
         result = [runtime applyWithDevice:(__bridge id<MTLDevice>)device
                                commandBuf:(__bridge id<MTLCommandBuffer>)cmd_buf
                                 sourceTex:(__bridge id<MTLTexture>)source_tex
+                                 depthTex:(__bridge id<MTLTexture>)depth_tex
                                        dt:dt_seconds];
         pthread_mutex_unlock(&rs_lock);
     }
     if (!result) return source_tex;
     return (__bridge void *)result;
+}
+
+int fnv_reshade_needs_depth(void) {
+    @autoreleasepool {
+        pthread_mutex_lock(&rs_lock);
+        RSRuntime *runtime = rs_shared_runtime();
+        const BOOL needs = runtime.depthPreview ||
+                           (runtime.enabled && runtime.toggled && [runtime activeUsesDepth]);
+        pthread_mutex_unlock(&rs_lock);
+        return needs ? 1 : 0;
+    }
+}
+
+int fnv_reshade_depth_preview(void) {
+    pthread_mutex_lock(&rs_lock);
+    const int on = rs_shared_runtime().depthPreview ? 1 : 0;
+    pthread_mutex_unlock(&rs_lock);
+    return on;
+}
+
+void fnv_reshade_set_depth_preview(int on) {
+    pthread_mutex_lock(&rs_lock);
+    rs_shared_runtime().depthPreview = on != 0;
+    pthread_mutex_unlock(&rs_lock);
+}
+
+void fnv_reshade_set_depth_options(int reversed, int upside_down, int logarithmic, float far_plane) {
+    @autoreleasepool {
+        pthread_mutex_lock(&rs_lock);
+        [rs_shared_runtime() setDepthReversed:reversed != 0 upsideDown:upside_down != 0
+                                  logarithmic:logarithmic != 0 farPlane:far_plane];
+        pthread_mutex_unlock(&rs_lock);
+    }
 }
 
 void fnv_reshade_reset(void) {
@@ -2625,6 +3060,8 @@ typedef NS_ENUM(int, RSOverlayActionKind) {
     RSOverlayActionNewPreset,
     RSOverlayActionReload,
     RSOverlayActionClose,
+    RSOverlayActionSetDepthPreview,
+    RSOverlayActionSetDepthOptions,   // values: reversed, upside_down, logarithmic, far_plane
 };
 
 typedef struct {
@@ -2736,6 +3173,29 @@ static void rs_overlay_cb_close(void *user_data) {
     rs_overlay_actions_push(user_data, a);
 }
 
+static void rs_overlay_cb_set_depth_preview(void *user_data, int enabled) {
+    RSOverlayActionQueue *q = user_data;
+    RSOverlayAction a;
+    memset(&a, 0, sizeof a);
+    a.kind = RSOverlayActionSetDepthPreview;
+    a.enabled = enabled;
+    rs_overlay_actions_push(q, a);
+}
+
+static void rs_overlay_cb_set_depth_options(void *user_data, int reversed, int upside_down,
+                                            int logarithmic, float far_plane) {
+    RSOverlayActionQueue *q = user_data;
+    RSOverlayAction a;
+    memset(&a, 0, sizeof a);
+    a.kind = RSOverlayActionSetDepthOptions;
+    a.values[0] = reversed ? 1.0f : 0.0f;
+    a.values[1] = upside_down ? 1.0f : 0.0f;
+    a.values[2] = logarithmic ? 1.0f : 0.0f;
+    a.values[3] = far_plane;
+    a.components = 4;
+    rs_overlay_actions_push(q, a);
+}
+
 static void rs_post_visibility_notification(void) {
     dispatch_async(dispatch_get_main_queue(), ^{
         [[NSNotificationCenter defaultCenter] postNotificationName:FNVReShadeOverlayVisibilityDidChangeNotification
@@ -2808,6 +3268,7 @@ void fnv_reshade_overlay_char(unsigned int codepoint) {
 @property (nonatomic, strong) NSMutableArray<NSDictionary *> *uniformRefs;
 @property (nonatomic, strong) NSMutableArray<RSEffect *> *uniformEffects;
 @property (nonatomic, copy) NSString *statusMessage;
+@property (nonatomic, copy) NSString *depthFormatName;
 @end
 
 @implementation RSOverlayModelOwner
@@ -2960,6 +3421,21 @@ static void rs_build_overlay_model(RSRuntime *runtime, RSOverlayModelOwner *owne
         t->uniform_count = uniformCount - t->uniform_offset;
         techCount++;
     }
+    // Depth tab (ABI v3). Reported only while something wants the depth.
+    const BOOL depthWanted = runtime.depthPreview ||
+                             (runtime.enabled && runtime.toggled && [runtime activeUsesDepth]);
+    owner.depthFormatName = runtime.depthFormatName ?: @"";
+    model->depth.available = (depthWanted && runtime.depthAvailable) ? 1 : 0;
+    model->depth.width = (int)runtime.depthWidth;
+    model->depth.height = (int)runtime.depthHeight;
+    model->depth.sample_count = (int)runtime.depthSamples;
+    model->depth.format_name = owner.depthFormatName.UTF8String;
+    model->depth.preview_enabled = runtime.depthPreview ? 1 : 0;
+    model->depth.reversed = runtime.depthReversed ? 1 : 0;
+    model->depth.upside_down = runtime.depthUpsideDown ? 1 : 0;
+    model->depth.logarithmic = runtime.depthLogarithmic ? 1 : 0;
+    model->depth.far_plane = runtime.depthFarPlane;
+
     model->techniques = techs;
     model->technique_count = techCount;
     model->uniforms = uniforms;
@@ -3035,6 +3511,8 @@ void fnv_reshade_draw_overlay(void *device, void *cmd_buf, void *target_tex,
         callbacks.on_new_preset = rs_overlay_cb_new_preset;
         callbacks.on_reload_shaders = rs_overlay_cb_reload;
         callbacks.on_close_overlay = rs_overlay_cb_close;
+        callbacks.on_set_depth_preview = rs_overlay_cb_set_depth_preview;
+        callbacks.on_set_depth_options = rs_overlay_cb_set_depth_options;
 
         rs_overlay_render(device, cmd_buf, target_tex, display_w, display_h, scale_factor, dt_sec, &model, &callbacks);
 
@@ -3098,6 +3576,13 @@ void fnv_reshade_draw_overlay(void *device, void *cmd_buf, void *target_tex,
                         break;
                     case RSOverlayActionReload:
                         [runtime reload];
+                        break;
+                    case RSOverlayActionSetDepthPreview:
+                        runtime.depthPreview = a->enabled != 0;
+                        break;
+                    case RSOverlayActionSetDepthOptions:
+                        [runtime setDepthReversed:a->values[0] > 0.5f upsideDown:a->values[1] > 0.5f
+                                      logarithmic:a->values[2] > 0.5f farPlane:a->values[3]];
                         break;
                     case RSOverlayActionClose:
                         break;   // handled below (outside the lock)

@@ -13,6 +13,11 @@
 // module reflection (textures/samplers/uniforms/techniques) plus the generated MSL
 // source for every entry point, together with the Metal binding slots to use.
 //
+// ABI v3 adds the scene depth view: the Depth tab of the overlay (live depth
+// status, DisplayDepth preview, PreprocessorDefinitions for linearization) and
+// the depth callbacks below. The host supplies the depth texture per frame
+// through fnv_reshade_apply_with_depth (macos/FNVReShade.h).
+//
 // ABI v2 adds the in-game overlay: a Dear ImGui + Metal renderer fed by a small,
 // host-side reflection model (techniques/uniforms/presets) and a set of callbacks
 // the host implements to apply user edits. All overlay entry points are pure C,
@@ -36,7 +41,7 @@ typedef struct {
                      Always non-NULL, "" when there is nothing to report. */
 } FNVReShadeCompileResult;
 
-/* Returns the bridge ABI version (currently 2). */
+/* Returns the bridge ABI version (currently 3). */
 int fnv_reshade_bridge_version(void);
 
 /* Compiles the ReShade FX effect at fx_path.
@@ -129,6 +134,24 @@ typedef struct FNVReShadeOverlayTechnique {
     const char *error_summary; /* Short diagnostic; may be NULL. */
 } FNVReShadeOverlayTechnique;
 
+/* Scene depth status shown by the overlay's Depth tab.
+ *
+ * available == 0 means no depth buffer was captured for the current frame
+ * (no active depth shader and no DisplayDepth preview). format_name is a
+ * static or host-owned UTF-8 string, valid only during the render call. */
+typedef struct FNVReShadeOverlayDepthInfo {
+    int available;             /* Non-zero when a depth texture is bound this frame. */
+    int width;
+    int height;
+    int sample_count;          /* 1 for single-sample depth, >1 for MSAA. */
+    const char *format_name;   /* e.g. "Depth32Float"; may be NULL. */
+    int preview_enabled;       /* DisplayDepth preview is on. */
+    int reversed;              /* RESHADE_DEPTH_INPUT_IS_REVERSED. */
+    int upside_down;           /* RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN. */
+    int logarithmic;           /* RESHADE_DEPTH_INPUT_IS_LOGARITHMIC. */
+    float far_plane;           /* RESHADE_DEPTH_LINEARIZATION_FAR_PLANE. */
+} FNVReShadeOverlayDepthInfo;
+
 /* Snapshot of the overlay state. The host rebuilds this each frame (or when
  * something changes) and hands it to fnv_reshade_overlay_render; the overlay
  * never mutates it and does not retain any pointers beyond the current frame. */
@@ -151,6 +174,8 @@ typedef struct FNVReShadeOverlayModel {
     int technique_count;
     const FNVReShadeOverlayUniform *uniforms;
     int uniform_count;
+
+    FNVReShadeOverlayDepthInfo depth; /* ABI v3: Depth tab state. */
 } FNVReShadeOverlayModel;
 
 /* Host callbacks invoked while the overlay UI is being built (on the render
@@ -168,6 +193,9 @@ typedef struct FNVReShadeOverlayCallbacks {
     void (*on_new_preset)(void *user_data, const char *name);
     void (*on_reload_shaders)(void *user_data);
     void (*on_close_overlay)(void *user_data);
+    void (*on_set_depth_preview)(void *user_data, int enabled);                       /* ABI v3 */
+    void (*on_set_depth_options)(void *user_data, int reversed, int upside_down,
+                                 int logarithmic, float far_plane);                  /* ABI v3 */
 } FNVReShadeOverlayCallbacks;
 
 /* Initializes the overlay (creates the Dear ImGui context + Metal backend state

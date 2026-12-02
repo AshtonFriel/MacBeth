@@ -122,6 +122,28 @@ const char *_Null_unspecified fnv_reshade_active_preset_path(void);
 void *_Null_unspecified fnv_reshade_apply(void *_Null_unspecified device, void *_Null_unspecified cmd_buf,
                                          void *_Null_unspecified source_tex, double dt_seconds);
 
+// ---- Stage R3B: scene depth (bridge ABI 3) ----------------------------------
+
+// Runs the configured techniques against source_tex with the frame's scene depth
+// (depth_tex, an id<MTLTexture> of any supported depth format or MSAA; NULL when
+// the host has none). Equivalent to fnv_reshade_apply() when depth_tex is NULL.
+// The DisplayDepth preview runs here even when no effects are active.
+void *_Null_unspecified fnv_reshade_apply_with_depth(void *_Null_unspecified device, void *_Null_unspecified cmd_buf,
+                                                     void *_Null_unspecified source_tex, void *_Null_unspecified depth_tex,
+                                                     double dt_seconds);
+
+// 1 when the host must capture the scene depth for the next frame: DisplayDepth
+// preview is on, or an enabled technique declares a DEPTH texture. 0 otherwise.
+int fnv_reshade_needs_depth(void);
+
+// DisplayDepth preview (replaces the presented image with a depth view).
+int fnv_reshade_depth_preview(void);
+void fnv_reshade_set_depth_preview(int on);
+
+// Linearization options (ReShade PreprocessorDefinitions RESHADE_DEPTH_*). Written
+// into the active preset's definitions and applied by recompiling DEPTH effects.
+void fnv_reshade_set_depth_options(int reversed, int upside_down, int logarithmic, float far_plane);
+
 // Drops all compiled GPU state (device lost / swapchain reset).
 void fnv_reshade_reset(void);
 
@@ -153,7 +175,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSArray<NSURL *> *)availablePresetsForGameDir:(NSString *)gameDir;
 
 // YES when libmacbeth_reshade.dylib could be loaded and reports a supported
-// bridge ABI version (1 = compiler, 2 = compiler + overlay).
+// bridge ABI version (1 = compiler, 2 = compiler + overlay, 3 = + scene depth).
 + (BOOL)isCompilerAvailable;
 
 // YES when the loaded bridge also exposes the in-game overlay (ABI >= 2).

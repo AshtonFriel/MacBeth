@@ -24,6 +24,12 @@
 //  15. Overlay toggle + fnv_reshade_draw_overlay() under MTL_DEBUG_LAYER=1
 //  16. Offline +[FNVReShade installShaderArchiveAtURL:installedFiles:error:]
 //
+// Stage R3B (scene depth, bridge ABI 3):
+//  17. DEPTH binding: Depth32Float, Depth32Float_Stencil8, MSAA 4x -> normalized
+//  18. fnv_reshade_needs_depth() for color-only, DEPTH and DisplayDepth presets
+//  19. DisplayDepth preview on a depth gradient with no effects active
+//  20. fnv_reshade_set_depth_options() persists through fnv_reshade_save_preset()
+//
 // Exits 0 on success, 77 when no Metal device is available.
 
 #import <Foundation/Foundation.h>
@@ -783,6 +789,243 @@ static void test_depth_and_full_size_target(void) {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Stage R3B: scene depth (DEPTH binding, format/MSAA normalization, DisplayDepth)
+// ---------------------------------------------------------------------------
+
+// Depth-only vertex stage used to write known depth values into test textures.
+// cfg.x > 0.5 selects a horizontal gradient (0.5 .. 1.0 over the screen), else cfg.y.
+static id<MTLLibrary> depth_library(void) {
+    static id<MTLLibrary> library;
+    if (!library) {
+        NSString *source =
+            @"#include <metal_stdlib>\nusing namespace metal;\n"
+            "struct DV { float4 p [[position]]; };\n"
+            "vertex DV dep_vs(uint vid [[vertex_id]], constant float4 &cfg [[buffer(0)]]) {\n"
+            "    float2 q = float2((vid << 1) & 2, vid & 2);\n"
+            "    float2 xy = q * 2.0 - 1.0;\n"
+            "    DV o;\n"
+            "    o.p = float4(xy, cfg.x > 0.5 ? 0.5 + (xy.x + 1.0) * 0.25 : cfg.y, 1.0);\n"
+            "    return o;\n"
+            "}\n";
+        NSError *error = nil;
+        library = [g_device newLibraryWithSource:source options:nil error:&error];
+        if (!library) fprintf(stderr, "FATAL: depth test shader: %s\n", error.localizedDescription.UTF8String);
+    }
+    return library;
+}
+
+// A private depth texture usable as render target and sampled by the runtime.
+static id<MTLTexture> make_depth_target(MTLPixelFormat format, NSUInteger width, NSUInteger height,
+                                        NSUInteger samples) {
+    MTLTextureDescriptor *desc = [MTLTextureDescriptor new];
+    desc.pixelFormat = format;
+    desc.width = width;
+    desc.height = height;
+    if (samples > 1) {
+        desc.textureType = MTLTextureType2DMultisample;
+        desc.sampleCount = samples;
+    } else {
+        desc.textureType = MTLTextureType2D;
+    }
+    desc.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+    desc.storageMode = MTLStorageModePrivate;
+    return [g_device newTextureWithDescriptor:desc];
+}
+
+// Clears the depth (and stencil, for combined formats) to clearValue, then, when
+// mode != 0, draws full-screen depth: mode 1 writes the constant z, mode 2 a
+// horizontal gradient. Covers every sample of multisampled targets.
+static void render_depth(id<MTLTexture> depth, double clearValue, int mode, float z) {
+    const BOOL combined = depth.pixelFormat == MTLPixelFormatDepth32Float_Stencil8;
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.depthAttachment.texture = depth;
+    rp.depthAttachment.loadAction = MTLLoadActionClear;
+    rp.depthAttachment.clearDepth = clearValue;
+    rp.depthAttachment.storeAction = MTLStoreActionStore;
+    if (combined) {
+        rp.stencilAttachment.texture = depth;
+        rp.stencilAttachment.loadAction = MTLLoadActionClear;
+        rp.stencilAttachment.clearStencil = 0;
+        rp.stencilAttachment.storeAction = MTLStoreActionDontCare;
+    }
+
+    id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+    id<MTLRenderCommandEncoder> encoder = [cb renderCommandEncoderWithDescriptor:rp];
+    if (mode != 0) {
+        MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+        desc.vertexFunction = [depth_library() newFunctionWithName:@"dep_vs"];
+        desc.depthAttachmentPixelFormat = depth.pixelFormat;
+        if (combined) desc.stencilAttachmentPixelFormat = depth.pixelFormat;
+        desc.rasterSampleCount = depth.sampleCount;
+        NSError *error = nil;
+        id<MTLRenderPipelineState> pipeline = [g_device newRenderPipelineStateWithDescriptor:desc error:&error];
+        if (!pipeline) {
+            fprintf(stderr, "FAIL: depth pipeline: %s\n", error.localizedDescription.UTF8String);
+        } else {
+            MTLDepthStencilDescriptor *dsDesc = [MTLDepthStencilDescriptor new];
+            dsDesc.depthCompareFunction = MTLCompareFunctionAlways;
+            dsDesc.depthWriteEnabled = YES;
+            [encoder setDepthStencilState:[g_device newDepthStencilStateWithDescriptor:dsDesc]];
+            [encoder setRenderPipelineState:pipeline];
+            const float cfg[4] = { mode == 2 ? 1.0f : 0.0f, z, 0.0f, 0.0f };
+            [encoder setVertexBytes:cfg length:sizeof cfg atIndex:0];
+            [encoder drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+        }
+    }
+    [encoder endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+}
+
+// fnv_reshade_apply_with_depth() wrapper that returns the produced texture (or nil).
+static id<MTLTexture> run_apply_depth(id<MTLTexture> input, id<MTLTexture> depth, double dt) {
+    id<MTLCommandBuffer> cb = [g_queue commandBuffer];
+    if (!cb) return nil;
+    void *result = fnv_reshade_apply_with_depth((__bridge void *)g_device, (__bridge void *)cb,
+                                                (__bridge void *)input, (__bridge void *)depth, dt);
+    [cb commit];
+    [cb waitUntilCompleted];
+    if (cb.status != MTLCommandBufferStatusCompleted) {
+        fprintf(stderr, "FAIL: depth command buffer status %ld (%s)\n", (long)cb.status,
+                cb.error.localizedDescription.UTF8String);
+        return nil;
+    }
+    return (__bridge id<MTLTexture>)result;
+}
+
+static void configure_preset(NSString *preset) {
+    fnv_reshade_configure(preset.stringByDeletingLastPathComponent.UTF8String, preset.UTF8String);
+}
+
+// (17) DEPTH binding of single-sample and MSAA scene depth. DepthTarget.fx writes
+// 1 - depth into the blue channel, so the expected blue is 1 - depth.
+static void test_depth_formats(void) {
+    fprintf(stderr, "\n--- 17. DEPTH binding: Depth32Float, Depth32Float_Stencil8, MSAA 4x ---\n");
+    NSString *preset = make_preset(@"DepthFormats.ini", @[ @"DepthAndTarget@DepthTarget.fx" ], nil, nil, nil);
+    configure_preset(preset);
+    check("DepthFormats: runtime enabled", fnv_reshade_is_enabled() == 1);
+    id<MTLTexture> input = make_input(0.5f, 0.5f, 0.5f, 1.0f, 8, 8);
+    float pixel[4] = { 0, 0, 0, 0 };
+
+    id<MTLTexture> d32 = make_depth_target(MTLPixelFormatDepth32Float, 8, 8, 1);
+    render_depth(d32, 0.25, 0, 0.0f);
+    id<MTLTexture> out = run_apply_depth(input, d32, 1.0 / 60.0);
+    check("DepthFormats: Depth32Float apply produced a texture", out != nil && out != input);
+    if (fetch_pixel(out, 4, 4, pixel))
+        check_pixel("Depth32Float cleared to 0.25 -> 1 - depth == 0.75", pixel, 0.0f, 0.0f, 0.75f, 1.0f, 0.02f);
+
+    id<MTLTexture> d32s8 = make_depth_target(MTLPixelFormatDepth32Float_Stencil8, 8, 8, 1);
+    render_depth(d32s8, 0.40, 0, 0.0f);
+    out = run_apply_depth(input, d32s8, 1.0 / 60.0);
+    if (fetch_pixel(out, 4, 4, pixel))
+        check_pixel("Depth32Float_Stencil8 cleared to 0.40 -> 1 - depth == 0.60", pixel, 0.0f, 0.0f, 0.60f, 1.0f, 0.02f);
+    else
+        check("Depth32Float_Stencil8 readback succeeded", NO);
+
+    id<MTLTexture> msaa = make_depth_target(MTLPixelFormatDepth32Float, 8, 8, 4);
+    check("MSAA: 4x depth target allocated", msaa != nil && msaa.sampleCount == 4);
+    render_depth(msaa, 1.0, 1, 0.30f);
+    out = run_apply_depth(input, msaa, 1.0 / 60.0);
+    if (fetch_pixel(out, 4, 4, pixel))
+        check_pixel("MSAA 4x Depth32Float drawn at 0.30 -> resolved 1 - depth == 0.70", pixel, 0.0f, 0.0f, 0.70f, 1.0f, 0.02f);
+    else
+        check("MSAA readback succeeded", NO);
+}
+
+// (d) fnv_reshade_needs_depth(): color-only, DEPTH preset, and DisplayDepth preview.
+static void test_needs_depth(void) {
+    fprintf(stderr, "\n--- 18. fnv_reshade_needs_depth() ---\n");
+    fnv_reshade_set_effects_toggled(1);
+    fnv_reshade_set_depth_preview(0);
+
+    NSString *color = make_preset(@"NeedsColor.ini", @[ @"Tint@Tint.fx" ], nil, nil, nil);
+    configure_preset(color);
+    check("NeedsDepth: color-only preset does not need depth", fnv_reshade_needs_depth() == 0);
+
+    NSString *depth = make_preset(@"NeedsDepth.ini", @[ @"DepthAndTarget@DepthTarget.fx" ], nil, nil, nil);
+    configure_preset(depth);
+    check("NeedsDepth: DEPTH preset needs depth", fnv_reshade_needs_depth() == 1);
+
+    fnv_reshade_set_effects_toggled(0);
+    check("NeedsDepth: effects toggled off, DEPTH preset no longer needs depth", fnv_reshade_needs_depth() == 0);
+    fnv_reshade_set_effects_toggled(1);
+
+    configure_preset(color);
+    fnv_reshade_set_depth_preview(1);
+    check("NeedsDepth: DisplayDepth preview reported on", fnv_reshade_depth_preview() == 1);
+    check("NeedsDepth: DisplayDepth preview needs depth", fnv_reshade_needs_depth() == 1);
+    fnv_reshade_set_depth_preview(0);
+    check("NeedsDepth: preview off -> color-only preset needs no depth", fnv_reshade_needs_depth() == 0);
+}
+
+// (e) DisplayDepth preview with no active effects (the runtime is disabled).
+static void test_display_depth_preview(void) {
+    fprintf(stderr, "\n--- 19. DisplayDepth preview on a depth gradient (no effects active) ---\n");
+    fnv_reshade_set_effects_toggled(1);
+    // The only technique is missing, so no effect is active and the runtime is disabled.
+    NSString *preset = make_preset(@"NoEffects.ini", @[ @"Missing@NoSuchEffect.fx" ], nil, nil, nil);
+    configure_preset(preset);
+    check("DisplayDepth: runtime disabled without active effects", fnv_reshade_is_enabled() == 0);
+
+    // Depth gradient 0.5 (left edge) .. 1.0 (right edge), 16x16.
+    id<MTLTexture> depth = make_depth_target(MTLPixelFormatDepth32Float, 16, 16, 1);
+    render_depth(depth, 1.0, 2, 0.0f);
+    id<MTLTexture> input = make_input(0.5f, 0.5f, 0.5f, 1.0f, 16, 16);
+
+    fnv_reshade_set_depth_preview(1);
+    id<MTLTexture> out = run_apply_depth(input, depth, 1.0 / 60.0);
+    check("DisplayDepth: preview ran with no effects active", out != nil && out != input);
+
+    float left1[4] = { 0 }, left7[4] = { 0 }, right9[4] = { 0 }, right14[4] = { 0 };
+    const BOOL read = fetch_pixel(out, 1, 8, left1) && fetch_pixel(out, 7, 8, left7) &&
+                      fetch_pixel(out, 9, 8, right9) && fetch_pixel(out, 14, 8, right14);
+    check("DisplayDepth: preview readback succeeded", read);
+    if (read) {
+        fprintf(stderr, "DisplayDepth samples: left(1)=%.3f left(7)=%.3f normal(9)=%.3f,%.3f normal(14)=%.3f,%.3f\n",
+                left1[0], left7[0], right9[0], right9[1], right14[0], right14[1]);
+        check("DisplayDepth: linearized depth is non-uniform across the left half",
+              fabsf(left1[0] - left7[0]) > 0.05f);
+        check("DisplayDepth: screen-space normals vary across the right half",
+              fabsf(right9[0] - right14[0]) > 0.1f);
+    }
+
+    // Off again: with no effects the runtime hands back the source untouched.
+    fnv_reshade_set_depth_preview(0);
+    check("DisplayDepth: preview off returns the source unchanged", run_apply_depth(input, depth, 1.0 / 60.0) == input);
+}
+
+// (f) Depth options persist through fnv_reshade_save_preset() and keep the DEPTH effect working.
+static void test_depth_options_persist(void) {
+    fprintf(stderr, "\n--- 20. fnv_reshade_set_depth_options() persistence ---\n");
+    NSString *preset = make_preset(@"DepthOptions.ini", @[ @"DepthAndTarget@DepthTarget.fx" ], nil, nil, nil);
+    configure_preset(preset);
+    fnv_reshade_set_depth_options(1, 0, 0, 500.0f);
+    check("DepthOptions: save_preset succeeded", fnv_reshade_save_preset() == 1);
+
+    NSString *text = [NSString stringWithContentsOfFile:@(fnv_reshade_active_preset_path())
+                                               encoding:NSUTF8StringEncoding error:NULL] ?: @"";
+    check("DepthOptions: RESHADE_DEPTH_INPUT_IS_REVERSED=1 persisted",
+          [text containsString:@"RESHADE_DEPTH_INPUT_IS_REVERSED=1"]);
+    check("DepthOptions: RESHADE_DEPTH_LINEARIZATION_FAR_PLANE=500 persisted",
+          [text containsString:@"RESHADE_DEPTH_LINEARIZATION_FAR_PLANE=500"]);
+    check("DepthOptions: RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN=0 persisted",
+          [text containsString:@"RESHADE_DEPTH_INPUT_IS_UPSIDE_DOWN=0"]);
+
+    // The DEPTH effect was recompiled with the new definitions and still binds depth.
+    id<MTLTexture> depth = make_depth_target(MTLPixelFormatDepth32Float, 8, 8, 1);
+    render_depth(depth, 0.25, 0, 0.0f);
+    id<MTLTexture> out = run_apply_depth(make_input(0.5f, 0.5f, 0.5f, 1.0f, 8, 8), depth, 1.0 / 60.0);
+    float pixel[4] = { 0, 0, 0, 0 };
+    if (fetch_pixel(out, 4, 4, pixel))
+        check_pixel("DepthOptions: recompiled DEPTH effect still renders 1 - depth == 0.75", pixel, 0.0f, 0.0f, 0.75f, 1.0f, 0.02f);
+    else
+        check("DepthOptions: readback after recompile succeeded", NO);
+
+    fnv_reshade_set_depth_options(0, 0, 0, 1000.0f);
+    fnv_reshade_save_preset();
+}
+
 static NSUInteger cache_json_count(void) {
     NSArray<NSString *> *entries = [[NSFileManager defaultManager]
         contentsOfDirectoryAtPath:[FNVReShade cacheDirectory].path error:NULL];
@@ -1192,6 +1435,10 @@ int main(void) {
         test_toggle_and_cache();
         test_definitions_and_dynamic_uniforms();
         test_depth_and_full_size_target();
+        test_depth_formats();
+        test_needs_depth();
+        test_display_depth_preview();
+        test_depth_options_persist();
         test_bare_technique_name();
         test_srgb_sampler_and_write();
         test_header_invalidates_cache();

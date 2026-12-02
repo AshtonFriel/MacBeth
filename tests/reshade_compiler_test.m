@@ -1060,6 +1060,19 @@ static void overlay_model_fill(FNVReShadeOverlayModel *model,
     model->status_message = "test: synthetic model loaded";
     model->techniques = techniques;
     model->technique_count = 2;
+
+    // ABI v3 Depth tab: an active scene depth (MSAA 4x, Depth32Float) with the
+    // DisplayDepth preview on and the D3D9 linearization defaults.
+    model->depth.available = 1;
+    model->depth.width = 1920;
+    model->depth.height = 1080;
+    model->depth.sample_count = 4;
+    model->depth.format_name = "Depth32Float";
+    model->depth.preview_enabled = 1;
+    model->depth.reversed = 0;
+    model->depth.upside_down = 0;
+    model->depth.logarithmic = 0;
+    model->depth.far_plane = 1000.0f;
     model->uniforms = uniforms;
     model->uniform_count = 4;
 }
@@ -1101,8 +1114,10 @@ static void test_overlay(void)
     FNVReShadeOverlayUniform uniforms[4];
     overlay_model_fill(&model, techniques, uniforms);
 
+    // Every callback is NULL (the host did not wire any action), so the Depth tab
+    // widgets must render without a host.
     static const FNVReShadeOverlayCallbacks callbacks = {
-        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL};
 
     id<MTLCommandQueue> queue = [g_device newCommandQueue];
 
@@ -1187,7 +1202,7 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-        check("bridge_version() == 2", bridge_version() == 2);
+        check("bridge_version() == 3", bridge_version() == 3);
 
         g_device = MTLCreateSystemDefaultDevice();
         if (g_device == nil) {
