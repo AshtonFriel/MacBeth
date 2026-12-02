@@ -23,6 +23,7 @@
 //  14. savePreset .ini round-trip through disk back onto the GPU
 //  15. Overlay toggle + fnv_reshade_draw_overlay() under MTL_DEBUG_LAYER=1
 //  16. Offline +[FNVReShade installShaderArchiveAtURL:installedFiles:error:]
+//  17. ReShade package classification (.ini / archive / game mod / legacy .cfg) + install routing
 //
 // Stage R3B (scene depth, bridge ABI 3):
 //  17. DEPTH binding: Depth32Float, Depth32Float_Stencil8, MSAA 4x -> normalized
@@ -1404,6 +1405,115 @@ static void test_install_shader_archive(void) {
     [fm removeItemAtPath:[shaders_dir() stringByAppendingPathComponent:@"Flat.fx"] error:NULL];
 }
 
+// (6) ReShade package classification + routing (preset / archive / game mod / legacy cfg).
+static BOOL pkg_make_zip(NSString *dir, NSString *leaf, NSString *zipPath) {
+    NSTask *tar = [NSTask new];
+    tar.executableURL = [NSURL fileURLWithPath:@"/usr/bin/bsdtar"];
+    tar.currentDirectoryPath = dir;
+    tar.arguments = @[ @"-acf", zipPath, leaf ];
+    tar.standardOutput = [NSPipe pipe];
+    tar.standardError = [NSPipe pipe];
+    if (![tar launchAndReturnError:NULL]) return NO;
+    [tar waitUntilExit];
+    return tar.terminationStatus == 0 && [[NSFileManager defaultManager] fileExistsAtPath:zipPath];
+}
+
+static void test_reshade_package_routing(void) {
+    fprintf(stderr, "\n--- 17. ReShade package classification + routing ---\n");
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *work = [fm.temporaryDirectory URLByAppendingPathComponent:NSUUID.UUID.UUIDString].path;
+    NSString *gameDir = @"TestGame";
+    NSString *presets = presets_dir();
+    NSMutableArray<NSString *> *cleanup = [NSMutableArray array];
+
+    // (a) standalone ReShade 3.0+ .ini preset.
+    NSString *standalone = [work stringByAppendingPathComponent:@"Standalone.ini"];
+    rs_write_text(standalone, @"[*.fx]\r\nTechniques=PkgStandalone\r\nTechniqueSorting=PkgStandalone\r\n");
+    [cleanup addObject:[presets stringByAppendingPathComponent:@"Standalone.ini"]];
+    NSURL *standaloneURL = [NSURL fileURLWithPath:standalone];
+    check("Package: standalone ReShade .ini classified as IniPreset",
+          [FNVReShade classifyFileAtURL:standaloneURL] == FNVReShadePackageIniPreset);
+    NSURL *presetURL = nil;
+    NSInteger files = -1;
+    NSError *error = nil;
+    BOOL ok = [FNVReShade installReShadePackageAtURL:standaloneURL gameDir:gameDir
+                                  installedPresetURL:&presetURL installedFiles:&files error:&error];
+    check("Package: standalone .ini installs", ok && error == nil);
+    check("Package: standalone .ini copied into presetsDirectoryForGameDir:",
+          presetURL != nil && [presetURL.lastPathComponent isEqualToString:@"Standalone.ini"] &&
+          [fm fileExistsAtPath:[presets stringByAppendingPathComponent:@"Standalone.ini"]]);
+    check("Package: standalone .ini reports zero shader files", files == 0);
+
+    NSString *plain = [work stringByAppendingPathComponent:@"Settings.ini"];
+    rs_write_text(plain, @"[General]\nLanguage=en\n");
+    check("Package: .ini without ReShade markers is None",
+          [FNVReShade classifyFileAtURL:[NSURL fileURLWithPath:plain]] == FNVReShadePackageNone);
+
+    // (b) archive: .ini + Shaders/*.fx -> preset and shaders both installed.
+    NSString *packB = [work stringByAppendingPathComponent:@"PackB"];
+    rs_write_text([packB stringByAppendingPathComponent:@"Pack.ini"],
+                  @"[*.fx]\nTechniques=PkgTech\nTechniqueSorting=PkgTech\n");
+    rs_write_text([packB stringByAppendingPathComponent:@"Shaders/PkgShaders/Pkg.fx"],
+                  @"float4 PSPkg(float4 p : SV_POSITION, float2 t : TEXCOORD) : SV_TARGET { return 1.0; }\n"
+                  @"technique PkgTech { pass { VertexShader = PostProcessVS; PixelShader = PSPkg; } }\n");
+    NSString *zipB = [work stringByAppendingPathComponent:@"packB.zip"];
+    check("Package: fixture zip B created", pkg_make_zip(work, @"PackB", zipB));
+    [cleanup addObject:[presets stringByAppendingPathComponent:@"Pack.ini"]];
+    [cleanup addObject:[shaders_dir() stringByAppendingPathComponent:@"PkgShaders/Pkg.fx"]];
+    check("Package: .ini + Shaders zip classified as Archive",
+          [FNVReShade classifyFileAtURL:[NSURL fileURLWithPath:zipB]] == FNVReShadePackageArchive);
+    presetURL = nil;
+    files = -1;
+    error = nil;
+    ok = [FNVReShade installReShadePackageAtURL:[NSURL fileURLWithPath:zipB] gameDir:gameDir
+                             installedPresetURL:&presetURL installedFiles:&files error:&error];
+    check("Package: archive installs", ok && error == nil);
+    check("Package: archive preset copied into presets dir",
+          presetURL != nil && [presetURL.lastPathComponent isEqualToString:@"Pack.ini"] &&
+          [fm fileExistsAtPath:[presets stringByAppendingPathComponent:@"Pack.ini"]]);
+    check("Package: archive shader merged into shadersDirectory",
+          [fm fileExistsAtPath:[shaders_dir() stringByAppendingPathComponent:@"PkgShaders/Pkg.fx"]]);
+    check("Package: archive reports one shader file", files == 1);
+
+    // (c) zip with game-mod assets (Data/MyMod.esp) + an .ini -> NOT ReShade.
+    NSString *modC = [work stringByAppendingPathComponent:@"ModC"];
+    rs_write_text([modC stringByAppendingPathComponent:@"Data/MyMod.esp"], @"TES4 fake plugin");
+    rs_write_text([modC stringByAppendingPathComponent:@"Data/MyMod.ini"],
+                  @"[*.fx]\nTechniques=NotReal\n");
+    NSString *zipC = [work stringByAppendingPathComponent:@"modC.zip"];
+    check("Package: fixture zip C created", pkg_make_zip(work, @"ModC", zipC));
+    check("Package: zip with Data/*.esp + .ini classified as None (game mod)",
+          [FNVReShade classifyFileAtURL:[NSURL fileURLWithPath:zipC]] == FNVReShadePackageNone);
+    NSURL *modPresetURL = nil;
+    error = nil;
+    ok = [FNVReShade installReShadePackageAtURL:[NSURL fileURLWithPath:zipC] gameDir:gameDir
+                             installedPresetURL:&modPresetURL installedFiles:NULL error:&error];
+    check("Package: game-mod zip is refused by the ReShade installer",
+          !ok && error != nil && modPresetURL == nil);
+    check("Package: game-mod zip leaves no preset behind",
+          ![fm fileExistsAtPath:[presets stringByAppendingPathComponent:@"MyMod.ini"]]);
+
+    // (d) legacy ReShade 1.x/2.x .cfg presets without an .ini -> LegacyCfg.
+    NSString *legacyD = [work stringByAppendingPathComponent:@"LegacyD"];
+    rs_write_text([legacyD stringByAppendingPathComponent:@"SweetFX.cfg"], @"Technique=Tint\n");
+    rs_write_text([legacyD stringByAppendingPathComponent:@"Pipeline.cfg"], @"Pipeline\n");
+    NSString *zipD = [work stringByAppendingPathComponent:@"legacyD.zip"];
+    check("Package: fixture zip D created", pkg_make_zip(work, @"LegacyD", zipD));
+    check("Package: zip with SweetFX.cfg + Pipeline.cfg classified as LegacyCfg",
+          [FNVReShade classifyFileAtURL:[NSURL fileURLWithPath:zipD]] == FNVReShadePackageLegacyCfg);
+    check("Package: standalone SweetFX.cfg classified as LegacyCfg",
+          [FNVReShade classifyFileAtURL:[NSURL fileURLWithPath:[legacyD stringByAppendingPathComponent:@"SweetFX.cfg"]]] ==
+          FNVReShadePackageLegacyCfg);
+    error = nil;
+    ok = [FNVReShade installReShadePackageAtURL:[NSURL fileURLWithPath:zipD] gameDir:gameDir
+                             installedPresetURL:NULL installedFiles:NULL error:&error];
+    check("Package: legacy .cfg is not installed", !ok && error != nil);
+
+    for (NSString *path in cleanup) [fm removeItemAtPath:path error:NULL];
+    [fm removeItemAtPath:[shaders_dir() stringByAppendingPathComponent:@"PkgShaders"] error:NULL];
+    [fm removeItemAtPath:work error:NULL];
+}
+
 // ---------------------------------------------------------------------------
 
 
@@ -1447,6 +1557,7 @@ int main(void) {
         test_save_preset_roundtrip();
         test_overlay();
         test_install_shader_archive();
+        test_reshade_package_routing();
 
         fnv_reshade_reset();
 

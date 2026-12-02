@@ -1747,14 +1747,23 @@ static BOOL FNVNxmTargetsOtherGame(FNVNxmLink *link) {
     // Native ReShade (Stage R1C): arm the runtime with the launcher's preset choice.
     // FNV_RESHADE_PRESET wins so tests and power users can override the UI.
     {
+        // Order: FNV_RESHADE_PRESET env var, then the active profile's preset (per-profile
+        // modlist.json), then a one-time migration of the legacy NSUserDefaults preset.
         NSString *presetPath = nil;
         const char *envPreset = getenv("FNV_RESHADE_PRESET");
         if (envPreset && envPreset[0]) {
             presetPath = @(envPreset);
+        } else if ([FNVModManager hasProfileReShadePresetKeyForGameDir:GAME_DIR]) {
+            presetPath = [FNVModManager activeReShadePresetForGameDir:GAME_DIR];
         } else {
-            NSString *saved = [NSUserDefaults.standardUserDefaults
-                               stringForKey:[GAME_PREF_PREFIX stringByAppendingString:@"ReShadePreset"]];
-            if (saved.length > 0) presetPath = saved;
+            NSString *legacy = [NSUserDefaults.standardUserDefaults
+                                stringForKey:[GAME_PREF_PREFIX stringByAppendingString:@"ReShadePreset"]];
+            if (legacy.length > 0) {
+                fprintf(stderr, "[reshade] migrating legacy preset %s into the active profile\n",
+                        legacy.UTF8String ?: "");
+                [FNVModManager setActiveReShadePreset:legacy forGameDir:GAME_DIR];
+                presetPath = [FNVModManager activeReShadePresetForGameDir:GAME_DIR];
+            }
         }
         NSFileManager *rsFM = NSFileManager.defaultManager;
         if (presetPath.length > 0 && ![presetPath isAbsolutePath]) {

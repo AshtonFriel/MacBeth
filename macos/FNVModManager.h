@@ -31,4 +31,13 @@ extern NSString *const FNVModManagerNxmURLNotification;
                   gameRoot:(NSURL *)gameRoot
                    userDir:(NSURL *)userDir;
 
+// Per-profile ReShade preset, persisted as "reshadePreset" in profiles/<Name>/modlist.json.
+// The getter returns the absolute preset path for the active profile (@"" for Off); the setter
+// accepts a bare .ini name (inside presetsDirectoryForGameDir:) or a full path.
++ (NSString *)activeReShadePresetForGameDir:(NSString *)gameDir;
++ (void)setActiveReShadePreset:(NSString *)preset forGameDir:(NSString *)gameDir;
+// YES once the active profile's modlist.json carries the reshadePreset key (used by the one-time
+// NSUserDefaults migration in FNVApp.m).
++ (BOOL)hasProfileReShadePresetKeyForGameDir:(NSString *)gameDir;
+
 @end

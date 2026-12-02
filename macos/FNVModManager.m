@@ -4,6 +4,7 @@
 #import "FNVOptions.h"
 #import "FNVPluginSorter.h"
 #import "FNVNexusClient.h"
+#import "FNVReShade.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include "shims.h"
@@ -287,6 +288,51 @@ static void FNVSetActiveProfileName(NSString *storageRoot, NSString *name) {
                   encoding:NSUTF8StringEncoding error:NULL]) {
         fprintf(stderr, "[modmgr] could not write %s\n", FNVActiveProfileFile(storageRoot).UTF8String);
     }
+}
+
+#pragma mark - ReShade preset persistence (per profile)
+
+// The "reshadePreset" value of a modlist.json: nil when the key is absent (never configured).
+static NSString *FNVStoredReShadeValue(NSDictionary *json) {
+    id value = json[@"reshadePreset"];
+    if (!value) return nil;
+    return [value isKindOfClass:NSString.class] ? value : @"";
+}
+
+// Stored form: the bare .ini name when the preset lives in presetsDirectoryForGameDir:, the full
+// path when it lives elsewhere, or @"" for Off.
+static NSString *FNVStoredReShadePreset(NSString *value, NSString *gameDir) {
+    NSString *trimmed = FNVTrimmed(value);
+    if (trimmed.length == 0) return @"";
+    if (![trimmed hasPrefix:@"/"]) return trimmed.lastPathComponent;
+    NSString *full = trimmed.stringByStandardizingPath;
+    NSString *presets = [FNVReShade presetsDirectoryForGameDir:gameDir].path.stringByStandardizingPath;
+    if ([full.stringByDeletingLastPathComponent isEqualToString:presets]) return full.lastPathComponent;
+    return full;
+}
+
+// Absolute preset path handed to the runtime; @"" for Off.
+static NSString *FNVResolvedReShadePreset(NSString *stored, NSString *gameDir) {
+    if (stored.length == 0) return @"";
+    if ([stored hasPrefix:@"/"]) return stored;
+    return [[FNVReShade presetsDirectoryForGameDir:gameDir] URLByAppendingPathComponent:stored.lastPathComponent].path;
+}
+
+static NSDictionary *FNVActiveModlistJSONForGameDir(NSString *gameDir, NSString **outPath) {
+    NSString *storage = [FNVModManager modsStorageRootForGameDir:gameDir].path;
+    NSString *path = FNVProfileModlistPath(storage, FNVActiveProfileName(storage));
+    if (outPath) *outPath = path;
+    return FNVLoadModlist(path) ?: @{};
+}
+
+static BOOL FNVWriteModlistJSON(NSString *path, NSDictionary *json) {
+    NSData *data = [NSJSONSerialization dataWithJSONObject:json
+                                                   options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
+                                                     error:NULL];
+    if (!data) return NO;
+    [NSFileManager.defaultManager createDirectoryAtPath:path.stringByDeletingLastPathComponent
+                            withIntermediateDirectories:YES attributes:nil error:NULL];
+    return [data writeToFile:path atomically:YES];
 }
 
 static NSArray<NSString *> *FNVListProfiles(NSString *storageRoot) {
@@ -906,6 +952,12 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 // Phase 3C: per-profile saves & INI isolation, persisted in the active profile's modlist.json.
 @property (nonatomic) BOOL profileSpecificSaves;
 @property (nonatomic) BOOL profileSpecificIni;
+// ReShade strip: per-profile preset, persisted as "reshadePreset" in the profile's modlist.json.
+@property (nonatomic, copy) NSString *reshadePreset;          // stored form (see FNVStoredReShadePreset)
+@property (nonatomic) BOOL reshadePresetKeyPresent;           // the modlist.json carries the key
+@property (nonatomic, strong) NSPopUpButton *reshadePopup;
+@property (nonatomic, strong) NSPopUpButton *reshadeActionsPopup;
+@property (nonatomic, strong) NSTextField *reshadeHintLabel;
 @property (nonatomic) BOOL busy;         // a Nexus download / update check is running
 @property (nonatomic) BOOL closed;
 @end
@@ -1086,6 +1138,64 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     topSeparator.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
     [topBar addSubview:topSeparator];
 
+    // --- ReShade strip: 36pt, full width, directly beneath the top bar -------------------------
+    NSView *reshadeStrip = [[NSView alloc] initWithFrame:NSMakeRect(0, frame.size.height - 44 - 36, frame.size.width, 36)];
+    reshadeStrip.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    [content addSubview:reshadeStrip];
+
+    NSTextField *reshadeLabel = [NSTextField labelWithString:@"ReShade:"];
+    reshadeLabel.frame = NSMakeRect(12, 10, 60, 16);
+    reshadeLabel.font = [NSFont systemFontOfSize:12];
+    [reshadeStrip addSubview:reshadeLabel];
+
+    self.reshadePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(72, 5, 210, 26) pullsDown:NO];
+    self.reshadePopup.target = self;
+    self.reshadePopup.action = @selector(reshadePresetPopupChanged:);
+    [reshadeStrip addSubview:self.reshadePopup];
+
+    // Pull-down (see the Profiles… popup): item 0 is the title, the rest are the actions.
+    self.reshadeActionsPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(290, 5, 106, 26) pullsDown:YES];
+    self.reshadeActionsPopup.toolTip = @"Import presets and shader packs, open the ReShade folders, "
+                                       @"or download a shader pack.";
+    NSMenu *reshadeMenu = self.reshadeActionsPopup.menu;
+    reshadeMenu.autoenablesItems = NO;
+    [self.reshadeActionsPopup addItemWithTitle:@"ReShade…"];
+    NSArray<NSArray *> *reshadeActions = @[
+        @[@"Import Preset / Shader Pack (.ini, .zip)…", @1],
+        @[@"Open Shaders Folder", @2],
+        @[@"Open Presets Folder", @3],
+        @[@"Refresh Presets", @4],
+        @[@"-", @0],
+        @[@"Download Standard Shaders (crosire)…", @10],
+        @[@"Download SweetFX Shaders…", @11],
+        @[@"Download qUINT Shaders…", @12],
+    ];
+    for (NSArray *spec in reshadeActions) {
+        if ([spec[0] isEqualToString:@"-"]) {
+            [reshadeMenu addItem:[NSMenuItem separatorItem]];
+            continue;
+        }
+        NSMenuItem *item = [reshadeMenu addItemWithTitle:spec[0] action:NULL keyEquivalent:@""];
+        item.tag = [spec[1] integerValue];
+    }
+    self.reshadeActionsPopup.target = self;
+    self.reshadeActionsPopup.action = @selector(reshadeActionsPopupAction:);
+    [reshadeStrip addSubview:self.reshadeActionsPopup];
+
+    self.reshadeHintLabel = [NSTextField labelWithString:@""];
+    self.reshadeHintLabel.frame = NSMakeRect(406, 10, frame.size.width - 406 - 14, 16);
+    self.reshadeHintLabel.alignment = NSTextAlignmentRight;
+    self.reshadeHintLabel.font = [NSFont systemFontOfSize:11];
+    self.reshadeHintLabel.textColor = NSColor.secondaryLabelColor;
+    self.reshadeHintLabel.autoresizingMask = NSViewWidthSizable;
+    [reshadeStrip addSubview:self.reshadeHintLabel];
+
+    NSBox *reshadeSeparator = [[NSBox alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, 1)];
+    reshadeSeparator.boxType = NSBoxSeparator;
+    reshadeSeparator.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
+    [reshadeStrip addSubview:reshadeSeparator];
+    [self refreshReShadePopup];
+
     // --- bottom bar ---------------------------------------------------------------------------
     NSView *bottomBar = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, frame.size.width, 44)];
     bottomBar.autoresizingMask = NSViewWidthSizable | NSViewMaxYMargin;
@@ -1149,7 +1259,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     [bottomBar addSubview:doneButton];
 
     // --- split view ---------------------------------------------------------------------------
-    CGFloat splitHeight = frame.size.height - 44 - 44;
+    CGFloat splitHeight = frame.size.height - 44 - 44 - 36;   // 36pt ReShade strip above the bottom bar
     NSSplitView *split = [[NSSplitView alloc] initWithFrame:NSMakeRect(0, 44, frame.size.width, splitHeight)];
     split.vertical = YES;
     split.dividerStyle = NSSplitViewDividerStyleThin;
@@ -1361,6 +1471,9 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     self.archiveInvalidation = FNVModlistArchiveInvalidation(json, self.gameDir);
     self.profileSpecificSaves = json[@"profileSpecificSaves"] ? [json[@"profileSpecificSaves"] boolValue] : NO;
     self.profileSpecificIni = json[@"profileSpecificIni"] ? [json[@"profileSpecificIni"] boolValue] : NO;
+    NSString *storedPreset = FNVStoredReShadeValue(json);
+    self.reshadePresetKeyPresent = (storedPreset != nil);
+    self.reshadePreset = storedPreset ?: @"";
 
     [self.mods removeAllObjects];
     [self.modsById removeAllObjects];
@@ -1495,14 +1608,18 @@ static NSDictionary *FNVModEntryJSON(FNVModEntry *entry, BOOL enabled) {
     for (FNVModEntry *entry in self.mods) {
         [mods addObject:FNVModEntryJSON(entry, entry.enabled)];
     }
-    NSDictionary *json = @{
+    NSMutableDictionary *json = [@{
         @"version": @1,
         @"archiveInvalidation": @(self.archiveInvalidation),
         @"profileSpecificSaves": @(self.profileSpecificSaves),
         @"profileSpecificIni": @(self.profileSpecificIni),
         @"mods": mods,
         @"manualPlugins": self.manualPlugins ?: @[],
-    };
+    } mutableCopy];
+    // Written once the profile has been configured (an absent key lets FNVApp migrate the legacy default).
+    if (self.reshadePresetKeyPresent || self.reshadePreset.length > 0) {
+        json[@"reshadePreset"] = self.reshadePreset ?: @"";
+    }
     NSError *error = nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:json
                                                    options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
@@ -2217,9 +2334,7 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
                                                            options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
         BOOL installed = NO;
         for (NSURL *url in urls) {
-            NSString *ext = url.pathExtension.lowercaseString;
-            if ([FNVArchiveExtensions() containsObject:ext] || [ext isEqualToString:@"gz"] ||
-                [ext isEqualToString:@"xz"] || [ext isEqualToString:@"bz2"]) {
+            if ([self isInstallableDropURL:url]) {
                 installed = [self installArchiveAtURL:url] || installed;
             }
         }
@@ -2309,9 +2424,9 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
     panel.canChooseFiles = YES;
     panel.canChooseDirectories = NO;
     panel.allowsMultipleSelection = YES;
-    panel.message = @"Choose one or more mod archives to install.";
+    panel.message = @"Choose one or more mod archives to install, or ReShade .ini presets.";
     NSMutableArray<UTType *> *types = [NSMutableArray array];
-    for (NSString *ext in [FNVArchiveExtensions() arrayByAddingObjectsFromArray:@[@"gz", @"xz", @"bz2"]]) {
+    for (NSString *ext in [FNVArchiveExtensions() arrayByAddingObjectsFromArray:@[@"gz", @"xz", @"bz2", @"ini", @"cfg"]]) {
         UTType *type = [UTType typeWithFilenameExtension:ext];
         if (type && ![types containsObject:type]) [types addObject:type];
     }
@@ -2402,6 +2517,22 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
 
 // outIdentifier receives the mods/<id> leaf that was created (used by the Nexus download flow).
 - (BOOL)installArchiveAtURL:(NSURL *)url identifier:(NSString **)outIdentifier {
+    // ReShade packages never reach the mod pipeline, whether picked, dropped or downloaded via nxm://.
+    FNVReShadePackageKind reshadeKind = [FNVReShade classifyFileAtURL:url];
+    if (reshadeKind != FNVReShadePackageNone) {
+        return [self installReShadePackageAtURL:url kind:reshadeKind];
+    }
+    NSString *looseExtension = url.pathExtension.lowercaseString;
+    if ([looseExtension isEqualToString:@"ini"] || [looseExtension isEqualToString:@"cfg"]) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Not a ReShade preset";
+        alert.informativeText = [NSString stringWithFormat:
+            @"%@ is not a ReShade 3.0+ preset, so it was not installed.", url.lastPathComponent];
+        alert.alertStyle = NSAlertStyleWarning;
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return NO;
+    }
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *temp = [NSTemporaryDirectory() stringByAppendingPathComponent:
                          [NSString stringWithFormat:@"macbeth-mod-%@", NSUUID.UUID.UUIDString]];
@@ -2834,6 +2965,7 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
     [self reloadMods];
     [self reloadPlugins];
     [self refreshProfilePopup];
+    [self refreshReShadePopup];
     fprintf(stderr, "[modmgr] profile=%s\n", self.activeProfile.UTF8String);
 }
 
@@ -2891,6 +3023,7 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
         @"profileSpecificIni": @NO,
         @"mods": mods,
         @"manualPlugins": @[],
+        @"reshadePreset": @"",
     };
     NSData *data = [NSJSONSerialization dataWithJSONObject:json
                                                    options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
@@ -3171,6 +3304,7 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
     doc.mods = entries;
     doc.plugins = [self enabledPluginNames];
     doc.manualPlugins = self.manualPlugins ?: @[];
+    doc.reshadePreset = self.reshadePreset ?: @"";
     return doc;
 }
 
@@ -3473,6 +3607,8 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
         [self.manualPlugins addObjectsFromArray:doc.manualPlugins];
     }
     self.archiveInvalidation = doc.archiveInvalidation;
+    self.reshadePreset = doc.reshadePreset ?: @"";
+    self.reshadePresetKeyPresent = YES;
     [self saveState];
 
     NSMutableArray<NSString *> *orderedPlugins = [NSMutableArray array];
@@ -5057,11 +5193,9 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
         return;
     }
 
-    NSString *extension = path.pathExtension.lowercaseString;
-    BOOL isArchive = [FNVArchiveExtensions() containsObject:extension] ||
-                     [extension isEqualToString:@"gz"] || [extension isEqualToString:@"xz"] ||
-                     [extension isEqualToString:@"bz2"];
-    if (!isArchive) {
+    // Archives and ReShade .ini/.cfg presets install directly (see isInstallableDropURL:).
+    BOOL isInstallable = [self isInstallableDropURL:[NSURL fileURLWithPath:path]];
+    if (!isInstallable) {
         [self busyChanged:NO status:nil];
         [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path]]];
         NSAlert *alert = [[NSAlert alloc] init];
@@ -5196,6 +5330,218 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
     }
 }
 
+#pragma mark ReShade (per-profile presets, package routing)
+
+// Updates the active profile's preset and saves it straight away.
+- (void)setReShadePresetValue:(NSString *)stored {
+    self.reshadePreset = stored ?: @"";
+    self.reshadePresetKeyPresent = YES;
+    [self saveState];
+}
+
+// Archives (any supported extension) and ReShade .ini/.cfg presets are installable; other .ini/.cfg
+// files are refused. Covers the Install panel, drag-and-drop and nxm:// downloads.
+- (BOOL)isInstallableDropURL:(NSURL *)url {
+    NSString *ext = url.pathExtension.lowercaseString;
+    if ([FNVArchiveExtensions() containsObject:ext] || [ext isEqualToString:@"gz"] ||
+        [ext isEqualToString:@"xz"] || [ext isEqualToString:@"bz2"]) {
+        return YES;
+    }
+    if ([ext isEqualToString:@"ini"] || [ext isEqualToString:@"cfg"]) {
+        return [FNVReShade classifyFileAtURL:url] != FNVReShadePackageNone;
+    }
+    return NO;
+}
+
+// Rebuilds the preset popup from the game's presets folder and selects the active profile's preset.
+- (void)refreshReShadePopup {
+    NSPopUpButton *popup = self.reshadePopup;
+    if (!popup) return;
+    NSString *stored = self.reshadePreset ?: @"";
+
+    [popup removeAllItems];
+    NSMenuItem *offItem = [popup.menu addItemWithTitle:@"Off" action:NULL keyEquivalent:@""];
+    offItem.representedObject = @"";
+    for (NSURL *url in [FNVReShade availablePresetsForGameDir:self.gameDir]) {
+        NSMenuItem *item = [popup.menu addItemWithTitle:url.lastPathComponent action:NULL keyEquivalent:@""];
+        item.representedObject = url.lastPathComponent;
+    }
+
+    BOOL listed = NO;
+    for (NSMenuItem *item in popup.menu.itemArray) {
+        if ([item.representedObject isEqualToString:stored]) listed = YES;
+    }
+    if (!listed) {
+        // Keep a preset that is outside the presets folder or was deleted visible and selected.
+        NSString *title = [stored hasPrefix:@"/"]
+            ? [NSString stringWithFormat:@"%@ (outside presets)", stored.lastPathComponent]
+            : [NSString stringWithFormat:@"%@ (missing)", stored];
+        NSMenuItem *item = [popup.menu addItemWithTitle:title action:NULL keyEquivalent:@""];
+        item.representedObject = stored;
+    }
+    for (NSMenuItem *item in popup.menu.itemArray) {
+        if ([item.representedObject isEqualToString:stored]) {
+            [popup selectItem:item];
+            break;
+        }
+    }
+
+    popup.toolTip = [NSString stringWithFormat:@"ReShade preset for profile “%@”. Applied the next time the game launches.",
+                     self.activeProfile ?: kFNVDefaultProfileName];
+    self.reshadeHintLabel.stringValue = FNVReShade.isCompilerAvailable
+        ? @"Shift+F2 overlay · Shift+F10 toggle"
+        : @"ReShade compiler unavailable: presets are saved but not applied";
+}
+
+- (void)reshadePresetPopupChanged:(NSPopUpButton *)sender {
+    id value = sender.selectedItem.representedObject;
+    [self setReShadePresetValue:[value isKindOfClass:NSString.class] ? value : @""];
+}
+
+// Pull-down action for the ReShade… menu. Tags: 1 import, 2 shaders folder, 3 presets folder,
+// 4 refresh, 10/11/12 shader pack downloads (pack = tag - 9).
+- (void)reshadeActionsPopupAction:(id)sender {
+    NSInteger tag = [sender isKindOfClass:NSMenuItem.class]
+        ? ((NSMenuItem *)sender).tag
+        : self.reshadeActionsPopup.selectedItem.tag;
+    [self.reshadeActionsPopup selectItemAtIndex:0];
+    switch (tag) {
+        case 1: [self importReShadePackageClicked:sender]; break;
+        case 2: [self openReShadeFolder:FNVReShade.shadersDirectory]; break;
+        case 3: [self openReShadeFolder:[FNVReShade presetsDirectoryForGameDir:self.gameDir]]; break;
+        case 4: [self refreshReShadePopup]; break;
+        case 10:
+        case 11:
+        case 12: [self downloadReShadeShaderPack:(FNVReShadeShaderPack)(tag - 9)]; break;
+        default: break;
+    }
+}
+
+- (void)openReShadeFolder:(NSURL *)folder {
+    [NSFileManager.defaultManager createDirectoryAtURL:folder withIntermediateDirectories:YES
+                                            attributes:nil error:NULL];
+    [NSWorkspace.sharedWorkspace openURL:folder];
+}
+
+- (void)importReShadePackageClicked:(id)sender {
+    (void)sender;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = YES;
+    panel.title = @"Import ReShade Preset / Shader Pack";
+    panel.message = @"Choose a ReShade 3.0+ .ini preset, or a .zip, .7z or .rar with presets and a Shaders folder.";
+    NSMutableArray<UTType *> *types = [NSMutableArray array];
+    for (NSString *ext in @[@"ini", @"cfg", @"zip", @"7z", @"rar"]) {
+        UTType *type = [UTType typeWithFilenameExtension:ext];
+        if (type && ![types containsObject:type]) [types addObject:type];
+    }
+    if (types.count) panel.allowedContentTypes = types;
+    if ([panel runModal] != NSModalResponseOK) return;
+
+    for (NSURL *url in panel.URLs) {
+        FNVReShadePackageKind kind = [FNVReShade classifyFileAtURL:url];
+        if (kind == FNVReShadePackageNone) {
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.messageText = @"Not a ReShade package";
+            alert.informativeText = [NSString stringWithFormat:
+                @"%@ has no ReShade preset or shaders. Game mods are installed with + Install…",
+                url.lastPathComponent];
+            alert.alertStyle = NSAlertStyleWarning;
+            [alert addButtonWithTitle:@"OK"];
+            [alert runModal];
+            continue;
+        }
+        [self installReShadePackageAtURL:url kind:kind];
+    }
+    [self refreshReShadePopup];
+}
+
+// Installs a classified ReShade package, selects its preset for the active profile and reports it.
+- (BOOL)installReShadePackageAtURL:(NSURL *)url kind:(FNVReShadePackageKind)kind {
+    if (kind == FNVReShadePackageLegacyCfg) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Legacy ReShade preset not supported";
+        alert.informativeText = [NSString stringWithFormat:
+            @"%@ is a ReShade 1.x/2.x preset (Pipeline.cfg, SweetFX.cfg, GemFX.cfg, McFX.cfg or "
+            @"CustomFX.cfg). MacBeth requires ReShade 3.0+ (.ini) presets. Re-save the preset from "
+            @"ReShade 3.0+ and import the .ini instead.", url.lastPathComponent];
+        alert.alertStyle = NSAlertStyleWarning;
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return NO;
+    }
+
+    NSURL *presetURL = nil;
+    NSInteger shaderFiles = 0;
+    NSError *error = nil;
+    if (![FNVReShade installReShadePackageAtURL:url gameDir:self.gameDir installedPresetURL:&presetURL
+                                 installedFiles:&shaderFiles error:&error]) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = [NSString stringWithFormat:@"Could not install %@", url.lastPathComponent];
+        alert.informativeText = error.localizedDescription ?: @"Unknown error.";
+        alert.alertStyle = NSAlertStyleWarning;
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return NO;
+    }
+
+    NSString *profile = self.activeProfile ?: kFNVDefaultProfileName;
+    if (presetURL) [self setReShadePresetValue:presetURL.lastPathComponent];
+    [self refreshReShadePopup];
+
+    NSAlert *done = [[NSAlert alloc] init];
+    done.alertStyle = NSAlertStyleInformational;
+    if (presetURL) {
+        done.messageText = [NSString stringWithFormat:@"ReShade preset “%@” installed", presetURL.lastPathComponent];
+        done.informativeText = shaderFiles > 0
+            ? [NSString stringWithFormat:@"Selected for profile “%@”. %ld shader/texture files installed.",
+               profile, (long)shaderFiles]
+            : [NSString stringWithFormat:@"Selected for profile “%@”.", profile];
+    } else {
+        done.messageText = @"ReShade shaders installed";
+        done.informativeText = [NSString stringWithFormat:
+            @"%ld shader/texture files installed. Pick a preset from the ReShade popup.", (long)shaderFiles];
+    }
+    [done addButtonWithTitle:@"OK"];
+    [done runModal];
+    return YES;
+}
+
+// Downloads a shader pack with the popups disabled, then reports the result on the main queue.
+- (void)downloadReShadeShaderPack:(FNVReShadeShaderPack)pack {
+    NSPopUpButton *actions = self.reshadeActionsPopup;
+    actions.enabled = NO;
+    self.reshadePopup.enabled = NO;
+    actions.toolTip = [NSString stringWithFormat:@"Downloading %@…", [FNVReShade displayNameForShaderPack:pack]];
+
+    __weak FNVModManagerWindow *weakSelf = self;
+    [FNVReShade downloadShaderPack:pack completion:^(BOOL ok, NSInteger installedFiles, NSError *error) {
+        FNVModManagerWindow *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        strongSelf.reshadeActionsPopup.enabled = YES;
+        strongSelf.reshadePopup.enabled = YES;
+        strongSelf.reshadeActionsPopup.toolTip = @"Import presets and shader packs, open the ReShade folders, "
+                                                 @"or download a shader pack.";
+        [strongSelf refreshReShadePopup];
+
+        NSAlert *alert = [[NSAlert alloc] init];
+        if (ok) {
+            alert.messageText = [NSString stringWithFormat:@"%@ installed",
+                                 [FNVReShade displayNameForShaderPack:pack]];
+            alert.informativeText = [NSString stringWithFormat:
+                @"%ld shader/texture files written to the ReShade Shaders folder.", (long)installedFiles];
+            alert.alertStyle = NSAlertStyleInformational;
+        } else {
+            alert.messageText = @"The shader download did not complete";
+            alert.informativeText = error.localizedDescription ?: @"Unknown error.";
+            alert.alertStyle = NSAlertStyleWarning;
+        }
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+    }];
+}
+
 #pragma mark NSWindowDelegate & window-level archive drop
 
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
@@ -5212,9 +5558,7 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
                                                options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
     BOOL installed = NO;
     for (NSURL *url in urls) {
-        NSString *ext = url.pathExtension.lowercaseString;
-        if ([FNVArchiveExtensions() containsObject:ext] || [ext isEqualToString:@"gz"] ||
-            [ext isEqualToString:@"xz"] || [ext isEqualToString:@"bz2"]) {
+        if ([self isInstallableDropURL:url]) {
             installed = [self installArchiveAtURL:url] || installed;
         }
     }
@@ -5378,6 +5722,24 @@ NSString *const FNVModManagerNxmURLNotification = @"FNVModManagerNxmURLNotificat
     NSString *path = [base stringByAppendingPathComponent:
                          [NSString stringWithFormat:@"MacBeth/Mods/%@", gameDir ?: @"FalloutNV"]];
     return [NSURL fileURLWithPath:path isDirectory:YES];
+}
+
++ (NSString *)activeReShadePresetForGameDir:(NSString *)gameDir {
+    NSDictionary *json = FNVActiveModlistJSONForGameDir(gameDir, NULL);
+    return FNVResolvedReShadePreset(FNVStoredReShadeValue(json) ?: @"", gameDir);
+}
+
++ (void)setActiveReShadePreset:(NSString *)preset forGameDir:(NSString *)gameDir {
+    NSString *path = nil;
+    NSMutableDictionary *json = [FNVActiveModlistJSONForGameDir(gameDir, &path) mutableCopy];
+    json[@"reshadePreset"] = FNVStoredReShadePreset(preset, gameDir);
+    if (!FNVWriteModlistJSON(path, json)) {
+        fprintf(stderr, "[modmgr] could not write ReShade preset to %s\n", path.UTF8String);
+    }
+}
+
++ (BOOL)hasProfileReShadePresetKeyForGameDir:(NSString *)gameDir {
+    return FNVStoredReShadeValue(FNVActiveModlistJSONForGameDir(gameDir, NULL)) != nil;
 }
 
 + (void)presentFromWindow:(NSWindow *)parentWindow

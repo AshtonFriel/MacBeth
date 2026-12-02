@@ -6,6 +6,7 @@
 // /usr/bin/bsdtar, and nothing ever touches the network.
 
 #import <Foundation/Foundation.h>
+#include <string.h>
 
 #import "FNVFomodInstaller.h"
 #import "FNVModlistIO.h"
@@ -185,6 +186,44 @@ static void FNVTestExportImportRoundTrip(void) {
     badError = nil;
     FNVCheck([FNVModlistIO parseModlistData:[NSData data] outError:&badError] == nil &&
              badError != nil, @"empty data is rejected with an error");
+}
+
+#pragma mark - Test 1b: optional reshadePreset (backward-compatible v1)
+
+static void FNVTestReShadePresetField(void) {
+    FNVModlistDocument *doc = [[FNVModlistDocument alloc] init];
+    doc.format = @"macbeth-modlist";
+    doc.version = 1;
+    doc.gameDir = @"FalloutNV";
+    doc.profileName = @"Default";
+    doc.mods = @[];
+    doc.plugins = @[];
+    doc.manualPlugins = @[];
+    doc.reshadePreset = @"Cinematic.ini";
+
+    NSError *error = nil;
+    NSData *data = [FNVModlistIO exportModlistDocument:doc outError:&error];
+    FNVCheck(data.length > 0 && error == nil, @"export with reshadePreset succeeds");
+    id json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    FNVCheck([json[@"reshadePreset"] isEqualToString:@"Cinematic.ini"], @"reshadePreset exported when set");
+    FNVCheck([json[@"version"] integerValue] == 1, @"reshadePreset keeps schema version 1");
+
+    FNVModlistDocument *parsed = [FNVModlistIO parseModlistData:data outError:&error];
+    FNVCheck([parsed.reshadePreset isEqualToString:@"Cinematic.ini"], @"reshadePreset round-trips");
+
+    doc.reshadePreset = @"";
+    data = [FNVModlistIO exportModlistDocument:doc outError:&error];
+    json = data.length ? [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL] : nil;
+    FNVCheck(json != nil && json[@"reshadePreset"] == nil, @"empty reshadePreset is omitted from JSON");
+
+    NSData *legacy = [NSData dataWithBytes:"{\"format\":\"macbeth-modlist\",\"version\":1,"
+                                           "\"mods\":[],\"plugins\":[],\"manualPlugins\":[]}"
+                                    length:strlen("{\"format\":\"macbeth-modlist\",\"version\":1,"
+                                                  "\"mods\":[],\"plugins\":[],\"manualPlugins\":[]}")];
+    parsed = [FNVModlistIO parseModlistData:legacy outError:&error];
+    FNVCheck(parsed != nil && error == nil, @"v1 JSON without reshadePreset parses");
+    FNVCheck(parsed != nil && [parsed.reshadePreset isEqualToString:@""],
+             @"v1 JSON without reshadePreset yields @\"\"");
 }
 
 #pragma mark - Test 2: streaming SHA-256 and local archive lookup
@@ -794,6 +833,7 @@ int main(int argc, const char *argv[]) {
         printf("# work root: %s\n", gWorkRoot.UTF8String);
 
         FNVTestExportImportRoundTrip();
+        FNVTestReShadePresetField();
         FNVTestSHA256AndLocate();
         FNVTestFomodReplay();
         FNVTestNexusCollection();

@@ -226,6 +226,206 @@ static NSError *rs_pack_error(NSInteger code, NSString *message) {
                             userInfo:@{ NSLocalizedDescriptionKey: message ?: @"Unknown error" }];
 }
 
+// Runs /usr/bin/bsdtar with the given arguments. stdout is returned in outOutput when non-NULL.
+static BOOL rs_run_bsdtar(NSArray<NSString *> *arguments, NSData **outOutput, NSError **outError) {
+    @try {
+        NSTask *task = [NSTask new];
+        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/bsdtar"];
+        task.arguments = arguments;
+        NSPipe *outPipe = [NSPipe pipe];
+        NSPipe *errPipe = [NSPipe pipe];
+        task.standardOutput = outPipe;
+        task.standardError = errPipe;
+        NSError *launchError = nil;
+        if (![task launchAndReturnError:&launchError]) {
+            if (outError) *outError = launchError;
+            return NO;
+        }
+        NSData *outData = [[outPipe fileHandleForReading] readDataToEndOfFile];
+        NSData *errData = [[errPipe fileHandleForReading] readDataToEndOfFile];
+        [task waitUntilExit];
+        if (task.terminationStatus != 0) {
+            NSString *message = errData.length > 0 ? [[NSString alloc] initWithData:errData
+                                                                           encoding:NSUTF8StringEncoding] : nil;
+            if (outError) *outError = rs_pack_error(EIO, message.length ? message : @"bsdtar could not read the archive");
+            return NO;
+        }
+        if (outOutput) *outOutput = outData;
+        return YES;
+    } @catch (NSException *exception) {
+        if (outError) *outError = rs_pack_error(EIO, exception.reason);
+        return NO;
+    }
+}
+
+static BOOL rs_extract_archive(NSURL *archiveURL, NSURL *destination, NSError **outError) {
+    return rs_run_bsdtar(@[ @"-xf", archiveURL.path, @"-C", destination.path ], NULL, outError);
+}
+
+// Entry paths listed by bsdtar -tf (directories carry a trailing slash). nil on failure.
+static NSArray<NSString *> *rs_list_archive(NSURL *archiveURL, NSError **outError) {
+    NSData *output = nil;
+    if (!rs_run_bsdtar(@[ @"-tf", archiveURL.path ], &output, outError)) return nil;
+    NSString *text = [[NSString alloc] initWithData:output ?: NSData.data encoding:NSUTF8StringEncoding];
+    if (!text) text = [[NSString alloc] initWithData:output ?: NSData.data encoding:NSISOLatin1StringEncoding];
+    NSMutableArray<NSString *> *entries = [NSMutableArray array];
+    for (NSString *line in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        if (line.length > 0) [entries addObject:line];
+    }
+    return entries;
+}
+
+// GitHub zips nest everything under <repo>-<ref>/; flatten one level.
+static NSURL *rs_content_root(NSURL *tmpDir) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSURL *> *top = [fm contentsOfDirectoryAtURL:tmpDir includingPropertiesForKeys:@[ NSURLIsDirectoryKey ]
+                                                 options:0 error:NULL];
+    if (top.count == 1) {
+        NSNumber *isDir = nil;
+        [top[0] getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:NULL];
+        if (isDir.boolValue) return top[0];
+    }
+    return tmpDir;
+}
+
+// Merges Shaders/, Textures/ and flat .fx/.fxh files found under root into the ReShade
+// directories. Returns the number of files written; *outHadContent reports whether the tree had
+// any shader/texture payload at all.
+static NSInteger rs_install_shader_content(NSURL *root, BOOL *outHadContent, NSError **outError) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSURL *> *shaderDirs = [NSMutableArray array];
+    NSMutableArray<NSURL *> *textureDirs = [NSMutableArray array];
+    NSMutableArray<NSURL *> *flatFx = [NSMutableArray array];
+    NSDirectoryEnumerator<NSURL *> *enumerator =
+        [fm enumeratorAtURL:root includingPropertiesForKeys:@[ NSURLIsDirectoryKey ]
+                      options:0 errorHandler:nil];
+    for (NSURL *entry in enumerator) {
+        NSNumber *isDir = nil;
+        [entry getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:NULL];
+        NSString *name = entry.lastPathComponent;
+        if (isDir.boolValue) {
+            if ([name caseInsensitiveCompare:@"Shaders"] == NSOrderedSame) {
+                [shaderDirs addObject:entry];
+                [enumerator skipDescendants];
+            } else if ([name caseInsensitiveCompare:@"Textures"] == NSOrderedSame) {
+                [textureDirs addObject:entry];
+                [enumerator skipDescendants];
+            }
+        } else if ([entry.pathExtension caseInsensitiveCompare:@"fx"] == NSOrderedSame ||
+                   [entry.pathExtension caseInsensitiveCompare:@"fxh"] == NSOrderedSame) {
+            [flatFx addObject:entry];
+        }
+    }
+
+    NSError *error = nil;
+    NSInteger installed = 0;
+    for (NSURL *dir in shaderDirs) installed += rs_merge_tree(dir, FNVReShade.shadersDirectory, &error);
+    for (NSURL *dir in textureDirs) installed += rs_merge_tree(dir, FNVReShade.texturesDirectory, &error);
+    // Flat layouts (no Shaders/ folder): keep .fx/.fxh at their relative path.
+    if (shaderDirs.count == 0) {
+        for (NSURL *file in flatFx) {
+            NSString *relative = [[file path] substringFromIndex:[[root path] length]];
+            NSURL *target = [NSURL fileURLWithPath:[FNVReShade.shadersDirectory.path stringByAppendingPathComponent:relative]];
+            [fm createDirectoryAtURL:target.URLByDeletingLastPathComponent withIntermediateDirectories:YES
+                          attributes:nil error:NULL];
+            if ([fm fileExistsAtPath:target.path] && [fm contentsEqualAtPath:file.path andPath:target.path]) continue;
+            if ([fm fileExistsAtPath:target.path]) [fm removeItemAtURL:target error:NULL];
+            if ([fm copyItemAtURL:file toURL:target error:&error]) installed++;
+        }
+    }
+    if (outHadContent) *outHadContent = shaderDirs.count > 0 || textureDirs.count > 0 || flatFx.count > 0;
+    if (outError) *outError = error;
+    return installed;
+}
+
+// Copies src over dst (replacing any existing file).
+static BOOL rs_replace_copy(NSURL *src, NSURL *dst, NSError **outError) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([fm fileExistsAtPath:dst.path] && ![fm removeItemAtURL:dst error:outError]) return NO;
+    return [fm copyItemAtURL:src toURL:dst error:outError];
+}
+
+static NSString *rs_read_text_file(NSURL *url) {
+    NSData *data = [NSData dataWithContentsOfURL:url options:0 error:NULL];
+    if (!data) return nil;
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
+    if (!text) text = [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    return text;
+}
+
+// ReShade 3.0+ preset markers (case-insensitive): key names or a [*.fx] style section header.
+static BOOL rs_text_has_reshade_markers(NSString *text) {
+    if (text.length == 0) return NO;
+    for (NSString *marker in @[ @"Techniques=", @"TechniqueSorting=", @"PreprocessorDefinitions=" ]) {
+        if ([text rangeOfString:marker options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    }
+    for (NSString *rawLine in [text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]) {
+        NSString *line = [[rawLine stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet] lowercaseString];
+        if ([line hasPrefix:@"["] && [line hasSuffix:@".fx]"]) return YES;
+    }
+    return NO;
+}
+
+static BOOL rs_is_legacy_cfg_name(NSString *fileName) {
+    static NSSet<NSString *> *names;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        names = [NSSet setWithArray:@[ @"pipeline.cfg", @"sweetfx.cfg", @"gemfx.cfg", @"mcfx.cfg", @"customfx.cfg" ]];
+    });
+    return [names containsObject:fileName.lowercaseString];
+}
+
+static BOOL rs_is_archive_name(NSString *fileName) {
+    NSString *lower = fileName.lowercaseString;
+    for (NSString *suffix in @[ @".zip", @".7z", @".rar", @".tar", @".tgz", @".tar.gz", @".tar.xz", @".tar.bz2" ]) {
+        if ([lower hasSuffix:suffix]) return YES;
+    }
+    return NO;
+}
+
+// Classifies a list of archive entries (see FNVReShadePackageKind for the rules).
+static FNVReShadePackageKind rs_classify_archive_entries(NSArray<NSString *> *entries) {
+    static NSSet<NSString *> *modExtensions;
+    static NSSet<NSString *> *modDirectories;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        modExtensions = [NSSet setWithArray:@[ @"esp", @"esm", @"esl", @"bsa", @"nif", @"kf", @"hkx", @"lip",
+                                               @"mp3", @"wav", @"ogg", @"xwm", @"pex", @"psc", @"swf" ]];
+        // "data" marks a loose Data/ tree (game assets): a Data/shaders/ folder is a game mod, not ReShade.
+        modDirectories = [NSSet setWithArray:@[ @"data", @"meshes", @"sound", @"music", @"menus", @"interface",
+                                                @"scripts", @"lodsettings", @"fomod" ]];
+    });
+
+    BOOL hasIni = NO, hasFx = NO, hasShaders = NO, hasLegacy = NO;
+    for (NSString *entry in entries) {
+        NSArray<NSString *> *parts = [entry.lowercaseString componentsSeparatedByString:@"/"];
+        NSUInteger count = parts.count;
+        for (NSUInteger i = 0; i < count; i++) {
+            NSString *part = parts[i];
+            if (part.length == 0) continue;
+            if (i + 1 < count) {
+                // Directory component.
+                if ([modDirectories containsObject:part]) return FNVReShadePackageNone;
+                if ([part isEqualToString:@"shaders"]) hasShaders = YES;
+                continue;
+            }
+            // Leaf file.
+            NSString *ext = part.pathExtension;
+            if ([modExtensions containsObject:ext] || [part isEqualToString:@"moduleconfig.xml"]) {
+                return FNVReShadePackageNone;
+            }
+            if ([ext isEqualToString:@"ini"]) hasIni = YES;
+            if ([ext isEqualToString:@"fx"] || [ext isEqualToString:@"fxh"]) hasFx = YES;
+            if (rs_is_legacy_cfg_name(part)) hasLegacy = YES;
+        }
+    }
+
+    if (hasLegacy && !hasIni && !hasFx) return FNVReShadePackageLegacyCfg;
+    if (hasIni || hasFx || hasShaders) return FNVReShadePackageArchive;
+    return FNVReShadePackageNone;
+}
+
+
 @implementation FNVReShade
 
 + (NSURL *)rootDirectory {
@@ -307,6 +507,130 @@ static NSError *rs_pack_error(NSInteger code, NSString *message) {
     }
 }
 
++ (FNVReShadePackageKind)classifyFileAtURL:(NSURL *)url {
+    if (!url.isFileURL) return FNVReShadePackageNone;
+    NSString *fileName = url.lastPathComponent;
+    if ([fileName.pathExtension caseInsensitiveCompare:@"ini"] == NSOrderedSame) {
+        return rs_text_has_reshade_markers(rs_read_text_file(url)) ? FNVReShadePackageIniPreset
+                                                                   : FNVReShadePackageNone;
+    }
+    if ([fileName.pathExtension caseInsensitiveCompare:@"cfg"] == NSOrderedSame) {
+        return rs_is_legacy_cfg_name(fileName) ? FNVReShadePackageLegacyCfg : FNVReShadePackageNone;
+    }
+    if (rs_is_archive_name(fileName)) {
+        NSArray<NSString *> *entries = rs_list_archive(url, NULL);
+        if (!entries) return FNVReShadePackageNone;
+        return rs_classify_archive_entries(entries);
+    }
+    return FNVReShadePackageNone;
+}
+
++ (BOOL)installReShadePackageAtURL:(NSURL *)url
+                          gameDir:(NSString *)gameDir
+               installedPresetURL:(NSURL * _Nullable * _Nullable)outPresetURL
+                   installedFiles:(NSInteger * _Nullable)outShaderFiles
+                            error:(NSError * _Nullable * _Nullable)outError {
+    if (outPresetURL) *outPresetURL = nil;
+    if (outShaderFiles) *outShaderFiles = 0;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (!url || ![fm fileExistsAtPath:url.path]) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOENT
+                                        userInfo:@{ NSLocalizedDescriptionKey: @"ReShade package not found",
+                                                    NSFilePathErrorKey: url.path ?: @"" }];
+        }
+        return NO;
+    }
+
+    FNVReShadePackageKind kind = [self classifyFileAtURL:url];
+    NSURL *presetsDir = [self presetsDirectoryForGameDir:gameDir];
+
+    if (kind == FNVReShadePackageIniPreset) {
+        if (![fm createDirectoryAtURL:presetsDir withIntermediateDirectories:YES attributes:nil error:outError]) {
+            return NO;
+        }
+        NSURL *target = [presetsDir URLByAppendingPathComponent:url.lastPathComponent];
+        if (!rs_replace_copy(url, target, outError)) return NO;
+        if (outPresetURL) *outPresetURL = target;
+        return YES;
+    }
+    if (kind != FNVReShadePackageArchive) {
+        if (outError) {
+            *outError = rs_pack_error(ENOTSUP, kind == FNVReShadePackageLegacyCfg
+                ? @"Legacy ReShade 1.x/2.x (.cfg) presets are not supported; MacBeth requires ReShade 3.0+ (.ini) presets."
+                : @"The file is not a ReShade preset or shader pack.");
+        }
+        return NO;
+    }
+
+    NSURL *tmpDir = [fm.temporaryDirectory
+        URLByAppendingPathComponent:[NSString stringWithFormat:@"fnv-reshade-package-%@", NSUUID.UUID.UUIDString]
+                        isDirectory:YES];
+    if (![fm createDirectoryAtURL:tmpDir withIntermediateDirectories:YES attributes:nil error:outError]) {
+        return NO;
+    }
+
+    NSError *error = nil;
+    NSInteger presetCount = 0;
+    NSInteger shaderFiles = 0;
+    NSURL *mainPreset = nil;
+    BOOL ok = rs_extract_archive(url, tmpDir, &error);
+    if (ok) {
+        NSURL *root = rs_content_root(tmpDir);
+
+        // Every .ini in the archive; prefer the ones carrying ReShade markers.
+        NSMutableArray<NSURL *> *inis = [NSMutableArray array];
+        NSDirectoryEnumerator<NSURL *> *enumerator =
+            [fm enumeratorAtURL:root includingPropertiesForKeys:nil
+                        options:NSDirectoryEnumerationSkipsHiddenFiles errorHandler:nil];
+        for (NSURL *entry in enumerator) {
+            if ([entry.pathExtension caseInsensitiveCompare:@"ini"] == NSOrderedSame) [inis addObject:entry];
+        }
+        NSMutableArray<NSURL *> *presets = [NSMutableArray array];
+        for (NSURL *ini in inis) {
+            if (rs_text_has_reshade_markers(rs_read_text_file(ini))) [presets addObject:ini];
+        }
+        if (presets.count == 0) [presets addObjectsFromArray:inis];
+        [presets sortUsingComparator:^NSComparisonResult(NSURL *a, NSURL *b) {
+            return [a.lastPathComponent caseInsensitiveCompare:b.lastPathComponent];
+        }];
+
+        if (presets.count > 0) {
+            if (![fm createDirectoryAtURL:presetsDir withIntermediateDirectories:YES attributes:nil error:&error]) {
+                ok = NO;
+            }
+        }
+        for (NSURL *preset in presets) {
+            if (!ok) break;
+            NSURL *target = [presetsDir URLByAppendingPathComponent:preset.lastPathComponent];
+            if (!rs_replace_copy(preset, target, &error)) {
+                ok = NO;
+                break;
+            }
+            if (!mainPreset) mainPreset = target;
+            presetCount++;
+        }
+
+        BOOL hadContent = NO;
+        NSError *shaderError = nil;
+        shaderFiles = rs_install_shader_content(root, &hadContent, &shaderError);
+        if (shaderError && shaderFiles == 0 && presetCount == 0) error = shaderError;
+        if (ok && presetCount == 0 && shaderFiles == 0 && !hadContent) {
+            error = rs_pack_error(ENODATA, @"The archive contains no ReShade presets or shaders");
+            ok = NO;
+        }
+    }
+    [fm removeItemAtURL:tmpDir error:NULL];
+
+    if (!ok) {
+        if (outError) *outError = error;
+        return NO;
+    }
+    if (outPresetURL) *outPresetURL = mainPreset;
+    if (outShaderFiles) *outShaderFiles = shaderFiles;
+    return YES;
+}
+
 + (BOOL)installShaderArchiveAtURL:(NSURL *)archiveURL
                    installedFiles:(NSInteger *)outCount
                             error:(NSError **)outError {
@@ -328,91 +652,17 @@ static NSError *rs_pack_error(NSInteger code, NSString *message) {
         return NO;
     }
 
-    __block BOOL ok = YES;
-    __block NSInteger installed = 0;
-    @try {
-        NSTask *task = [NSTask new];
-        task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/bsdtar"];
-        task.arguments = @[ @"-xf", archiveURL.path, @"-C", tmpDir.path ];
-        task.standardOutput = [NSPipe pipe];
-        task.standardError = [NSPipe pipe];
-        NSError *error = nil;
-        if (![task launchAndReturnError:&error]) {
-            if (outError) *outError = error;
-            ok = NO;
-        } else {
-            [task waitUntilExit];
-            if (task.terminationStatus != 0) {
-                NSData *errData = [[task.standardError fileHandleForReading] readDataToEndOfFile];
-                NSString *message = errData.length > 0 ? [[NSString alloc] initWithData:errData
-                                                                            encoding:NSUTF8StringEncoding]
-                                                      : @"bsdtar could not extract the archive";
-                if (outError) *outError = rs_pack_error(EIO, message);
-                ok = NO;
-            }
-        }
-    } @catch (NSException *exception) {
-        if (outError) *outError = rs_pack_error(EIO, exception.reason);
-        ok = NO;
-    }
-    if (!ok) {
+    NSError *error = nil;
+    if (!rs_extract_archive(archiveURL, tmpDir, &error)) {
         [fm removeItemAtURL:tmpDir error:NULL];
+        if (outError) *outError = error;
         return NO;
     }
 
-    // GitHub zips nest everything under <repo>-<ref>/; flatten one level.
-    NSURL *root = tmpDir;
-    NSArray<NSURL *> *top = [fm contentsOfDirectoryAtURL:tmpDir includingPropertiesForKeys:@[ NSURLIsDirectoryKey ]
-                                                 options:0 error:NULL];
-    if (top.count == 1) {
-        NSNumber *isDir = nil;
-        [top[0] getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:NULL];
-        if (isDir.boolValue) root = top[0];
-    }
-
-    // Collect candidate shader/texture directories at any depth (case-insensitive).
-    NSMutableArray<NSURL *> *shaderDirs = [NSMutableArray array];
-    NSMutableArray<NSURL *> *textureDirs = [NSMutableArray array];
-    NSMutableArray<NSURL *> *flatFx = [NSMutableArray array];
-    NSDirectoryEnumerator<NSURL *> *enumerator =
-        [fm enumeratorAtURL:root includingPropertiesForKeys:@[ NSURLIsDirectoryKey ]
-                      options:0 errorHandler:nil];
-    for (NSURL *entry in enumerator) {
-        NSNumber *isDir = nil;
-        [entry getResourceValue:&isDir forKey:NSURLIsDirectoryKey error:NULL];
-        NSString *name = entry.lastPathComponent;
-        if (isDir.boolValue) {
-            if ([name caseInsensitiveCompare:@"Shaders"] == NSOrderedSame) {
-                [shaderDirs addObject:entry];
-                [enumerator skipDescendants];
-            } else if ([name caseInsensitiveCompare:@"Textures"] == NSOrderedSame) {
-                [textureDirs addObject:entry];
-                [enumerator skipDescendants];
-            }
-        } else if ([entry.pathExtension caseInsensitiveCompare:@"fx"] == NSOrderedSame ||
-                   [entry.pathExtension caseInsensitiveCompare:@"fxh"] == NSOrderedSame) {
-            [flatFx addObject:entry];
-        }
-    }
-
-    NSError *error = nil;
-    for (NSURL *dir in shaderDirs) installed += rs_merge_tree(dir, FNVReShade.shadersDirectory, &error);
-    for (NSURL *dir in textureDirs) installed += rs_merge_tree(dir, FNVReShade.texturesDirectory, &error);
-    // Flat layouts (no Shaders/ folder): keep .fx/.fxh at their relative path.
-    if (shaderDirs.count == 0) {
-        for (NSURL *file in flatFx) {
-            NSString *relative = [[file path] substringFromIndex:[[root path] length]];
-            NSURL *target = [NSURL fileURLWithPath:[FNVReShade.shadersDirectory.path stringByAppendingPathComponent:relative]];
-            [fm createDirectoryAtURL:target.URLByDeletingLastPathComponent withIntermediateDirectories:YES
-                          attributes:nil error:NULL];
-            if ([fm fileExistsAtPath:target.path] && [fm contentsEqualAtPath:file.path andPath:target.path]) continue;
-            if ([fm fileExistsAtPath:target.path]) [fm removeItemAtURL:target error:NULL];
-            if ([fm copyItemAtURL:file toURL:target error:&error]) installed++;
-        }
-    }
-
+    BOOL hadContent = NO;
+    NSInteger installed = rs_install_shader_content(rs_content_root(tmpDir), &hadContent, &error);
     [fm removeItemAtURL:tmpDir error:NULL];
-    if (shaderDirs.count == 0 && textureDirs.count == 0 && flatFx.count == 0 && !error) {
+    if (!hadContent && !error) {
         error = rs_pack_error(ENODATA, @"The archive contains no Shaders or Textures");
     }
     if (error && installed == 0) {

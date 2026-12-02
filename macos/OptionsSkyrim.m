@@ -2,7 +2,6 @@
 #import "FNVLSFG.h"
 #import "FNVModManager.h"
 #import "FNVReShade.h"
-#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #ifndef FNV_PROBE
 
@@ -420,7 +419,6 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
 @property (nonatomic, strong) NSPopUpButton *upscalerPopup;
 @property (nonatomic, strong) NSPopUpButton *sharpnessPopup;
 @property (nonatomic, strong) NSPopUpButton *reshadePopup;
-@property (nonatomic, strong) NSPopUpButton *reshadeActionPopup;
 @property (nonatomic, strong) NSPopUpButton *aaPopup;
 @property (nonatomic, strong) NSPopUpButton *displayPopup;
 @property (nonatomic, strong) NSPopUpButton *fpsPopup;
@@ -837,6 +835,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
                              gameDir:GAME_DIR
                             gameRoot:[FNVModManager defaultGameRootForGameDir:GAME_DIR]
                              userDir:[FNVModManager defaultUserDirForGameDir:GAME_DIR]];
+    [self populateReShadePresets];
 }
 
 - (void)exploreGameDataClicked:(id)sender {
@@ -887,8 +886,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     // Native ReShade preset selection (empty string == Off).
     id reshadePick = self.reshadePopup.selectedItem.representedObject;
     NSString *reshadePreset = [reshadePick isKindOfClass:[NSString class]] ? reshadePick : @"";
-    [NSUserDefaults.standardUserDefaults setObject:(reshadePreset ?: @"") forKey:[self reShadePresetPrefKey]];
-    [NSUserDefaults.standardUserDefaults synchronize];
+    [FNVModManager setActiveReShadePreset:reshadePreset forGameDir:GAME_DIR];
 
     // Re-apply env overrides if caller explicitly passed them
     SkyrimOptions launchOpts = loadSkyrimOptions(self.nativeW);
@@ -966,7 +964,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
 }
 
 // ---------------------------------------------------------------------------------------------
-// Native ReShade (Stage R1C): preset selector + folder / import controls.
+// Native ReShade: profile-synced preset selector; imports and downloads live in the Mod Manager.
 // ---------------------------------------------------------------------------------------------
 - (NSString *)reShadePresetPrefKey {
     return [GAME_PREF_PREFIX stringByAppendingString:@"ReShadePreset"];
@@ -974,116 +972,35 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
 
 - (void)populateReShadePresets {
     if (!self.reshadePopup) return;
-    NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:[self reShadePresetPrefKey]];
+    // Profile-synced selection; the legacy NSUserDefaults key is only read until the profile has one.
+    NSString *saved = nil;
+    if ([FNVModManager hasProfileReShadePresetKeyForGameDir:GAME_DIR]) {
+        saved = [FNVModManager activeReShadePresetForGameDir:GAME_DIR];
+    } else {
+        saved = [NSUserDefaults.standardUserDefaults stringForKey:[self reShadePresetPrefKey]];
+    }
 
     [self.reshadePopup removeAllItems];
     [self.reshadePopup addItemWithTitle:@"Off"];
     self.reshadePopup.lastItem.representedObject = @"";
     self.reshadePopup.lastItem.toolTip =
-        @"Off: no ReShade preset is applied. Pick a preset from this list, or import one with the Files menu.";
+        @"Off: no ReShade preset is applied. Use Manage… to import presets or download shader packs.";
 
     NSInteger match = 0;
     NSString *savedName = saved.length > 0 ? saved.lastPathComponent : nil;
     for (NSURL *preset in [FNVReShade availablePresetsForGameDir:GAME_DIR]) {
-        NSString *title = preset.lastPathComponent.stringByDeletingPathExtension;
-        [self.reshadePopup addItemWithTitle:(title.length > 0 ? title : preset.lastPathComponent)];
-        self.reshadePopup.lastItem.representedObject = preset.path;
-        if (saved.length > 0 &&
-            ([preset.path isEqualToString:saved] ||
-             (savedName && [preset.lastPathComponent caseInsensitiveCompare:savedName] == NSOrderedSame))) {
+        NSString *file = preset.lastPathComponent;
+        NSString *title = file.stringByDeletingPathExtension;
+        [self.reshadePopup addItemWithTitle:(title.length > 0 ? title : file)];
+        // Portable bare filename, matching FNVModManager's convention.
+        self.reshadePopup.lastItem.representedObject = file;
+        if (savedName &&
+            ([preset.path caseInsensitiveCompare:saved] == NSOrderedSame ||
+             [file caseInsensitiveCompare:savedName] == NSOrderedSame)) {
             match = self.reshadePopup.numberOfItems - 1;
         }
     }
     [self.reshadePopup selectItemAtIndex:match];
-}
-
-- (void)reshadeActionChanged:(id)sender {
-    // pullsDown menus deliver NSMenuItem on 10.x and the NSPopUpButton itself on newer AppKit.
-    NSInteger tag = 0;
-    if ([sender isKindOfClass:[NSMenuItem class]]) {
-        tag = ((NSMenuItem *)sender).tag;
-    } else if ([sender isKindOfClass:[NSPopUpButton class]]) {
-        NSPopUpButton *popup = (NSPopUpButton *)sender;
-        tag = popup.selectedItem.tag;
-        if (tag == 0) tag = popup.lastItem.tag;
-    }
-    NSFileManager *fm = NSFileManager.defaultManager;
-
-    if (tag == 1) {
-        NSOpenPanel *panel = [NSOpenPanel openPanel];
-        panel.title = @"Import a ReShade preset (.ini)";
-        panel.canChooseFiles = YES;
-        panel.canChooseDirectories = NO;
-        panel.allowsMultipleSelection = NO;
-        UTType *iniType = [UTType typeWithFilenameExtension:@"ini"];
-        if (iniType) panel.allowedContentTypes = @[iniType];
-        if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
-
-        NSURL *presetDir = [FNVReShade presetsDirectoryForGameDir:GAME_DIR];
-        [fm createDirectoryAtURL:presetDir withIntermediateDirectories:YES attributes:nil error:NULL];
-        NSURL *dst = [presetDir URLByAppendingPathComponent:panel.URL.lastPathComponent];
-        [fm removeItemAtURL:dst error:NULL];
-        NSError *copyErr = nil;
-        if (![fm copyItemAtURL:panel.URL toURL:dst error:&copyErr]) {
-            fprintf(stderr, "[reshade] preset import failed: %s\n",
-                    copyErr.localizedDescription.UTF8String ?: "unknown error");
-            return;
-        }
-        fprintf(stderr, "[reshade] imported preset %s\n", dst.fileSystemRepresentation);
-        [self populateReShadePresets];
-        NSString *dstPath = dst.path;
-        for (NSMenuItem *item in self.reshadePopup.itemArray) {
-            if ([item.representedObject isKindOfClass:[NSString class]] &&
-                [item.representedObject isEqualToString:dstPath]) {
-                [self.reshadePopup selectItem:item];
-                break;
-            }
-        }
-        return;
-    }
-    if (tag == 2 || tag == 3) {
-        NSURL *dir = (tag == 2) ? [FNVReShade shadersDirectory] : [FNVReShade presetsDirectoryForGameDir:GAME_DIR];
-        [fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:NULL];
-        [NSWorkspace.sharedWorkspace openURL:dir];
-        return;
-    }
-    if (tag == 4) {
-        [self populateReShadePresets];
-        return;
-    }
-    if (tag == 10 || tag == 11 || tag == 12) {
-        FNVReShadeShaderPack pack = (tag == 10) ? FNVReShadeShaderPackStandard
-                                  : (tag == 11) ? FNVReShadeShaderPackSweetFX
-                                                : FNVReShadeShaderPackQUINT;
-        NSString *packName = [FNVReShade displayNameForShaderPack:pack];
-        self.reshadeActionPopup.enabled = NO;
-        __weak typeof(self) weakSelf = self;
-        [FNVReShade downloadShaderPack:pack completion:^(BOOL ok, NSInteger installedFiles, NSError *error) {
-            typeof(self) strongSelf = weakSelf;
-            if (!strongSelf) return;
-            strongSelf.reshadeActionPopup.enabled = YES;
-            NSAlert *alert = [NSAlert new];
-            if (ok) {
-                alert.alertStyle = NSAlertStyleInformational;
-                alert.messageText = [NSString stringWithFormat:@"%@ installed", packName];
-                alert.informativeText = installedFiles > 0
-                    ? [NSString stringWithFormat:@"Installed %ld shader/texture file(s). Press Shift+F2 (or Home) in-game to enable and configure effects.", (long)installedFiles]
-                    : @"All files from this pack are already up to date.";
-            } else {
-                alert.alertStyle = NSAlertStyleWarning;
-                alert.messageText = [NSString stringWithFormat:@"Failed to install %@", packName];
-                alert.informativeText = error.localizedDescription ?: @"Download or extraction failed.";
-            }
-            [alert addButtonWithTitle:@"OK"];
-            if (strongSelf.optionsWindow) {
-                [alert beginSheetModalForWindow:strongSelf.optionsWindow completionHandler:nil];
-            } else {
-                [alert runModal];
-            }
-            [strongSelf populateReShadePresets];
-        }];
-        return;
-    }
 }
 
 - (NSWindow *)presentWindowWithDelegate:(id<NSWindowDelegate>)delegate
@@ -1189,27 +1106,17 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     if (![self.sharpnessPopup selectItemWithTag:opts.sharpness]) [self.sharpnessPopup selectItemWithTag:0];
     self.sharpnessPopup.toolTip = @"FidelityFX Contrast Adaptive Sharpening (CAS). Restores fine detail after upscaling or at native resolution without ringing.";
 
-    // Native ReShade (Stage R1C): preset selector plus folder / import controls.
+    // Native ReShade: profile-synced preset selector; Manage… opens the Mod Manager.
     mkLabel(@"ReShade:", 364 + fpsH);
-    self.reshadePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 362 + fpsH, 186, 26) pullsDown:NO];
+    self.reshadePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 362 + fpsH, 168, 26) pullsDown:NO];
     [cv addSubview:self.reshadePopup];
     self.reshadePopup.toolTip = [FNVReShade isCompilerAvailable]
-        ? @"Native Metal ReShade shaders. Press Shift+F2 (or Home) in-game for the overlay, Shift+F10 to toggle effects."
+        ? @"Native Metal ReShade preset, saved to the active profile. Manage… (or Mods…) imports presets and downloads shader packs. Press Shift+F2 (or Home) in-game for the overlay, Shift+F10 to toggle effects."
         : @"libmacbeth_reshade.dylib not found. Build or bundle it to enable native ReShade.";
-    self.reshadeActionPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(388, 362 + fpsH, 68, 26) pullsDown:YES];
-    self.reshadeActionPopup.menu.autoenablesItems = NO;
-    [cv addSubview:self.reshadeActionPopup];
-    [self.reshadeActionPopup addItemWithTitle:@"Files"];
-    [self.reshadeActionPopup addItemWithTitle:@"Import Preset (.ini)…"]; self.reshadeActionPopup.lastItem.tag = 1;
-    [self.reshadeActionPopup addItemWithTitle:@"Open Shaders Folder"]; self.reshadeActionPopup.lastItem.tag = 2;
-    [self.reshadeActionPopup addItemWithTitle:@"Open Presets Folder"]; self.reshadeActionPopup.lastItem.tag = 3;
-    [self.reshadeActionPopup addItemWithTitle:@"Refresh Presets"]; self.reshadeActionPopup.lastItem.tag = 4;
-    [self.reshadeActionPopup.menu addItem:[NSMenuItem separatorItem]];
-    [self.reshadeActionPopup addItemWithTitle:@"Download Standard Shaders (crosire)…"]; self.reshadeActionPopup.lastItem.tag = 10;
-    [self.reshadeActionPopup addItemWithTitle:@"Download SweetFX Shaders…"]; self.reshadeActionPopup.lastItem.tag = 11;
-    [self.reshadeActionPopup addItemWithTitle:@"Download qUINT Shaders…"]; self.reshadeActionPopup.lastItem.tag = 12;
-    self.reshadeActionPopup.target = self;
-    self.reshadeActionPopup.action = @selector(reshadeActionChanged:);
+    NSButton *manageBtn = [NSButton buttonWithTitle:@"Manage…" target:self action:@selector(modsClicked:)];
+    manageBtn.frame = NSMakeRect(370, 362 + fpsH, 86, 26);
+    manageBtn.toolTip = @"Open the Mod Manager to import ReShade presets and download shader packs.";
+    [cv addSubview:manageBtn];
     [self populateReShadePresets];
 
     mkLabel(@"Anti-Aliasing:", 333 + fpsH);

@@ -39,6 +39,9 @@
 @property (nonatomic, copy) NSArray<FNVModlistEntry *> *mods;  // priority order, lowest first
 @property (nonatomic, copy) NSArray<NSString *> *plugins;     // enabled plugins, load order
 @property (nonatomic, copy) NSArray<NSString *> *manualPlugins;
+// Optional ReShade preset (bare .ini file name, full path when outside the preset folder, or @"" for Off).
+// Omitted from the JSON when empty so v1 documents stay backward-compatible.
+@property (nonatomic, copy) NSString *reshadePreset;
 @end
 
 #pragma mark - External modlist models (Wabbajack / Nexus Collection)

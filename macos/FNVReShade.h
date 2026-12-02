@@ -181,6 +181,28 @@ NS_ASSUME_NONNULL_BEGIN
 // YES when the loaded bridge also exposes the in-game overlay (ABI >= 2).
 + (BOOL)isOverlayAvailable;
 
+// ---- ReShade package classification / installation -----------------------------
+
+typedef NS_ENUM(NSInteger, FNVReShadePackageKind) {
+    FNVReShadePackageNone = 0,       // regular game mod or unrecognized
+    FNVReShadePackageIniPreset = 1,  // standalone ReShade 3.0+ .ini preset
+    FNVReShadePackageArchive = 2,    // archive with ReShade .ini and/or Shaders/Textures, no game-mod assets
+    FNVReShadePackageLegacyCfg = 3,  // ReShade 1.x/2.x legacy .cfg (Pipeline.cfg, SweetFX.cfg, ...)
+};
+
+// Classifies a file or archive (.zip/.7z/.rar/.tar*) without installing it. Archives are listed
+// with /usr/bin/bsdtar -tf; any game-mod asset (.esp, .bsa, meshes/, ...) makes it a None.
++ (FNVReShadePackageKind)classifyFileAtURL:(NSURL *)url;
+
+// Installs a package classified as IniPreset or Archive into presetsDirectoryForGameDir: and the
+// shader/texture directories. *outPresetURL receives the (first) installed .ini, *outShaderFiles the
+// number of shader/texture files written. Legacy .cfg and non-ReShade files fail with an error.
++ (BOOL)installReShadePackageAtURL:(NSURL *)url
+                          gameDir:(NSString *)gameDir
+               installedPresetURL:(NSURL * _Nullable * _Nullable)outPresetURL
+                   installedFiles:(NSInteger * _Nullable)outShaderFiles
+                            error:(NSError * _Nullable * _Nullable)outError;
+
 // ---- Stage R2B-1: one-click shader packs ----------------------------------------
 
 typedef NS_ENUM(NSInteger, FNVReShadeShaderPack) {

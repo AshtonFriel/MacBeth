@@ -330,7 +330,7 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
         [mods addObject:item];
     }
 
-    NSDictionary *json = @{
+    NSMutableDictionary *json = [@{
         @"format": kFNVModlistFormat,
         @"version": @(doc.version > 0 ? doc.version : kFNVModlistFormatVersion),
         @"gameDir": doc.gameDir ?: @"",
@@ -340,7 +340,8 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
         @"mods": mods,
         @"plugins": doc.plugins ?: @[],
         @"manualPlugins": doc.manualPlugins ?: @[],
-    };
+    } mutableCopy];
+    if (doc.reshadePreset.length > 0) json[@"reshadePreset"] = doc.reshadePreset;
 
     NSError *jsonError = nil;
     NSData *data = [NSJSONSerialization dataWithJSONObject:json
@@ -420,6 +421,7 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
     doc.mods = mods;
     doc.plugins = FNVMLStringArray(FNVMLValueIgnoringCase(root, @"plugins"));
     doc.manualPlugins = FNVMLStringArray(FNVMLValueIgnoringCase(root, @"manualPlugins"));
+    doc.reshadePreset = FNVMLString(FNVMLValueIgnoringCase(root, @"reshadePreset"), @"");
     return doc;
 }
 
