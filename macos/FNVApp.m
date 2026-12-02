@@ -13,6 +13,7 @@
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #ifndef FNV_PROBE
 #include "FNVNativeMedia.h"
+#import "FNVModManager.h"
 #endif
 #include "input.h"
 #include <errno.h>
@@ -1357,6 +1358,7 @@ static NSString *exeHash(NSURL *url) {
     setenv("FNV_FALLBACK_LOG", [self.logDir URLByAppendingPathComponent:@"fallback_entries.txt"].fileSystemRepresentation, 1);
 
     [self.optionsController prepareGameFilesInRoot:root userDir:userDir outW:outW outH:outH];
+    [FNVModManager applyVFSForGameDir:GAME_DIR gameRoot:root userDir:userDir];
 
     fnv_audio_start();
 

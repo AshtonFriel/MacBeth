@@ -1911,6 +1911,23 @@ static void cmd_set_ui_string_ex(CPU *c) {
 
 // ---- Mod INI config helpers (GetModINISetting / SetModINISetting) --------------------------
 
+// Same host file layer the Win32 shims use, so a manager's overwrite directory and mod overlay
+// apply to mod configs too. Declared locally: script_ext.c does not otherwise pull in the shims.
+extern void host_path(const char *win, char *out, size_t n);
+extern void host_path_for_write(const char *win, char *out, size_t n);
+
+static void mkdir_p_host(const char *path) {
+    char tmp[1024];
+    snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *q = tmp + 1; *q; q++) {
+        if (*q != '/') continue;
+        *q = '\0';
+        mkdir(tmp, 0755);
+        *q = '/';
+    }
+    mkdir(tmp, 0755);
+}
+
 static void resolve_ci_component(const char *parent, const char *want, char *out, size_t out_sz) {
     snprintf(out, out_sz, "%s/%s", parent, want);
     struct stat st;
@@ -1957,8 +1974,23 @@ static int parse_mod_ini_spec(const char *spec,
     return 1;
 }
 
+// "Data\Config\<file_name>" resolved through the host file layer: reads follow the mod overlay,
+// writes are redirected into the mod manager's overwrite directory when one is configured.
 static int resolve_mod_ini_path(const char *file_name, int create_dirs, char *out, size_t out_sz) {
-    const char *root = getenv("FNV_ROOT");
+    char win[768];
+    snprintf(win, sizeof win, "Data\\Config\\%s", file_name ? file_name : "");
+    if (create_dirs) host_path_for_write(win, out, out_sz);
+    else host_path(win, out, out_sz);
+    if (out[0]) {
+        if (create_dirs) {
+            char parent[1024];
+            snprintf(parent, sizeof parent, "%s", out);
+            char *slash = strrchr(parent, '/');
+            if (slash && slash != parent) { *slash = 0; mkdir_p_host(parent); }
+        }
+        return 1;
+    }
+    const char *root = getenv("FNV_ROOT");                        // host_path cannot fail, but stay safe
     if (!root || !root[0]) root = ".";
     char p1[1024], p2[1024];
     resolve_ci_component(root, "Data", p1, sizeof p1);

@@ -5,11 +5,13 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <fnmatch.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <sys/statvfs.h>
+#include <time.h>
 #include <unistd.h>
 #include "shims.h"
 
@@ -28,6 +30,8 @@ static void a2w_write(uint32_t dst, const char *s, size_t max_chars) {
 }
 
 static void existing_path_case(const char *path,char *out,size_t n) {
+    // lstat(): a symlink inside a mod directory resolves to whatever it points at, while the path
+    // itself still counts as present for the case-correction walk.
     if (!n) return;
     struct stat st;
     if (!lstat(path,&st)) { snprintf(out,n,"%s",path); return; }
@@ -59,16 +63,136 @@ static void existing_path_case(const char *path,char *out,size_t n) {
     snprintf(out,n,"%s",result);
 }
 
-void host_path(const char *win, char *out, size_t n) {
-    if (!n) return;
-    if (!win) { out[0]=0; return; }
+// ---- native mod manager, stage 1: a VFS overlay over Data/ --------------------------------------
+// Loose files in the mod directories and in the manager's overwrite directory shadow vanilla Data/,
+// directory listings merge the layers by priority, writes under Data/ are redirected into overwrite/
+// (so the vanilla install stays untouched), and plugin timestamps follow the load order so Archive
+// Invalidation sees the ordering it expects. Everything here is published before the game starts;
+// the lock only ever serialises that setup, it never guards the game's own steady-state I/O.
+enum { VFS_MAX_MODS = 512, VFS_MAX_PLUGINS = 512, VFS_PATH_MAX = 1024, VFS_NAME_MAX = 260 };
+#define VFS_PLUGIN_EPOCH 1577836800ll    // 2020-01-01T00:00:00Z; one load-order slot = one minute
+#define VFS_LOOSE_EPOCH  1735689600ll    // 2025-01-01T00:00:00Z; loose mod files outrank vanilla BSAs
+
+static pthread_rwlock_t g_vfs_lock = PTHREAD_RWLOCK_INITIALIZER;
+static char g_vfs_mods[VFS_MAX_MODS][VFS_PATH_MAX];        // ascending priority: the last wins
+static int g_vfs_mod_count;
+static char g_vfs_overwrite[VFS_PATH_MAX];                 // write target, highest-priority layer
+static char g_vfs_plugins[VFS_MAX_PLUGINS][VFS_NAME_MAX];  // ordered plugin basenames
+static int g_vfs_plugin_count;
+static int g_vfs_loose_newer;
+
+static uint64_t unix_to_ft(time_t t) { return ((uint64_t)t + 11644473600ull) * 10000000ull; }
+static int vfs_active(void) { return g_vfs_mod_count > 0 || g_vfs_overwrite[0] != 0; }
+static void vfs_store_dir(char *dst, size_t n, const char *src) {
+    snprintf(dst, n, "%s", src ? src : "");
+    for (size_t l = strlen(dst); l > 1 && (dst[l - 1] == '/' || dst[l - 1] == '\\'); l--) dst[l - 1] = 0;
+}
+static int ends_with_ci(const char *s, const char *suffix) {
+    size_t l = strlen(s), m = strlen(suffix);
+    return l >= m && !strcasecmp(s + l - m, suffix);
+}
+static const char *path_basename(const char *p) {
+    const char *base = p ? p : "";
+    for (const char *q = base; *q; q++) if (*q == '/' || *q == '\\') base = q + 1;
+    return base;
+}
+// Does this host path come from the overwrite directory or one of the mod directories?
+static int vfs_layer_file(const char *host_p) {
+    for (int i = -1; i < g_vfs_mod_count; i++) {
+        const char *dir = i < 0 ? g_vfs_overwrite : g_vfs_mods[i];
+        size_t l = strlen(dir);
+        if (l && !strncmp(host_p, dir, l) && (host_p[l] == '/' || host_p[l] == 0)) return 1;
+    }
+    return 0;
+}
+// Virtual FILETIME: load-order timestamps for plugins, a floor for loose mod files.
+static uint64_t host_vfs_file_ft(const char *host_p, time_t real_mtime) {
+    const char *base = path_basename(host_p);
+    int plugin = ends_with_ci(base, ".esm") || ends_with_ci(base, ".esp");
+    uint64_t ft = unix_to_ft(real_mtime);
+    pthread_rwlock_rdlock(&g_vfs_lock);
+    if (plugin && g_vfs_plugin_count > 0) {
+        for (int i = 0; i < g_vfs_plugin_count; i++) {
+            if (!strcasecmp(g_vfs_plugins[i], base)) {
+                ft = unix_to_ft((time_t)(VFS_PLUGIN_EPOCH + (long long)i * 60));
+                break;
+            }
+        }
+    } else if (g_vfs_loose_newer && !plugin && !ends_with_ci(base, ".bsa") &&
+               (long long)real_mtime < VFS_LOOSE_EPOCH && vfs_layer_file(host_p)) {
+        ft = unix_to_ft((time_t)VFS_LOOSE_EPOCH);
+    }
+    pthread_rwlock_unlock(&g_vfs_lock);
+    return ft;
+}
+
+void host_vfs_clear(void) {
+    pthread_rwlock_wrlock(&g_vfs_lock);
+    memset(g_vfs_mods, 0, sizeof g_vfs_mods);
+    g_vfs_mod_count = 0;
+    g_vfs_overwrite[0] = 0;
+    memset(g_vfs_plugins, 0, sizeof g_vfs_plugins);
+    g_vfs_plugin_count = 0;
+    g_vfs_loose_newer = 0;
+    pthread_rwlock_unlock(&g_vfs_lock);
+}
+void host_vfs_add_mod_dir(const char *abs_dir) {
+    if (!abs_dir || !abs_dir[0]) return;
+    char dir[VFS_PATH_MAX];
+    vfs_store_dir(dir, sizeof dir, abs_dir);
+    if (!dir[0]) return;
+    pthread_rwlock_wrlock(&g_vfs_lock);
+    if (g_vfs_mod_count < VFS_MAX_MODS) {
+        snprintf(g_vfs_mods[g_vfs_mod_count], VFS_PATH_MAX, "%s", dir);
+        g_vfs_mod_count++;
+        fprintf(stderr, "[vfs] mod layer %d (priority %d): %s\n", g_vfs_mod_count - 1, g_vfs_mod_count, dir);
+    }
+    pthread_rwlock_unlock(&g_vfs_lock);
+}
+void host_vfs_set_overwrite_dir(const char *abs_dir) {
+    pthread_rwlock_wrlock(&g_vfs_lock);
+    if (abs_dir && abs_dir[0]) vfs_store_dir(g_vfs_overwrite, sizeof g_vfs_overwrite, abs_dir);
+    else g_vfs_overwrite[0] = 0;
+    pthread_rwlock_unlock(&g_vfs_lock);
+}
+void host_vfs_set_plugin_order(const char *const *names, int count) {
+    pthread_rwlock_wrlock(&g_vfs_lock);
+    g_vfs_plugin_count = 0;
+    for (int i = 0; names && i < count && g_vfs_plugin_count < VFS_MAX_PLUGINS; i++) {
+        const char *base = path_basename(names[i]);
+        if (!base[0]) continue;
+        snprintf(g_vfs_plugins[g_vfs_plugin_count], VFS_NAME_MAX, "%s", base);
+        g_vfs_plugin_count++;
+    }
+    if (g_vfs_plugin_count) {
+        fprintf(stderr, "[vfs] load order (%d):", g_vfs_plugin_count);
+        for (int i = 0; i < g_vfs_plugin_count && i < 8; i++) fprintf(stderr, " %s", g_vfs_plugins[i]);
+        fprintf(stderr, "%s\n", g_vfs_plugin_count > 8 ? " ..." : "");
+    }
+    pthread_rwlock_unlock(&g_vfs_lock);
+}
+void host_vfs_set_loose_newer(int enabled) {
+    pthread_rwlock_wrlock(&g_vfs_lock);
+    g_vfs_loose_newer = enabled != 0;
+    pthread_rwlock_unlock(&g_vfs_lock);
+}
+
+// Map a Win32 path onto the host exactly as before, and also report the game-relative part (after
+// the install root / UserDocuments prefix) so the overlay can recognise paths under Data/.
+static void normalize_win_path(const char *win, char *rel_out, size_t rel_n, int *is_user_dir,
+                               char *base_out, size_t base_n) {
+    if (rel_n) rel_out[0] = 0;
+    if (base_n) base_out[0] = 0;
+    if (is_user_dir) *is_user_dir = 0;
+    if (!win) return;
     const char *root = getenv("SKYRIM_ROOT");
     if (!root || !root[0]) root = getenv("FNV_ROOT");
     const char *user_dir = getenv("SKYRIM_USER_DIR");
     if (!user_dir || !user_dir[0]) user_dir = getenv("FNV_USER_DIR");
-    char tmp[1024]; size_t k = 0;
     const char *p = win;
-    if (p[0] && p[1] == ':') {                         // "C:\Games\{FalloutNV,Fallout3,Skyrim}\Data\x" -> root + rest
+    const char *prefix = NULL;                       // NULL: already host-relative
+    int user = 0;
+    if (p[0] && p[1] == ':') {                       // "C:\Games\{FalloutNV,Fallout3,Skyrim}\Data\x" -> root + rest
         p += 2;
         const char *game=NULL; size_t glen=0;
         for (const char *q=p;*q;q++) if (q==p||q[-1]=='\\'||q[-1]=='/') {
@@ -78,26 +202,97 @@ void host_path(const char *win, char *out, size_t n) {
             if (!strncasecmp(q,"Skyrim",6) && (!q[6]||q[6]=='\\'||q[6]=='/')) { game=q; glen=6; break; }
         }
         if (game) { p=game+glen; if (*p) p++; }
-        else if (*p == '\\'||*p=='/') p++;
+        else if (*p == '\\' || *p == '/') p++;
         if (user_dir && user_dir[0] && !strncasecmp(p, "UserDocuments", 13) &&
             (!p[13] || p[13] == '\\' || p[13] == '/')) {
             p += 13;
             if (*p == '\\' || *p == '/') p++;
-            k = (size_t)snprintf(tmp, sizeof tmp, *p ? "%s/" : "%s", user_dir);
-        } else {
-            k = (size_t)snprintf(tmp, sizeof tmp, "%s/", root ? root : ".");
-        }
-        if (k>=sizeof tmp) k=sizeof tmp-1;
+            prefix = user_dir; user = 1;
+        } else prefix = root ? root : ".";
     } else if (user_dir && user_dir[0] && !strncasecmp(p, "UserDocuments", 13) &&
                (!p[13] || p[13] == '\\' || p[13] == '/')) {
         p += 13;
         if (*p == '\\' || *p == '/') p++;
-        k = (size_t)snprintf(tmp, sizeof tmp, *p ? "%s/" : "%s", user_dir);
-        if (k>=sizeof tmp) k=sizeof tmp-1;
+        prefix = user_dir; user = 1;
     }
-    for (; *p && k < sizeof tmp - 1; p++) tmp[k++] = *p == '\\' ? '/' : *p;
-    tmp[k] = 0;
-    existing_path_case(tmp,out,n);
+    char rel[1024]; size_t k = 0;
+    for (; *p && k < sizeof rel - 1; p++) rel[k++] = *p == '\\' ? '/' : *p;
+    rel[k] = 0;
+    if (rel_n) snprintf(rel_out, rel_n, "%s", rel);
+    if (is_user_dir) *is_user_dir = user;
+    // Exactly the historical spelling: the install root always keeps its trailing slash, while a
+    // user directory only does when something follows it.
+    if (prefix) {
+        if (!rel[0] && user) snprintf(base_out, base_n, "%s", prefix);
+        else snprintf(base_out, base_n, "%s/%s", prefix, rel);
+    } else snprintf(base_out, base_n, "%s", rel);
+}
+
+// "Data" or "Data/<sub>" (case-insensitively, tolerating a leading "./"); fills sub.
+static int data_subpath(const char *rel, char *sub, size_t sub_n) {
+    const char *r = rel ? rel : "";
+    while (r[0] == '.' && r[1] == '/') r += 2;
+    if (strncasecmp(r, "Data", 4) || (r[4] && r[4] != '/')) return 0;
+    if (sub && sub_n) snprintf(sub, sub_n, "%s", r[4] ? r + 5 : "");
+    return 1;
+}
+
+// Callers hold g_vfs_lock.
+static void host_path_locked(const char *win, char *out, size_t n) {
+    char base[1024], rel[1024], sub[1024]; int user = 0;
+    normalize_win_path(win, rel, sizeof rel, &user, base, sizeof base);
+    if (!n) return;
+    if (!user && data_subpath(rel, sub, sizeof sub) && sub[0] && !strpbrk(sub, "*?") && vfs_active()) {
+        char cand[1400]; struct stat st;
+        if (g_vfs_overwrite[0]) {                         // overwrite/ is the highest-priority layer
+            snprintf(cand, sizeof cand, "%s/%s", g_vfs_overwrite, sub);
+            existing_path_case(cand, out, n);
+            if (!stat(out, &st)) return;
+        }
+        for (int i = g_vfs_mod_count - 1; i >= 0; i--) {  // then mods, last added first
+            snprintf(cand, sizeof cand, "%s/%s", g_vfs_mods[i], sub);
+            existing_path_case(cand, out, n);
+            if (!stat(out, &st)) return;
+        }
+    }
+    existing_path_case(base, out, n);                    // vanilla Data/, or anything outside it
+}
+void host_path(const char *win, char *out, size_t n) {
+    if (!n) return;
+    pthread_rwlock_rdlock(&g_vfs_lock);
+    host_path_locked(win, out, n);
+    pthread_rwlock_unlock(&g_vfs_lock);
+}
+
+static void mkdir_p(const char *path) {
+    char tmp[1400]; snprintf(tmp, sizeof tmp, "%s", path);
+    for (char *q = tmp + 1; *q; q++) {
+        if (*q != '/') continue;
+        *q = 0; mkdir(tmp, 0755); *q = '/';
+    }
+    mkdir(tmp, 0755);
+}
+// Writes under Data/ go into the overwrite directory: installed game files are never modified.
+static void host_path_for_write_locked(const char *win, char *out, size_t n) {
+    char base[1024], rel[1024], sub[1024]; int user = 0;
+    normalize_win_path(win, rel, sizeof rel, &user, base, sizeof base);
+    if (!n) return;
+    if (!user && g_vfs_overwrite[0] && data_subpath(rel, sub, sizeof sub) && sub[0] && !strpbrk(sub, "*?")) {
+        char cand[1400];
+        snprintf(cand, sizeof cand, "%s/%s", g_vfs_overwrite, sub);
+        existing_path_case(cand, out, n);
+        char parent[1400]; snprintf(parent, sizeof parent, "%s", out);
+        char *slash = strrchr(parent, '/');
+        if (slash && slash != parent) { *slash = 0; mkdir_p(parent); }
+        return;
+    }
+    host_path_locked(win, out, n);
+}
+void host_path_for_write(const char *win, char *out, size_t n) {
+    if (!n) return;
+    pthread_rwlock_rdlock(&g_vfs_lock);
+    host_path_for_write_locked(win, out, n);
+    pthread_rwlock_unlock(&g_vfs_lock);
 }
 
 void w2a(uint32_t w, char *out, size_t n) {
@@ -114,7 +309,7 @@ static int trace_files(void) { static int t = -1; if (t < 0) t = getenv("FNV_TRA
 // CloseHandle drops the slot's reference; the descriptor is closed when the last one goes,
 // so a read racing a close on another thread finishes on its own file instead of on
 // whatever file reuses the fd number.
-typedef struct { int fd; int refs; } FileObj;
+typedef struct { int fd; int refs; uint64_t ft; int ft_virtual; } FileObj;   // ft: the FILETIME the game sees
 static int files_open;                             // descriptors held by file objects (for the failure log)
 static void file_ref(void *obj) { __atomic_fetch_add(&((FileObj *)obj)->refs, 1, __ATOMIC_RELAXED); }
 static void file_put(FileObj *f) {
@@ -122,8 +317,30 @@ static void file_put(FileObj *f) {
 }
 void file_close_obj(void *obj) { file_put(obj); }
 
+static int copy_file_contents(const char *from, const char *to) {
+    FILE *in = fopen(from, "rb"), *out = in ? fopen(to, "wb") : NULL;
+    int ok = in && out;
+    char buf[65536]; size_t n;
+    while (ok && (n = fread(buf, 1, sizeof buf, in)) > 0) if (fwrite(buf, 1, n, out) != n) ok = 0;
+    if (in) fclose(in);
+    if (out) fclose(out);
+    return ok;
+}
 static uint32_t open_file(const char *winpath, uint32_t access, uint32_t disp) {
-    char path[1024]; host_path(winpath, path, sizeof path);
+    char read_path[1024], write_path[1024], path[1024];
+    host_path(winpath, read_path, sizeof read_path);
+    snprintf(path, sizeof path, "%s", read_path);
+    if ((access & 0x40000000u) || disp == 1 || disp == 2 || disp == 4 || disp == 5) {
+        host_path_for_write(winpath, write_path, sizeof write_path);
+        snprintf(path, sizeof path, "%s", write_path);
+        // Copy-on-write: editing a vanilla Data/ file first materialises it in overwrite/ so
+        // O_RDWR / OPEN_ALWAYS callers still see the original contents. CREATE_NEW and CREATE_ALWAYS
+        // want a fresh file, so they never copy.
+        if (disp != 1 && disp != 2 && strcmp(write_path, read_path)) {
+            struct stat sw, sr;
+            if (stat(write_path, &sw) != 0 && stat(read_path, &sr) == 0) copy_file_contents(read_path, write_path);
+        }
+    }
     int fl = 0;
     if ((access & 0x40000000u) && (access & 0x80000000u)) fl = O_RDWR;
     else if (access & 0x40000000u) fl = O_WRONLY;
@@ -151,6 +368,12 @@ static uint32_t open_file(const char *winpath, uint32_t access, uint32_t disp) {
     }
     FileObj *f = malloc(sizeof *f);
     if (!f) { close(fd); SETERR(8); return 0xFFFFFFFFu; }
+    struct stat fst;
+    f->ft = unix_to_ft(0); f->ft_virtual = 0;
+    if (!fstat(fd, &fst)) {
+        f->ft = host_vfs_file_ft(path, fst.st_mtime);
+        f->ft_virtual = f->ft != unix_to_ft(fst.st_mtime);
+    }
     f->fd = fd; f->refs = 1; __atomic_fetch_add(&files_open, 1, __ATOMIC_RELAXED);
     uint32_t h = handle_new(H_FILE, f);
     if (!h) { close(fd); free(f); __atomic_fetch_sub(&files_open, 1, __ATOMIC_RELAXED); SETERR(4); return 0xFFFFFFFFu; }
@@ -174,7 +397,6 @@ SHIM(WriteFile) {
     if (put) P32(put, r > 0 ? (uint32_t)r : 0);
     RET(c, r >= 0, 5);
 }
-static uint64_t unix_to_ft(time_t t) { return ((uint64_t)t + 11644473600ull) * 10000000ull; }
 SHIM(ReadFileEx) {
     FileObj *f = fobj(ARG(c, 0)); uint32_t buf = ARG(c, 1), n = ARG(c, 2), ov = ARG(c, 3), cb = ARG(c, 4);
     if (!f || !ov) { file_put(f); SETERR(6); RET(c, 0, 5); return; }
@@ -200,9 +422,11 @@ SHIM(WriteFileEx) {
 SHIM(PeekNamedPipe) { SETERR(6); RET(c, 0, 6); }
 SHIM(GetFileTime) {
     FileObj *f = fobj(ARG(c, 0)); struct stat st;
-    int bad = !f || fstat(f->fd, &st); file_put(f);
+    int bad = !f || fstat(f->fd, &st);
+    uint64_t ct = f ? f->ft : 0; int virt = f ? f->ft_virtual : 0;
+    file_put(f);
     if (bad) { SETERR(6); RET(c, 0, 4); return; }
-    uint64_t ct = unix_to_ft(st.st_mtime), at = unix_to_ft(st.st_atime), wt = unix_to_ft(st.st_mtime);
+    uint64_t at = virt ? ct : unix_to_ft(st.st_atime), wt = ct;
     if (ARG(c, 1)) memcpy(MEM + ARG(c, 1), &ct, 8);
     if (ARG(c, 2)) memcpy(MEM + ARG(c, 2), &at, 8);
     if (ARG(c, 3)) memcpy(MEM + ARG(c, 3), &wt, 8);
@@ -211,11 +435,12 @@ SHIM(GetFileTime) {
 SHIM(SetFileTime) { FileObj *f = fobj(ARG(c, 0)); int ok = f != NULL; file_put(f); RET(c, ok, 4); }
 SHIM(GetFileInformationByHandle) {
     FileObj *f = fobj(ARG(c, 0)); uint32_t out = ARG(c, 1); struct stat st;
-    int bad = !f || !out || fstat(f->fd, &st); file_put(f);
+    int bad = !f || !out || fstat(f->fd, &st);
+    uint64_t ft = f ? f->ft : 0;
+    file_put(f);
     if (bad) { SETERR(6); RET(c, 0, 2); return; }
     memset(MEM + out, 0, 52);
     P32(out, S_ISDIR(st.st_mode) ? 0x10 : 0x80);
-    uint64_t ft = unix_to_ft(st.st_mtime);
     memcpy(MEM + out + 4, &ft, 8); memcpy(MEM + out + 12, &ft, 8); memcpy(MEM + out + 20, &ft, 8);
     P32(out + 28, (uint32_t)st.st_dev);
     P32(out + 32, (uint32_t)((uint64_t)st.st_size >> 32)); P32(out + 36, (uint32_t)st.st_size);
@@ -283,7 +508,7 @@ SHIM(GetFileAttributesExW) {
     if (ARG(c, 1) != 0 || !out || stat(p, &st)) { SETERR(2); RET(c, 0, 3); return; }
     memset(MEM + out, 0, 36);
     P32(out, S_ISDIR(st.st_mode) ? 0x10 : 0x80);
-    uint64_t ft = unix_to_ft(st.st_mtime);
+    uint64_t ft = host_vfs_file_ft(p, st.st_mtime);
     memcpy(MEM + out + 4, &ft, 8); memcpy(MEM + out + 12, &ft, 8); memcpy(MEM + out + 20, &ft, 8);
     P32(out + 28, (uint32_t)((uint64_t)st.st_size >> 32)); P32(out + 32, (uint32_t)st.st_size);
     RET(c, 1, 3);
@@ -293,7 +518,7 @@ SHIM(GetFileAttributesExA) {
     if (!out || stat(p, &st)) { SETERR(2); RET(c, 0, 3); return; }
     memset(MEM + out, 0, 36);
     P32(out, S_ISDIR(st.st_mode) ? 0x10 : 0x80);
-    uint64_t ft = unix_to_ft(st.st_mtime);
+    uint64_t ft = host_vfs_file_ft(p, st.st_mtime);
     memcpy(MEM + out + 4, &ft, 8); memcpy(MEM + out + 12, &ft, 8); memcpy(MEM + out + 20, &ft, 8);
     P32(out + 28, (uint32_t)((uint64_t)st.st_size >> 32)); P32(out + 32, (uint32_t)st.st_size);
     RET(c, 1, 3);
@@ -375,31 +600,112 @@ SHIM(CompareFileTime) {
 }
 
 // ---- FindFirstFile / FindNextFile ------------------------------------------------------------
-typedef struct { DIR *d; char dir[1024]; char pat[256]; } FindObj;
+// A FindObj either streams a single directory (the pre-overlay behaviour) or, for paths under Data/
+// with the overlay active, walks a pre-merged snapshot: overwrite/ first, then the mod layers from
+// highest priority down, then vanilla Data/. Names are deduplicated case-insensitively, so the
+// highest-priority layer providing a name wins.
+typedef struct { char name[260]; uint32_t attr; uint64_t ft; uint64_t size; } FindEntry;
+typedef struct {
+    DIR *d;
+    char dir[1024];
+    char pat[256];
+    FindEntry *entries;               // merged snapshot; NULL while streaming f->d
+    int count, cursor;
+} FindObj;
+static void find_entry_fill(const FindEntry *en, uint32_t out, int wide) {
+    memset(MEM + out, 0, wide ? 592 : 320);
+    P32(out, en->attr);
+    memcpy(MEM + out + 4, &en->ft, 8); memcpy(MEM + out + 12, &en->ft, 8); memcpy(MEM + out + 20, &en->ft, 8);
+    P32(out + 28, (uint32_t)(en->size >> 32)); P32(out + 32, (uint32_t)en->size);
+    if (wide) a2w_write(out + 44, en->name, 260);
+    else snprintf((char *)MEM + out + 44, 260, "%s", en->name);
+}
 static int find_fill_common(FindObj *f, uint32_t out, int wide) {
+    if (f->entries) {
+        if (f->cursor >= f->count) return 0;
+        find_entry_fill(&f->entries[f->cursor++], out, wide);
+        return 1;
+    }
     struct dirent *e;
     while ((e = readdir(f->d))) {
         if (e->d_name[0] == '.' && e->d_name[1] == '_') continue;     // exFAT AppleDouble junk
         if (fnmatch(f->pat, e->d_name, FNM_CASEFOLD)) continue;
         char full[1400]; snprintf(full, sizeof full, "%s/%s", f->dir, e->d_name);
         struct stat st; if (stat(full, &st)) continue;
-        memset(MEM + out, 0, wide ? 592 : 320);
-        P32(out, S_ISDIR(st.st_mode) ? 0x10 : 0x80);
-        uint64_t ft = ((uint64_t)st.st_mtime + 11644473600ull) * 10000000ull;
-        memcpy(MEM + out + 4, &ft, 8); memcpy(MEM + out + 12, &ft, 8); memcpy(MEM + out + 20, &ft, 8);
-        P32(out + 28, (uint32_t)((uint64_t)st.st_size >> 32)); P32(out + 32, (uint32_t)st.st_size);
-        if (wide) a2w_write(out + 44, e->d_name, 260);
-        else snprintf((char *)MEM + out + 44, 260, "%s", e->d_name);
+        FindEntry en;
+        snprintf(en.name, sizeof en.name, "%s", e->d_name);
+        en.attr = S_ISDIR(st.st_mode) ? 0x10 : 0x80;
+        en.ft = host_vfs_file_ft(full, st.st_mtime);
+        en.size = (uint64_t)st.st_size;
+        find_entry_fill(&en, out, wide);
         return 1;
     }
     return 0;
 }
+static int find_entry_seen(const FindEntry *entries, int count, const char *name) {
+    for (int i = 0; i < count; i++) if (!strcasecmp(entries[i].name, name)) return 1;
+    return 0;
+}
+// Data/-relative path -> the directory part alone (its last component may be a find pattern).
+static void rel_dirname(const char *sub, char *dir_out, size_t dir_n) {
+    const char *slash = strrchr(sub, '/');
+    size_t n = slash ? (size_t)(slash - sub) : 0;
+    if (n >= dir_n) n = dir_n - 1;
+    memcpy(dir_out, sub, n);
+    dir_out[n] = 0;
+}
+static void find_collect_layer(FindEntry *entries, int *count, int cap, const char *dir, const char *pat) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (*count >= cap) break;
+        if (e->d_name[0] == '.' && e->d_name[1] == '_') continue;     // exFAT AppleDouble junk
+        if (fnmatch(pat, e->d_name, FNM_CASEFOLD)) continue;
+        if (find_entry_seen(entries, *count, e->d_name)) continue;     // a higher-priority layer already won
+        char full[1400]; snprintf(full, sizeof full, "%s/%s", dir, e->d_name);
+        struct stat st; if (stat(full, &st)) continue;
+        FindEntry *en = &entries[(*count)++];
+        snprintf(en->name, sizeof en->name, "%s", e->d_name);
+        en->attr = S_ISDIR(st.st_mode) ? 0x10 : 0x80;
+        en->ft = host_vfs_file_ft(full, st.st_mtime);
+        en->size = (uint64_t)st.st_size;
+    }
+    closedir(d);
+}
 static uint32_t find_open(const char *win, uint32_t out, int wide) {
     char p[1024]; host_path(win, p, sizeof p);
     FindObj *f = calloc(1, sizeof *f);
+    if (!f) return 0xFFFFFFFFu;
     char *slash = strrchr(p, '/');
     if (slash) { *slash = 0; snprintf(f->dir, sizeof f->dir, "%s", p[0] ? p : "/"); snprintf(f->pat, sizeof f->pat, "%s", slash + 1); }
     else { snprintf(f->dir, sizeof f->dir, "."); snprintf(f->pat, sizeof f->pat, "%s", p); }
+    // f->dir came from host_path(), so it is already the vanilla Data/ directory with the right case.
+    char base[1024], rel[1024], sub[1024], subdir[1024];
+    int user = 0;
+    normalize_win_path(win, rel, sizeof rel, &user, base, sizeof base);
+    if (!user && data_subpath(rel, sub, sizeof sub) && vfs_active()) {
+        rel_dirname(sub, subdir, sizeof subdir);   // the directory below Data/, without the pattern
+        enum { FIND_MAX = 8192 };
+        FindEntry *entries = calloc(FIND_MAX, sizeof *entries);
+        int count = 0;
+        char layer[1400];
+        pthread_rwlock_rdlock(&g_vfs_lock);
+        if (entries && g_vfs_overwrite[0]) {                            // highest priority first
+            snprintf(layer, sizeof layer, subdir[0] ? "%s/%s" : "%s", g_vfs_overwrite, subdir);
+            find_collect_layer(entries, &count, FIND_MAX, layer, f->pat);
+        }
+        for (int i = g_vfs_mod_count - 1; entries && i >= 0; i--) {     // then mods, last added first
+            snprintf(layer, sizeof layer, subdir[0] ? "%s/%s" : "%s", g_vfs_mods[i], subdir);
+            find_collect_layer(entries, &count, FIND_MAX, layer, f->pat);
+        }
+        pthread_rwlock_unlock(&g_vfs_lock);
+        find_collect_layer(entries, &count, FIND_MAX, f->dir, f->pat);   // vanilla Data/ fills the gaps
+        if (!entries || !count) { free(entries); free(f); SETERR(2); return 0xFFFFFFFFu; }
+        f->entries = entries; f->count = count;
+        find_entry_fill(&f->entries[f->cursor++], out, wide);
+        return handle_new(H_FIND, f);
+    }
     f->d = opendir(f->dir);
     if (!f->d || !find_fill_common(f, out, wide)) { if (f->d) closedir(f->d); free(f); SETERR(2); return 0xFFFFFFFFu; }
     return handle_new(H_FIND, f);
@@ -418,7 +724,11 @@ SHIM(FindNextFileW) {
     if (!ok) SETERR(18);    // ERROR_NO_MORE_FILES
     RET(c, ok, 2);
 }
-SHIM(FindClose) { FindObj *f = handle_get(ARG(c, 0), H_FIND); if (f) { closedir(f->d); free(f); handle_close(ARG(c, 0)); } RET(c, 1, 1); }
+SHIM(FindClose) {
+    FindObj *f = handle_get(ARG(c, 0), H_FIND);
+    if (f) { if (f->d) closedir(f->d); free(f->entries); free(f); handle_close(ARG(c, 0)); }
+    RET(c, 1, 1);
+}
 
 // ---- INI profile functions (Fallout.ini & friends) -------------------------------------------
 static int ini_get(const char *file, const char *sec, const char *key, char *out, size_t n) {
@@ -507,8 +817,10 @@ SHIM(WritePrivateProfileStringA) {
             return;
         }
     }
-    char p[1024]; host_path(file, p, sizeof p);
-    FILE *f = fopen(p, "r");
+    char read_p[1024], write_p[1024];
+    host_path(file, read_p, sizeof read_p);
+    host_path_for_write(file, write_p, sizeof write_p);
+    FILE *f = fopen(read_p, "r");
     size_t cap = 1 << 16, len = 0; char *out = malloc(cap); out[0] = 0;
 #define APPEND(str) do { size_t l_ = strlen(str); while (len + l_ + 1 > cap) { cap *= 2; out = realloc(out, cap); } memcpy(out + len, str, l_ + 1); len += l_; } while (0)
     char line[2048], cur[256] = ""; int in_sec = 0, done = 0, seen_sec = 0;
@@ -551,7 +863,7 @@ SHIM(WritePrivateProfileStringA) {
         } else APPEND(kv);
     }
 #undef APPEND
-    FILE *w = fopen(p, "w");
+    FILE *w = fopen(write_p, "w");
     if (w) { fwrite(out, 1, len, w); fclose(w); }
     free(out);
     RET(c, w != NULL, 4);

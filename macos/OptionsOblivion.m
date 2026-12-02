@@ -1,5 +1,6 @@
 #import "FNVOptions.h"
 #import "FNVLSFG.h"
+#import "FNVModManager.h"
 
 #ifndef FNV_PROBE
 
@@ -395,6 +396,14 @@ static void saveOblivionOptions(OblivionOptions opts) {
     [self updateFovUI];
 }
 
+- (void)modsClicked:(id)sender {
+    (void)sender;
+    [FNVModManager presentFromWindow:self.optionsWindow
+                             gameDir:GAME_DIR
+                            gameRoot:[FNVModManager defaultGameRootForGameDir:GAME_DIR]
+                             userDir:[FNVModManager defaultUserDirForGameDir:GAME_DIR]];
+}
+
 - (void)quitClicked:(id)sender {
     (void)sender;
     [NSApp terminate:nil];
@@ -715,6 +724,11 @@ static void saveOblivionOptions(OblivionOptions opts) {
     sep2.boxType = NSBoxSeparator;
     [cv addSubview:sep2];
 
+    NSButton *modsBtn = [NSButton buttonWithTitle:@"Mods..." target:self action:@selector(modsClicked:)];
+    modsBtn.frame = NSMakeRect(24, 20, 96, 30);
+    modsBtn.toolTip = @"Install mod archives, manage load order and resolve file conflicts.";
+    [cv addSubview:modsBtn];
+
     NSButton *quitBtn = [NSButton buttonWithTitle:@"Quit" target:self action:@selector(quitClicked:)];
     quitBtn.frame = NSMakeRect(276, 20, 88, 30);
     [cv addSubview:quitBtn];
@@ -790,7 +804,11 @@ static void saveOblivionOptions(OblivionOptions opts) {
     ];
     for (NSString *dir in pluginDirs) {
         [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
-        [pluginData writeToFile:[dir stringByAppendingPathComponent:@"Plugins.txt"] atomically:YES];
+        // Never clobber an existing load order: the user's (or the mod manager's) plugins.txt wins.
+        NSString *pluginFile = [dir stringByAppendingPathComponent:@"Plugins.txt"];
+        if (![fm fileExistsAtPath:pluginFile]) {
+            [pluginData writeToFile:pluginFile atomically:YES];
+        }
     }
 
     if ([fm fileExistsAtPath:mainIni]) {

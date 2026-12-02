@@ -1,5 +1,6 @@
 #import "FNVOptions.h"
 #import "FNVLSFG.h"
+#import "FNVModManager.h"
 
 #ifndef FNV_PROBE
 
@@ -1075,6 +1076,14 @@ static void saveFalloutOptions(FalloutOptions opts) {
     [self.optionsWindow endSheet:self.advancedWindow returnCode:NSModalResponseOK];
 }
 
+- (void)modsClicked:(id)sender {
+    (void)sender;
+    [FNVModManager presentFromWindow:self.optionsWindow
+                             gameDir:GAME_DIR
+                            gameRoot:[FNVModManager defaultGameRootForGameDir:GAME_DIR]
+                             userDir:[FNVModManager defaultUserDirForGameDir:GAME_DIR]];
+}
+
 - (void)exploreGameDataClicked:(id)sender {
     (void)sender;
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -1454,9 +1463,10 @@ static void saveFalloutOptions(FalloutOptions opts) {
     self.advancedBtn.frame = NSMakeRect(24, 16, 96, 30);
     [cv addSubview:self.advancedBtn];
 
-    NSButton *exploreBtn = [NSButton buttonWithTitle:@"Explore Game Data" target:self action:@selector(exploreGameDataClicked:)];
-    exploreBtn.frame = NSMakeRect(126, 16, 144, 30);
-    [cv addSubview:exploreBtn];
+    NSButton *modsBtn = [NSButton buttonWithTitle:@"Mods..." target:self action:@selector(modsClicked:)];
+    modsBtn.frame = NSMakeRect(126, 16, 96, 30);
+    modsBtn.toolTip = @"Install mod archives, manage load order and resolve file conflicts.";
+    [cv addSubview:modsBtn];
 
     NSButton *quitBtn = [NSButton buttonWithTitle:@"Quit" target:self action:@selector(quitClicked:)];
     quitBtn.frame = NSMakeRect(294, 16, 76, 30);
@@ -1502,6 +1512,24 @@ static void saveFalloutOptions(FalloutOptions opts) {
                     [plugins addObject:esm];
                 }
             }
+        }
+        [[plugins componentsJoinedByString:@"\r\n"] writeToFile:pluginsPath atomically:YES encoding:NSISOLatin1StringEncoding error:NULL];
+    }
+#else
+    // Fallout: New Vegas has no launcher to seed plugins.txt on this host.
+    NSString *localAppDir = [userDir.path stringByAppendingPathComponent:@"LocalAppData/FalloutNV"];
+    [fm createDirectoryAtPath:localAppDir withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSString *pluginsPath = [localAppDir stringByAppendingPathComponent:@"plugins.txt"];
+    if (![fm fileExistsAtPath:pluginsPath]) {
+        NSMutableArray<NSString *> *plugins = [NSMutableArray arrayWithObject:@"FalloutNV.esm"];
+        NSArray<NSString *> *official = @[
+            @"DeadMoney.esm", @"HonestHearts.esm", @"OldWorldBlues.esm", @"LonesomeRoad.esm",
+            @"GunRunnersArsenal.esm", @"ClassicPack.esm", @"MercenaryPack.esm", @"TribalPack.esm",
+            @"CaravanPack.esm",
+        ];
+        NSString *dataDir = [root.path stringByAppendingPathComponent:@"Data"];
+        for (NSString *esm in official) {
+            if ([fm fileExistsAtPath:[dataDir stringByAppendingPathComponent:esm]]) [plugins addObject:esm];
         }
         [[plugins componentsJoinedByString:@"\r\n"] writeToFile:pluginsPath atomically:YES encoding:NSISOLatin1StringEncoding error:NULL];
     }

@@ -13,6 +13,15 @@ extern _Thread_local uint32_t host_last_error;
 
 // Windows path -> host path (backslashes, drive letters, the game root)
 void host_path(const char *win, char *out, size_t n);
+
+// Native mod manager, stage 1: a read overlay over Data/ plus a write redirect into the
+// manager's overwrite directory. Configuration is expected before the game starts.
+void host_path_for_write(const char *win, char *out, size_t n);   // same, but Data/ writes land in overwrite
+void host_vfs_clear(void);                                        // drop every overlay setting
+void host_vfs_add_mod_dir(const char *abs_dir);                   // ascending priority (last added wins)
+void host_vfs_set_overwrite_dir(const char *abs_dir);
+void host_vfs_set_plugin_order(const char *const *names, int count);   // plugin basenames, load order
+void host_vfs_set_loose_newer(int enabled);                       // loose mod files outrank vanilla BSAs
 // UTF-16 guest string helpers
 void w2a(uint32_t w, char *out, size_t n);
 uint32_t wlen(uint32_t w);
