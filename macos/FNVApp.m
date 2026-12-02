@@ -117,6 +117,7 @@ static void applyHudMode(CAMetalLayer *layer, NSString *mode) {
 }
 
 extern void fnv_display_configure_scaled(unsigned out_w, unsigned out_h, unsigned scale_pct);
+extern void macbeth_scene_camera_set_scene_size(uint32_t w, uint32_t h) __attribute__((weak));
 extern unsigned fnv_output_width(void);
 extern unsigned fnv_output_height(void);
 extern void fnv_display_set_refresh(int hz);
@@ -261,8 +262,10 @@ void fnv_resize_surface(CGSize size) {
 }
 
 void *fnv_host_view(void) {
+    waitForFullscreenTransition();
     __block void *viewPtr = NULL;
     onMain(^{
+        if (mainWindow) [mainWindow layoutIfNeeded];
         if (!hostMetalView) {
             NSRect r = NSMakeRect(0, 0, 960, 540);
             NSWindow *w = [[NSWindow alloc] initWithContentRect:r
@@ -1664,7 +1667,9 @@ static BOOL FNVNxmTargetsOtherGame(FNVNxmLink *link) {
     fnv_lsfg_set_mode(settings.lsfgMode);
     fnv_graphics_configure(settings.upscaler, settings.antiAliasing);
     fnv_graphics_set_sharpness(settings.sharpness);
-    fnv_graphics_set_sharpness(settings.sharpness);
+    if (macbeth_scene_camera_set_scene_size) {
+        macbeth_scene_camera_set_scene_size(fnv_display_width(), fnv_display_height());
+    }
     unsigned outW = fnv_output_width() ?: fnv_display_width();
     unsigned outH = fnv_output_height() ?: fnv_display_height();
 

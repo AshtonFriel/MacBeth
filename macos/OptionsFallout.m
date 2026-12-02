@@ -27,7 +27,7 @@ static NSString *prefKey(NSString *suffix) {
 typedef struct {
     int preset;                  // 0=Keep FalloutPrefs.ini, 1=Low, 2=Medium, 3=High, 4=Ultra
     unsigned renderScale;        // 50..100 (default 100 = Native)
-    int upscaler;                // 0=Bilinear, 1=MetalFX Spatial
+    int upscaler;                // 0=Bilinear, 1=MetalFX Spatial, 2=MetalFX Temporal (FNV mtld3d)
     int sharpness;               // 0=Off, 1=Light, 2=Balanced, 3=Strong (CAS)
     int antiAliasing;            // 0=Off, 1=SMAA, 2=FXAA, 3=MSAA 2x, 4=MSAA 4x, 5=MSAA 8x (mtld3d)
     int anisotropy;              // 0, 2, 4, 8, 15
@@ -271,6 +271,14 @@ static void applyPresetDefaults(FalloutOptions *opts, int preset) {
     }
 }
 
+static BOOL temporalUpscalerAvailable(void) {
+#if defined(FNV_GAME_FALLOUT3)
+    return NO;
+#else
+    return isMtld3dBackend();
+#endif
+}
+
 static FalloutOptions loadFalloutOptions(void) {
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     FalloutOptions opts = {0};
@@ -284,7 +292,8 @@ static FalloutOptions loadFalloutOptions(void) {
     if (opts.renderScale < 50u || opts.renderScale > 100u) opts.renderScale = 100u;
     id upObj = [ud objectForKey:prefKey(@"Upscaler")];
     opts.upscaler = upObj ? (int)[upObj integerValue] : 1;
-    if (opts.upscaler < 0 || opts.upscaler > 1) opts.upscaler = 1;
+    int maxUpscaler = temporalUpscalerAvailable() ? 2 : 1;
+    if (opts.upscaler < 0 || opts.upscaler > maxUpscaler) opts.upscaler = 1;
     id sharpObj = [ud objectForKey:prefKey(@"Sharpness")];
     opts.sharpness = sharpObj ? clampInt((int)[sharpObj integerValue], 0, 3) : 0;
     id aaObj = [ud objectForKey:prefKey(@"AntiAliasing")];
@@ -427,7 +436,8 @@ static FalloutOptions loadFalloutOptions(void) {
     const char *envUp = getenv("FNV_UPSCALER");
     if (envUp && envUp[0]) {
         if (!strcasecmp(envUp, "bilinear") || !strcmp(envUp, "0")) opts.upscaler = 0;
-        else if (!strcasecmp(envUp, "metalfx") || !strcmp(envUp, "1")) opts.upscaler = 1;
+        else if (!strcasecmp(envUp, "metalfx") || !strcasecmp(envUp, "spatial") || !strcmp(envUp, "1")) opts.upscaler = 1;
+        else if ((!strcasecmp(envUp, "temporal") || !strcasecmp(envUp, "metalfx-temporal") || !strcmp(envUp, "2")) && temporalUpscalerAvailable()) opts.upscaler = 2;
     }
     const char *envSharp = getenv("FNV_SHARPNESS");
     if (envSharp && envSharp[0]) {
@@ -701,9 +711,19 @@ static void saveFalloutOptions(FalloutOptions opts) {
         if (rh < 480u) rh = 480u;
     }
     BOOL scaled = (rw != self.nativeW || rh != outH);
+    BOOL temporal = scaled && (self.upscalerPopup.selectedItem.tag == 2);
     self.upscalerPopup.enabled = scaled;
-    if (scaled) {
-        NSString *up = (self.upscalerPopup.selectedItem.tag == 1) ? @"MetalFX" : @"Bilinear";
+    if (self.aaPopup) {
+        self.aaPopup.enabled = !temporal;
+        self.aaPopup.toolTip = temporal
+            ? @"Anti-aliasing is handled by MetalFX Temporal when Render Scale < 100%."
+            : nil;
+    }
+    if (temporal) {
+        self.resPreviewLabel.stringValue = [NSString stringWithFormat:@"Scene: %ux%u → %ux%u (MetalFX Temporal · Native HUD)",
+                                            rw, rh, self.nativeW, outH];
+    } else if (scaled) {
+        NSString *up = (self.upscalerPopup.selectedItem.tag == 1) ? @"MetalFX Spatial" : @"Bilinear";
         self.resPreviewLabel.stringValue = [NSString stringWithFormat:@"Render: %ux%u → %ux%u (%@)",
                                             rw, rh, self.nativeW, outH, up];
     } else {
@@ -1149,7 +1169,8 @@ static void saveFalloutOptions(FalloutOptions opts) {
     const char *envUp = getenv("FNV_UPSCALER");
     if (envUp && envUp[0]) {
         if (!strcasecmp(envUp, "bilinear") || !strcmp(envUp, "0")) opts.upscaler = 0;
-        else if (!strcasecmp(envUp, "metalfx") || !strcmp(envUp, "1")) opts.upscaler = 1;
+        else if (!strcasecmp(envUp, "metalfx") || !strcasecmp(envUp, "spatial") || !strcmp(envUp, "1")) opts.upscaler = 1;
+        else if ((!strcasecmp(envUp, "temporal") || !strcasecmp(envUp, "metalfx-temporal") || !strcmp(envUp, "2")) && temporalUpscalerAvailable()) opts.upscaler = 2;
     }
     const char *envSharp = getenv("FNV_SHARPNESS");
     if (envSharp && envSharp[0]) {
@@ -1343,9 +1364,15 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
 
     mkLabel(@"Upscaler:", 405 + extraH + fpsH + casH + rsH);
     self.upscalerPopup = mkPopup(403 + extraH + fpsH + casH + rsH);
+    if (temporalUpscalerAvailable()) {
+        [self.upscalerPopup addItemWithTitle:@"MetalFX Temporal"]; self.upscalerPopup.lastItem.tag = 2;
+    }
     [self.upscalerPopup addItemWithTitle:@"MetalFX Spatial"]; self.upscalerPopup.lastItem.tag = 1;
     [self.upscalerPopup addItemWithTitle:@"Bilinear"]; self.upscalerPopup.lastItem.tag = 0;
-    [self.upscalerPopup selectItemWithTag:opts.upscaler];
+    if (![self.upscalerPopup selectItemWithTag:opts.upscaler]) [self.upscalerPopup selectItemWithTag:1];
+    self.upscalerPopup.toolTip = temporalUpscalerAvailable()
+        ? @"MetalFX Temporal upscales the 3D scene with subpixel jitter while keeping the HUD at native resolution (replaces SMAA/FXAA/MSAA). MetalFX Spatial upscales the final frame."
+        : @"MetalFX Spatial upscales the rendered frame to native display resolution.";
     self.upscalerPopup.target = self;
     self.upscalerPopup.action = @selector(upscalerChanged:);
 
@@ -1657,8 +1684,9 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     }
     NSMutableArray<NSString *> *lines = [[text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] mutableCopy];
 
+    BOOL temporalActive = temporalUpscalerAvailable() && opts.upscaler == 2 && opts.renderScale < 100u;
     int msaaSamples = 0;
-    if (isMtld3dBackend()) {
+    if (isMtld3dBackend() && !temporalActive) {
         if (opts.antiAliasing == 3) msaaSamples = 2;
         else if (opts.antiAliasing == 4) msaaSamples = 4;
         else if (opts.antiAliasing == 5) msaaSamples = 8;
@@ -1810,7 +1838,7 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     NSString *fovLog = (opts.fovPreset == 0) ? @"keep" : [NSString stringWithFormat:@"%d/%d", opts.worldFov, opts.firstPersonFov];
     fprintf(stderr, "[display] render %ux%u -> output %ux%u (scale=%u%% upscaler=%s aa=%s); preset=%d tex=%d aniso=%d shadows=%d/%d waterRefl=%d/%d fx=%d dof=%d fov=%s mouse_accel=%d; user=%s; preferences=%s\n",
             fnv_display_width(), fnv_display_height(), outW, outH,
-            opts.renderScale, opts.upscaler == 1 ? "metalfx" : "bilinear",
+            opts.renderScale, opts.upscaler == 2 ? "metalfx-temporal" : (opts.upscaler == 1 ? "metalfx-spatial" : "bilinear"),
             opts.antiAliasing == 1 ? "smaa" : (opts.antiAliasing == 2 ? "fxaa" : (opts.antiAliasing == 3 ? "msaa2x" : (opts.antiAliasing == 4 ? "msaa4x" : (opts.antiAliasing == 5 ? "msaa8x" : "off")))),
             opts.preset, opts.textureSize, opts.anisotropy,
             opts.enableShadows ? 1 : 0, opts.shadowQuality,

@@ -48,7 +48,7 @@ typedef NS_ENUM(NSInteger, FNVDisplayMode) {
 
 typedef struct {
     unsigned renderScale;
-    int upscaler;
+    int upscaler;      // 0=Bilinear, 1=MetalFX Spatial, 2=MetalFX Temporal (FNV mtld3d)
     int antiAliasing;
     FNVDisplayMode displayMode;
     int maxFps;

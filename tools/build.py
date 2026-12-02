@@ -499,7 +499,7 @@ def main():
     sources = [M / 'FNVApp.m', M / 'FNVGameView.m', M / 'FNVPad.c', M / 'FNVDisplay.c', M / 'FNVAppleFG.m', M / 'FNVLSFG.m', M / 'FNVPostProcess.m', H / 'd3d9_metal.m']
     if probe:
         sources += [M / 'FNVProbe.c', M / 'ProbeRuntime.c']
-        sources += [H / (s + '.c') for s in ['d3d9', 'd3d9_mtld3d', 'dinput', 'com', 'gheap', 'input', 'sm2msl']]
+        sources += [H / (s + '.c') for s in ['d3d9', 'd3d9_mtld3d', 'scene_camera', 'dinput', 'com', 'gheap', 'input', 'sm2msl']]
     else:
         sources += [M / profile['options_src'], M / 'FNVModManager.m', M / 'FNVFomodInstaller.m',
                     M / 'FNVPluginSorter.m', M / 'FNVNexusClient.m', M / 'FNVModlistIO.m', M / 'FNVReShade.m',

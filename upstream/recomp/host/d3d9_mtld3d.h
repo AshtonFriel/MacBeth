@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "com.h"
+#include "scene_camera.h"
 
 int d3d9_mtld3d_active(void);
 
@@ -11,6 +12,13 @@ int d3d9_mtld3d_active(void);
 // presented, and is only non-NULL inside the phase-0 present hook.
 void d3d9_mtld3d_set_depth_capture(int enabled);
 void *d3d9_mtld3d_get_present_depth(void);
+
+// Temporal upscaling (MetalFX Temporal). Optional: supports_temporal() is 0 when the dylib lacks the
+// temporal exports, and the other calls are then no-ops. set_temporal_config(NULL) restores the defaults.
+// The scene camera is reported to libmtld3d through macbeth_scene_camera_query (scene_camera.h).
+int d3d9_mtld3d_supports_temporal(void);
+void d3d9_mtld3d_set_temporal_config(const Mtld3dTemporalConfig *cfg);
+int d3d9_mtld3d_scene_cas_active(void);
 void d3d9_mtld3d_create9(CPU *c);
 void d3d9_mtld3d_create9_ex(CPU *c);
 

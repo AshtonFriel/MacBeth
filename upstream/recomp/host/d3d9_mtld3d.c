@@ -45,6 +45,9 @@ typedef int (*MtlD3DPresentHookFn)(uint32_t, void *, void *, void *, void *, voi
 typedef void (*MtlD3DSetPresentHookFn)(MtlD3DPresentHookFn, void *);
 typedef void (*MtlD3DSetDepthCaptureFn)(int);
 typedef void *(*MtlD3DGetPresentDepthFn)(void);
+typedef void (*MtlD3DSetTemporalConfigFn)(const Mtld3dTemporalConfig *);
+typedef void (*MtlD3DSetCameraProviderFn)(Mtld3dCameraProviderFn);
+typedef int (*MtlD3DGetSceneCasActiveFn)(void);
 
 static pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_mode_state = -1; // -1 = unknown, 0 = legacy, 1 = mtld3d
@@ -54,6 +57,10 @@ static Direct3DCreate9ExFn g_host_create9_ex;
 // Optional scene depth exports (NULL when the dylib predates them).
 static MtlD3DSetDepthCaptureFn g_host_set_depth_capture;
 static MtlD3DGetPresentDepthFn g_host_get_present_depth;
+// Optional temporal exports (NULL when the dylib predates them).
+static MtlD3DSetTemporalConfigFn g_host_set_temporal_config;
+static MtlD3DSetCameraProviderFn g_host_set_camera_provider;
+static MtlD3DGetSceneCasActiveFn g_host_get_scene_cas_active;
 static uint64_t g_present_frames;
 
 static const char *game_tag(void) {
@@ -137,6 +144,31 @@ static void configure_mtld3d_env(void) {
     setenv("MTLD3D_CONFIG", cfg, 1);
 }
 
+// Temporal upscaling (MetalFX Temporal) is scene-only: the scene is rendered at fnv_display_scale_percent()
+// while the guest keeps the native output size. Anything else pushes enabled=0 so a stale config never leaks.
+static void push_temporal_config(void) {
+    static const float sharpness_cas[4] = {0.0f, 0.50f, 0.75f, 1.00f};
+    Mtld3dTemporalConfig cfg = {0};
+    cfg.scale_percent = 100u;
+    if (fnv_graphics_upscaler() == FNV_UPSCALER_TEMPORAL && fnv_display_scale_percent() < 100u &&
+        d3d9_mtld3d_supports_temporal()) {
+        int sharpness = fnv_graphics_sharpness();
+        if (sharpness < 0) sharpness = 0;
+        if (sharpness > 3) sharpness = 3;
+        cfg.enabled = 1;
+        cfg.scale_percent = fnv_display_scale_percent();
+        cfg.reactive_enabled = 1;
+        cfg.reactive_radius = 6;
+        cfg.reactive_value = 0.8f;
+        cfg.mip_bias_offset = -0.9f;
+        cfg.cas_sharpness = sharpness_cas[sharpness];
+        cfg.mv_sign = 1.0f;
+        cfg.jitter_sign_x = 1.0f;
+        cfg.jitter_sign_y = 1.0f;
+    }
+    d3d9_mtld3d_set_temporal_config(&cfg);
+}
+
 static int ensure_loaded(void) {
     pthread_mutex_lock(&g_init_mu);
     if (g_host_create9) { pthread_mutex_unlock(&g_init_mu); return 1; }
@@ -179,6 +211,11 @@ static int ensure_loaded(void) {
     }
     g_host_set_depth_capture = (MtlD3DSetDepthCaptureFn)dlsym(g_dylib, "mtld3d_set_depth_capture_enabled");
     g_host_get_present_depth = (MtlD3DGetPresentDepthFn)dlsym(g_dylib, "mtld3d_get_present_depth");
+    g_host_set_temporal_config = (MtlD3DSetTemporalConfigFn)dlsym(g_dylib, "mtld3d_set_temporal_config");
+    g_host_set_camera_provider = (MtlD3DSetCameraProviderFn)dlsym(g_dylib, "mtld3d_set_camera_provider");
+    g_host_get_scene_cas_active = (MtlD3DGetSceneCasActiveFn)dlsym(g_dylib, "mtld3d_get_scene_cas_active");
+    if (g_host_set_camera_provider) g_host_set_camera_provider(macbeth_scene_camera_query);
+    push_temporal_config();
     pthread_mutex_unlock(&g_init_mu);
     return 1;
 }
@@ -191,6 +228,20 @@ void d3d9_mtld3d_set_depth_capture(int enabled) {
 void *d3d9_mtld3d_get_present_depth(void) {
     if (!g_dylib || !g_host_get_present_depth) return NULL;
     return g_host_get_present_depth();
+}
+
+int d3d9_mtld3d_supports_temporal(void) {
+    return g_dylib && g_host_set_temporal_config && g_host_set_camera_provider && g_host_get_scene_cas_active;
+}
+
+void d3d9_mtld3d_set_temporal_config(const Mtld3dTemporalConfig *cfg) {
+    if (!g_dylib || !g_host_set_temporal_config) return;
+    g_host_set_temporal_config(cfg);
+}
+
+int d3d9_mtld3d_scene_cas_active(void) {
+    if (!g_dylib || !g_host_get_scene_cas_active) return 0;
+    return g_host_get_scene_cas_active() != 0;
 }
 
 int d3d9_mtld3d_active(void) {

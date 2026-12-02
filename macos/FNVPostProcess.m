@@ -19,9 +19,11 @@
 extern int fnv_display_refresh(void);
 extern int fnv_display_vsync(void) __attribute__((weak));
 extern int fnv_display_max_fps(void) __attribute__((weak));
+extern unsigned fnv_display_scale_percent(void) __attribute__((weak));
 extern int fnv_graphics_upscaler(void);
 extern int fnv_graphics_aa(void);
 extern int fnv_graphics_sharpness(void) __attribute__((weak));
+extern int d3d9_mtld3d_scene_cas_active(void) __attribute__((weak));
 
 // Native ReShade runtime (Stage R1B / R2B). Weak so probe builds, which do not
 // link macos/FNVReShade.m, keep working unchanged.
@@ -694,9 +696,14 @@ int fnv_mtld3d_present_hook(
         id<CAMetalDrawable> drawable = (__bridge id<CAMetalDrawable>)drawable_p;
         id<MTLTexture> src = (__bridge id<MTLTexture>)source_p;
 
+        int upscaler = fnv_graphics_upscaler();
+        int temporal_on = (upscaler == 2 && (!fnv_display_scale_percent || fnv_display_scale_percent() < 100u));
         int raw_aa = fnv_graphics_aa();
-        int aa = (raw_aa == 1 || raw_aa == 2) ? raw_aa : 0;
-        int cas = fnv_graphics_sharpness ? fnv_graphics_sharpness() : 0;
+        // MetalFX Temporal replaces post-process AA; running SMAA/FXAA degrades subpixel jitter.
+        int aa = (!temporal_on && (raw_aa == 1 || raw_aa == 2)) ? raw_aa : 0;
+        // Skip Present-hook CAS when mtld3d already ran scene-only CAS mid-frame (keeps HUD unsharpened).
+        int scene_cas_ran = (d3d9_mtld3d_scene_cas_active && d3d9_mtld3d_scene_cas_active()) ? 1 : 0;
+        int cas = (!scene_cas_ran && fnv_graphics_sharpness) ? fnv_graphics_sharpness() : 0;
         if (cas < 0 || cas > 3) cas = 0;
         int lsfg_on = (fnv_lsfg_mode() > 0);
         // ReShade: both entry points must be linked AND report an active preset
@@ -715,7 +722,7 @@ int fnv_mtld3d_present_hook(
         int want_rec = (rec_env && rec_env[0] != '\0');
         NSUInteger outW = drawable.texture.width;
         NSUInteger outH = drawable.texture.height;
-        int want_mfx = (fnv_graphics_upscaler() == 1 && (src.width != outW || src.height != outH));
+        int want_mfx = (upscaler == 1 && (src.width != outW || src.height != outH));
 
         // Per-device state first, so a device change resets the depth capture before it is synced.
         pp_reset_device(dev);
@@ -737,8 +744,8 @@ int fnv_mtld3d_present_hook(
             static const char *kCasNames[4] = { "off", "light", "balanced", "strong" };
             fprintf(stderr, "[mtld3d-pp] present hook active (AA=%s, upscaler=%s, CAS=%s, LSFG=%s, rec=%s, ReShade=%s, %lux%lu -> %lux%lu)\n",
                     aa == 1 ? "smaa" : (aa == 2 ? "fxaa" : "off"),
-                    want_mfx ? "metalfx" : "native",
-                    kCasNames[cas],
+                    want_mfx ? "metalfx-spatial" : (temporal_on ? "metalfx-temporal" : "native"),
+                    scene_cas_ran ? "scene-only" : kCasNames[cas],
                     lsfg_on ? "on" : "off",
                     want_rec ? "on" : "off",
                     reshade_on ? "on" : "off",

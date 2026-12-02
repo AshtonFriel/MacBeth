@@ -20,7 +20,7 @@ with tempfile.TemporaryDirectory(prefix='fnv-mtld3d-bridge-') as temp:
               '-I', str(host), '-I', str(root / 'upstream/recomp')]
     objects = []
     sources = [root / 'tests/mtld3d_bridge_test.m', root / 'macos/FNVDisplay.c',
-               *[host / (name + '.c') for name in ['d3d9', 'd3d9_null', 'd3d9_mtld3d', 'gheap', 'com']]]
+               *[host / (name + '.c') for name in ['d3d9', 'd3d9_null', 'd3d9_mtld3d', 'scene_camera', 'gheap', 'com']]]
     for index, source in enumerate(sources):
         obj = work / f'{index}.o'
         language = ['-fobjc-arc'] if source.suffix == '.m' else []
