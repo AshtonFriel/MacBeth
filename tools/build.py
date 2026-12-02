@@ -499,7 +499,9 @@ def main():
         sources += [M / 'FNVProbe.c', M / 'ProbeRuntime.c']
         sources += [H / (s + '.c') for s in ['d3d9', 'd3d9_mtld3d', 'dinput', 'com', 'gheap', 'input', 'sm2msl']]
     else:
-        sources += [M / profile['options_src'], M / 'FNVModManager.m', M / 'FNVAudioMixer.c', M / 'FNVNativeMedia.m', M / 'FNVNativeVideo.m']
+        sources += [M / profile['options_src'], M / 'FNVModManager.m', M / 'FNVFomodInstaller.m',
+                    M / 'FNVPluginSorter.m',
+                    M / 'FNVAudioMixer.c', M / 'FNVNativeMedia.m', M / 'FNVNativeVideo.m']
         if args.game == 'skyrim':
             sources.append(M / 'FNVXAudioMixer.c')
         excluded = {'d3d9_null.c', 'fallback.c'}
