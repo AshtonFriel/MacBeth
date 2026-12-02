@@ -1,7 +1,9 @@
 #import "FNVModManager.h"
 #import "FNVFomodInstaller.h"
+#import "FNVModlistIO.h"
 #import "FNVOptions.h"
 #import "FNVPluginSorter.h"
+#import "FNVNexusClient.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include "shims.h"
@@ -375,7 +377,22 @@ static void FNVEnsureProfileLayout(NSString *storageRoot, NSString *gameDir, NSU
 
 #pragma mark - File enumeration helpers
 
-static void FNVEnumerateFiles(NSString *root, void (^block)(NSString *relPath, NSString *fullPath)) {
+// A file hidden with MO2's convention: "<name>.mohidden". The game's VFS skips these, so conflict
+// resolution, DLL scanning and plugin discovery must skip them as well; only the file browser and
+// the hide/unhide action look at both spellings.
+static BOOL FNVIsHiddenFileName(NSString *path) {
+    return [[path ?: @"" pathExtension] caseInsensitiveCompare:@"mohidden"] == NSOrderedSame;
+}
+
+static NSString *FNVVisibleRelativePath(NSString *relPath) {
+    if (!FNVIsHiddenFileName(relPath)) return relPath;
+    return [relPath stringByDeletingPathExtension];
+}
+
+// includeHidden = YES lists both "<name>" and "<name>.mohidden" (file browser); NO is the game view.
+static void FNVEnumerateFilesEx(NSString *root,
+                                BOOL includeHidden,
+                                void (^block)(NSString *relPath, NSString *fullPath)) {
     if (!FNVIsDirectory(root) || !block) return;
     NSFileManager *fm = NSFileManager.defaultManager;
     NSDirectoryEnumerator<NSString *> *en = [fm enumeratorAtPath:root];
@@ -385,10 +402,15 @@ static void FNVEnumerateFiles(NSString *root, void (^block)(NSString *relPath, N
             [en skipDescendants];
             continue;
         }
+        if (!includeHidden && FNVIsHiddenFileName(rel)) continue;
         BOOL isDir = NO;
         NSString *full = [root stringByAppendingPathComponent:rel];
         if ([fm fileExistsAtPath:full isDirectory:&isDir] && !isDir) block(rel, full);
     }
+}
+
+static void FNVEnumerateFiles(NSString *root, void (^block)(NSString *relPath, NSString *fullPath)) {
+    FNVEnumerateFilesEx(root, NO, block);
 }
 
 static BOOL FNVTreeContainsDLL(NSString *root) {
@@ -744,6 +766,19 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 @property (nonatomic, copy) NSString *installedAt;
 @property (nonatomic) BOOL enabled;
 @property (nonatomic) BOOL hasX86Dll;
+// Phase 3A Nexus metadata. Serialized in modlist.json (older files simply lack the keys).
+@property (nonatomic, copy) NSString *archivePath;   // cached archive under Downloads/<Game>/
+@property (nonatomic) NSInteger nexusModId;
+@property (nonatomic) NSInteger nexusFileId;
+@property (nonatomic, copy) NSString *version;
+@property (nonatomic, copy) NSString *author;
+// Transient: newest version reported by "Check for Updates" (never persisted).
+@property (nonatomic, copy) NSString *latestVersion;
+// Phase 3B: recorded FOMOD wizard selection (serialized only when non-empty).
+@property (nonatomic, strong) NSDictionary *fomodChoices;
+// Phase 3C: a cosmetic category separator that sits in the priority list but is never installed,
+// enabled, hashed for conflicts or fed to the VFS.
+@property (nonatomic) BOOL isSeparator;
 // Transient conflict counters (recomputed on every refresh).
 @property (nonatomic) NSInteger overwriteCount;
 @property (nonatomic) NSInteger overwrittenCount;
@@ -766,11 +801,70 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 @implementation FNVPluginRow
 @end
 
+#pragma mark - Phase 3C: file browser source
+
+// Self-contained data source/delegate for the modal "Browse & Hide Files…" table. It owns no state
+// beyond the row dictionaries, so the browser needs no extra window controller subclass.
+@interface FNVFileBrowserSource : NSObject <NSTableViewDataSource, NSTableViewDelegate>
+@property (nonatomic, strong) NSArray<NSDictionary<NSString *, NSString *> *> *rows;
+@property (nonatomic, weak) NSTableView *table;
+@property (nonatomic, weak) NSWindow *window;
+@property (nonatomic, copy) void (^actionHandler)(NSString *relPath);
+@property (nonatomic, copy) void (^refreshHandler)(void);
+@end
+
+@implementation FNVFileBrowserSource
+- (instancetype)initWithRows:(NSArray<NSDictionary<NSString *, NSString *> *> *)rows {
+    self = [super init];
+    if (self) _rows = rows;
+    return self;
+}
+- (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
+    (void)tableView;
+    return (NSInteger)self.rows.count;
+}
+- (NSView *)tableView:(NSTableView *)tableView
+   viewForTableColumn:(NSTableColumn *)tableColumn
+                  row:(NSInteger)row {
+    (void)tableView;
+    if (row < 0 || row >= (NSInteger)self.rows.count) return [NSTextField labelWithString:@""];
+    NSDictionary<NSString *, NSString *> *item = self.rows[(NSUInteger)row];
+    BOOL isState = [tableColumn.identifier isEqualToString:@"state"];
+    NSTextField *label = [NSTextField labelWithString:isState ? (item[@"state"] ?: @"")
+                                                              : (item[@"path"] ?: @"")];
+    label.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    if (isState) {
+        NSString *state = item[@"state"] ?: @"";
+        label.font = [NSFont systemFontOfSize:11];
+        if ([state isEqualToString:@"Hidden"]) label.textColor = NSColor.tertiaryLabelColor;
+        else if ([state hasPrefix:@"Overwritten"] || [state hasPrefix:@"Overridden"]) {
+            label.textColor = NSColor.systemOrangeColor;
+        } else {
+            label.textColor = NSColor.secondaryLabelColor;
+        }
+    }
+    return label;
+}
+- (void)toggleClicked:(id)sender {
+    (void)sender;
+    NSInteger row = self.table.selectedRow;
+    if (row < 0 || row >= (NSInteger)self.rows.count) return;
+    NSString *path = self.rows[(NSUInteger)row][@"path"];
+    if (path.length && self.actionHandler) self.actionHandler(path);
+}
+- (void)closeClicked:(id)sender {
+    (void)sender;
+    [NSApp stopModal];
+    [self.window orderOut:nil];
+}
+@end
+
 #pragma mark - Manager window controller
 
 // Subclasses NSWindowController so the controller sits in the modal window's responder chain: a
 // plain NSObject cannot receive menu/target actions while [NSApp runModalForWindow:] gates events.
-@interface FNVModManagerWindow : NSWindowController <NSWindowDelegate, NSDraggingDestination, NSTableViewDataSource, NSTableViewDelegate>
+@interface FNVModManagerWindow : NSWindowController <NSWindowDelegate, NSMenuDelegate, NSDraggingDestination,
+                                                  NSTableViewDataSource, NSTableViewDelegate>
 @end
 
 @interface FNVModManagerWindow ()
@@ -793,12 +887,27 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 @property (nonatomic, strong) NSPopUpButton *overwritePopup;
 @property (nonatomic, strong) NSPopUpButton *profilesActionPopup;
 @property (nonatomic, strong) NSPopUpButton *profilePopup;
+@property (nonatomic, strong) NSPopUpButton *nexusPopup;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, NSArray<NSNumber *> *> *conflictOwners;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, FNVModEntry *> *modsById;
 @property (nonatomic, strong) NSMutableArray<NSArray<NSString *> *> *modFileLists;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, FNVTes4Info *> *pluginInfoCache;
 @property (nonatomic, copy) NSDictionary<NSString *, NSString *> *lootNotes;  // lowercase plugin -> LOOT notes
+@property (nonatomic, copy) NSDictionary<NSString *, NSDictionary *> *lootUserRules;  // userlist.json cache
 @property (nonatomic) NSInteger renameRow;
+// Phase 3C: instant search. Each array maps a visible table row to a real index into self.mods /
+// self.plugins; an empty search field means "identity" (see rebuildFilteredIndices).
+@property (nonatomic, strong) NSArray<NSNumber *> *filteredModIndices;
+@property (nonatomic, strong) NSArray<NSNumber *> *filteredPluginIndices;
+@property (nonatomic, copy) NSString *modFilter;
+@property (nonatomic, copy) NSString *pluginFilter;
+@property (nonatomic, strong) NSSearchField *modsSearchField;
+@property (nonatomic, strong) NSSearchField *pluginsSearchField;
+// Phase 3C: per-profile saves & INI isolation, persisted in the active profile's modlist.json.
+@property (nonatomic) BOOL profileSpecificSaves;
+@property (nonatomic) BOOL profileSpecificIni;
+@property (nonatomic) BOOL busy;         // a Nexus download / update check is running
+@property (nonatomic) BOOL closed;
 @end
 
 @implementation FNVModManagerWindow
@@ -826,6 +935,10 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     _modFileLists = [NSMutableArray array];
     _pluginInfoCache = [NSMutableDictionary dictionary];
     _renameRow = -1;
+    _filteredModIndices = @[];
+    _filteredPluginIndices = @[];
+    _modFilter = @"";
+    _pluginFilter = @"";
     _archiveInvalidation = FNVDefaultArchiveInvalidation(_gameDir);
     [self loadState];
     return self;
@@ -845,6 +958,11 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     self.window = window;
     // Accept archives dropped anywhere on the manager window, not just on the mods table.
     [window registerForDraggedTypes:@[NSPasteboardTypeFileURL]];
+    // An nxm:// link opened while this window is up is handled live (see +handleNxmURL:...).
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(nxmURLNotification:)
+                                               name:FNVModManagerNxmURLNotification
+                                             object:nil];
 
     NSView *content = window.contentView;
     content.autoresizesSubviews = YES;
@@ -854,26 +972,55 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     topBar.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
     [content addSubview:topBar];
 
-    NSButton *installButton = [NSButton buttonWithTitle:@"+ Install Archive..." target:self action:@selector(installArchiveClicked:)];
-    installButton.frame = NSMakeRect(14, 7, 144, 30);
+    NSButton *installButton = [NSButton buttonWithTitle:@"+ Install…" target:self action:@selector(installArchiveClicked:)];
+    installButton.frame = NSMakeRect(12, 7, 96, 30);
     installButton.toolTip = @"Install a mod archive (.zip, .7z, .rar, .tar, .tar.gz, .tar.xz, .tar.bz2)";
     [topBar addSubview:installButton];
 
     NSButton *removeButton = [NSButton buttonWithTitle:@"Remove" target:self action:@selector(removeModClicked:)];
-    removeButton.frame = NSMakeRect(164, 7, 70, 30);
+    removeButton.frame = NSMakeRect(112, 7, 66, 30);
     [topBar addSubview:removeButton];
 
     NSButton *refreshButton = [NSButton buttonWithTitle:@"Refresh" target:self action:@selector(refreshClicked:)];
-    refreshButton.frame = NSMakeRect(240, 7, 70, 30);
+    refreshButton.frame = NSMakeRect(182, 7, 64, 30);
     [topBar addSubview:refreshButton];
 
+    // Nexus actions live in a pull-down NSPopUpButton for the same reason as Profiles… below: only
+    // a real NSControl inside the modal window fires reliably under [NSApp runModalForWindow:].
+    self.nexusPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(250, 8, 84, 26) pullsDown:YES];
+    self.nexusPopup.toolTip = @"Download from an nxm:// link or URL, check installed mods for updates, "
+                              @"open the downloads folder, or store your Nexus API key.";
+    NSMenu *nexusMenu = self.nexusPopup.menu;
+    nexusMenu.autoenablesItems = NO;
+    [self.nexusPopup addItemWithTitle:@"Nexus…"];   // item 0: the pull-down title
+    NSMenuItem *nxmItem = [nexusMenu addItemWithTitle:@"Download from NXM / URL..."
+                                               action:NULL
+                                        keyEquivalent:@""];
+    nxmItem.tag = 1;
+    NSMenuItem *updateItem = [nexusMenu addItemWithTitle:@"Check for Updates"
+                                                  action:NULL
+                                           keyEquivalent:@""];
+    updateItem.tag = 2;
+    NSMenuItem *downloadsItem = [nexusMenu addItemWithTitle:@"Open Downloads Folder"
+                                                     action:NULL
+                                              keyEquivalent:@""];
+    downloadsItem.tag = 3;
+    [nexusMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *settingsItem = [nexusMenu addItemWithTitle:@"Nexus Settings (API Key)..."
+                                                    action:NULL
+                                             keyEquivalent:@""];
+    settingsItem.tag = 4;
+    self.nexusPopup.target = self;
+    self.nexusPopup.action = @selector(nexusPopupAction:);
+    [topBar addSubview:self.nexusPopup];
+
     NSTextField *profileLabel = [NSTextField labelWithString:@"Profile:"];
-    profileLabel.frame = NSMakeRect(320, 13, 48, 16);
+    profileLabel.frame = NSMakeRect(340, 13, 46, 16);
     profileLabel.font = [NSFont systemFontOfSize:12];
     profileLabel.textColor = NSColor.secondaryLabelColor;
     [topBar addSubview:profileLabel];
 
-    self.profilePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(370, 8, 132, 26) pullsDown:NO];
+    self.profilePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(388, 8, 122, 26) pullsDown:NO];
     self.profilePopup.target = self;
     self.profilePopup.action = @selector(profilePopupChanged:);
     self.profilePopup.toolTip = @"Active mod profile. Profiles share the mods folder but keep their own "
@@ -883,7 +1030,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
     // A pull-down NSPopUpButton is a real NSControl inside the modal window, so its items always
     // fire under [NSApp runModalForWindow:] (a detached popUpMenuPositioningItem: menu does not).
-    self.profilesActionPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(508, 8, 92, 26)
+    self.profilesActionPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(514, 8, 86, 26)
                                                           pullsDown:YES];
     self.profilesActionPopup.toolTip = @"Create, clone, rename or delete mod profiles";
     NSMenu *profilesMenu = self.profilesActionPopup.menu;
@@ -904,6 +1051,22 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
         [profilesMenu addItemWithTitle:@"Delete Profile..." action:NULL keyEquivalent:@""];
     deleteProfileItem.tag = 4;
     deleteProfileItem.enabled = NO;
+    // Phase 3B: portable modlist interchange and third-party list inspection.
+    [profilesMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *exportModlistItem =
+        [profilesMenu addItemWithTitle:@"Export Modlist (.macbethlist)..." action:NULL keyEquivalent:@""];
+    exportModlistItem.tag = 10;
+    NSMenuItem *importModlistItem =
+        [profilesMenu addItemWithTitle:@"Import Modlist (.macbethlist)..." action:NULL keyEquivalent:@""];
+    importModlistItem.tag = 11;
+    NSMenuItem *inspectModlistItem =
+        [profilesMenu addItemWithTitle:@"Inspect Wabbajack / Collection..." action:NULL keyEquivalent:@""];
+    inspectModlistItem.tag = 12;
+    // Phase 3C: per-profile save-game and INI isolation.
+    [profilesMenu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *profileSettingsItem =
+        [profilesMenu addItemWithTitle:@"Profile Settings..." action:NULL keyEquivalent:@""];
+    profileSettingsItem.tag = 5;
     self.profilesActionPopup.target = self;
     self.profilesActionPopup.action = @selector(profilesPopupAction:);
     [topBar addSubview:self.profilesActionPopup];
@@ -1011,11 +1174,23 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     pane.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
     NSTextField *title = [NSTextField labelWithString:@"Mods — Priority Order (bottom / higher # wins)"];
-    title.frame = NSMakeRect(12, frame.size.height - 26, frame.size.width - 24, 18);
+    title.frame = NSMakeRect(12, frame.size.height - 26, frame.size.width - 24 - 162, 18);
     title.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
     title.textColor = NSColor.secondaryLabelColor;
     title.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    title.lineBreakMode = NSLineBreakByTruncatingTail;
     [pane addSubview:title];
+
+    // Phase 3C: instant search. It filters the *view*; the real priority order is untouched.
+    NSSearchField *search = [[NSSearchField alloc] initWithFrame:
+        NSMakeRect(frame.size.width - 162, frame.size.height - 28, 150, 22)];
+    search.placeholderString = @"Filter mods...";
+    search.toolTip = @"Filter the mod list by name or folder id (reordering is disabled while filtering)";
+    search.target = self;
+    search.action = @selector(modSearchChanged:);
+    search.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+    [pane addSubview:search];
+    self.modsSearchField = search;
 
     NSTableView *table = [self makeTableWithColumns:@[
         @[@"check", @"✓", @34.0],
@@ -1065,11 +1240,23 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     pane.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
 
     NSTextField *title = [NSTextField labelWithString:@"Plugins — Load Order (plugins.txt)"];
-    title.frame = NSMakeRect(12, frame.size.height - 26, frame.size.width - 24, 18);
+    title.frame = NSMakeRect(12, frame.size.height - 26, frame.size.width - 24 - 162, 18);
     title.font = [NSFont systemFontOfSize:11 weight:NSFontWeightSemibold];
     title.textColor = NSColor.secondaryLabelColor;
     title.autoresizingMask = NSViewWidthSizable | NSViewMinYMargin;
+    title.lineBreakMode = NSLineBreakByTruncatingTail;
     [pane addSubview:title];
+
+    // Phase 3C: instant search over plugin name and origin.
+    NSSearchField *search = [[NSSearchField alloc] initWithFrame:
+        NSMakeRect(frame.size.width - 162, frame.size.height - 28, 150, 22)];
+    search.placeholderString = @"Filter plugins...";
+    search.toolTip = @"Filter the load order by plugin name (reordering is disabled while filtering)";
+    search.target = self;
+    search.action = @selector(pluginSearchChanged:);
+    search.autoresizingMask = NSViewMinXMargin | NSViewMinYMargin;
+    [pane addSubview:search];
+    self.pluginsSearchField = search;
 
     NSTableView *table = [self makeTableWithColumns:@[
         @[@"check", @"✓", @30.0],
@@ -1172,6 +1359,8 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
     NSDictionary *json = FNVLoadModlist(self.modlistPath) ?: @{};
     self.archiveInvalidation = FNVModlistArchiveInvalidation(json, self.gameDir);
+    self.profileSpecificSaves = json[@"profileSpecificSaves"] ? [json[@"profileSpecificSaves"] boolValue] : NO;
+    self.profileSpecificIni = json[@"profileSpecificIni"] ? [json[@"profileSpecificIni"] boolValue] : NO;
 
     [self.mods removeAllObjects];
     [self.modsById removeAllObjects];
@@ -1188,6 +1377,26 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
         entry.installedAt = [stamp isKindOfClass:NSString.class] ? stamp : @"";
         entry.enabled = item[@"enabled"] ? [item[@"enabled"] boolValue] : YES;
         entry.hasX86Dll = item[@"hasX86Dll"] ? [item[@"hasX86Dll"] boolValue] : NO;
+        NSString *archivePath = item[@"archivePath"];
+        entry.archivePath = [archivePath isKindOfClass:NSString.class] ? archivePath : @"";
+        id nexusModId = item[@"nexusModId"];
+        entry.nexusModId = [nexusModId respondsToSelector:@selector(integerValue)]
+            ? [nexusModId integerValue] : 0;
+        id nexusFileId = item[@"nexusFileId"];
+        entry.nexusFileId = [nexusFileId respondsToSelector:@selector(integerValue)]
+            ? [nexusFileId integerValue] : 0;
+        NSString *version = item[@"version"];
+        entry.version = [version isKindOfClass:NSString.class] ? version : @"";
+        NSString *author = item[@"author"];
+        entry.author = [author isKindOfClass:NSString.class] ? author : @"";
+        NSDictionary *choices = item[@"fomodChoices"];
+        entry.fomodChoices = [choices isKindOfClass:NSDictionary.class] && choices.count ? choices : nil;
+        entry.isSeparator = item[@"separator"] ? [item[@"separator"] boolValue] : NO;
+        if (entry.nexusModId == 0) {
+            NSString *archiveName = entry.archivePath.length ? entry.archivePath.lastPathComponent
+                                                             : entry.archive;
+            entry.nexusModId = [FNVNexusClient guessModIdFromArchiveFilename:archiveName];
+        }
         [self.mods addObject:entry];
         self.modsById[identifier.lowercaseString] = entry;
     }
@@ -1241,26 +1450,56 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
         entry.installedAt = stamp ?: @"";
         entry.enabled = NO;   // discovered, never silently activated in this profile
         entry.hasX86Dll = known[@"hasX86Dll"] ? [known[@"hasX86Dll"] boolValue] : FNVTreeContainsDLL(dir);
+        NSDictionary *knownChoices = known[@"fomodChoices"];
+        entry.fomodChoices = [knownChoices isKindOfClass:NSDictionary.class] && knownChoices.count
+            ? knownChoices : nil;
+        NSString *archivePath = known[@"archivePath"];
+        entry.archivePath = [archivePath isKindOfClass:NSString.class] ? archivePath : @"";
+        id nexusModId = known[@"nexusModId"];
+        entry.nexusModId = [nexusModId respondsToSelector:@selector(integerValue)]
+            ? [nexusModId integerValue] : 0;
+        id nexusFileId = known[@"nexusFileId"];
+        entry.nexusFileId = [nexusFileId respondsToSelector:@selector(integerValue)]
+            ? [nexusFileId integerValue] : 0;
+        NSString *version = known[@"version"];
+        entry.version = [version isKindOfClass:NSString.class] ? version : @"";
+        NSString *author = known[@"author"];
+        entry.author = [author isKindOfClass:NSString.class] ? author : @"";
         [self.mods addObject:entry];
         self.modsById[leaf.lowercaseString] = entry;
     }
 }
 
+// Serializes one mod entry for modlist.json. The Phase 3B fomodChoices key is emitted only when a
+// FOMOD wizard selection was recorded, so older MacBeth builds keep reading the file unchanged.
+static NSDictionary *FNVModEntryJSON(FNVModEntry *entry, BOOL enabled) {
+    NSMutableDictionary *item = [NSMutableDictionary dictionary];
+    item[@"id"] = entry.identifier ?: @"";
+    item[@"name"] = entry.name ?: entry.identifier ?: @"";
+    item[@"enabled"] = @(enabled);
+    item[@"archive"] = entry.archive ?: @"";
+    item[@"installedAt"] = entry.installedAt ?: @"";
+    item[@"hasX86Dll"] = @(entry.hasX86Dll);
+    item[@"archivePath"] = entry.archivePath ?: @"";
+    item[@"nexusModId"] = @(entry.nexusModId);
+    item[@"nexusFileId"] = @(entry.nexusFileId);
+    item[@"version"] = entry.version ?: @"";
+    item[@"author"] = entry.author ?: @"";
+    if (entry.fomodChoices.count > 0) item[@"fomodChoices"] = entry.fomodChoices;
+    if (entry.isSeparator) item[@"separator"] = @YES;   // omitted when false: older files stay valid
+    return item;
+}
+
 - (void)saveState {
     NSMutableArray<NSDictionary *> *mods = [NSMutableArray array];
     for (FNVModEntry *entry in self.mods) {
-        [mods addObject:@{
-            @"id": entry.identifier ?: @"",
-            @"name": entry.name ?: entry.identifier ?: @"",
-            @"enabled": @(entry.enabled),
-            @"archive": entry.archive ?: @"",
-            @"installedAt": entry.installedAt ?: @"",
-            @"hasX86Dll": @(entry.hasX86Dll),
-        }];
+        [mods addObject:FNVModEntryJSON(entry, entry.enabled)];
     }
     NSDictionary *json = @{
         @"version": @1,
         @"archiveInvalidation": @(self.archiveInvalidation),
+        @"profileSpecificSaves": @(self.profileSpecificSaves),
+        @"profileSpecificIni": @(self.profileSpecificIni),
         @"mods": mods,
         @"manualPlugins": self.manualPlugins ?: @[],
     };
@@ -1310,6 +1549,130 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
 #pragma mark Refresh
 
+// ---- Phase 3C: instant search / filtered row mapping -----------------------------------------
+// Every table callback works in *visible* rows and translates through these helpers, so a filtered
+// list never mis-addresses a checkbox, a context menu or a drag.
+static BOOL FNVIndexOfVisibleRow(NSArray<NSNumber *> *map, NSUInteger total, NSInteger row, NSUInteger *out) {
+    if (row < 0) return NO;
+    NSUInteger visible = (NSUInteger)row;
+    if (map.count == 0 && total == 0) return NO;
+    NSUInteger real = 0;
+    if (map.count) {
+        if (visible >= map.count) return NO;
+        real = map[visible].unsignedIntegerValue;
+    } else {
+        if (visible >= total) return NO;
+        real = visible;
+    }
+    if (real >= total) return NO;
+    if (out) *out = real;
+    return YES;
+}
+
+// True when a search string is active: reordering a filtered view would scramble the real order.
+- (BOOL)modsFiltered { return self.modFilter.length > 0; }
+- (BOOL)pluginsFiltered { return self.pluginFilter.length > 0; }
+
+- (NSUInteger)visibleModCount {
+    return self.modsFiltered ? self.filteredModIndices.count : self.mods.count;
+}
+
+- (NSUInteger)visiblePluginCount {
+    return self.pluginsFiltered ? self.filteredPluginIndices.count : self.plugins.count;
+}
+
+- (NSInteger)realModIndexForVisibleRow:(NSInteger)row {
+    NSUInteger real = 0;
+    if (!FNVIndexOfVisibleRow(self.filteredModIndices, self.mods.count, row, &real)) return -1;
+    return (NSInteger)real;
+}
+
+- (NSInteger)realPluginIndexForVisibleRow:(NSInteger)row {
+    NSUInteger real = 0;
+    if (!FNVIndexOfVisibleRow(self.filteredPluginIndices, self.plugins.count, row, &real)) return -1;
+    return (NSInteger)real;
+}
+
+// Visible row that currently shows `real`, or -1 when the filter hides it.
+- (NSInteger)visibleRowForRealModIndex:(NSInteger)real {
+    if (real < 0) return -1;
+    if (!self.modsFiltered) return real;
+    for (NSUInteger i = 0; i < self.filteredModIndices.count; i++) {
+        if ((NSInteger)self.filteredModIndices[i].unsignedIntegerValue == real) return (NSInteger)i;
+    }
+    return -1;
+}
+
+- (NSInteger)visibleRowForRealPluginIndex:(NSInteger)real {
+    if (real < 0) return -1;
+    if (!self.pluginsFiltered) return real;
+    for (NSUInteger i = 0; i < self.filteredPluginIndices.count; i++) {
+        if ((NSInteger)self.filteredPluginIndices[i].unsignedIntegerValue == real) return (NSInteger)i;
+    }
+    return -1;
+}
+
+static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
+    if (needle.length == 0) return YES;
+    for (NSString *hay in haystacks) {
+        if (hay.length == 0) continue;
+        if ([hay rangeOfString:needle options:NSCaseInsensitiveSearch].location != NSNotFound) return YES;
+    }
+    return NO;
+}
+
+- (void)rebuildFilteredIndices {
+    NSString *modNeedle = self.modFilter ?: @"";
+    NSMutableArray<NSNumber *> *mods = [NSMutableArray array];
+    if (modNeedle.length == 0) {
+        for (NSUInteger i = 0; i < self.mods.count; i++) [mods addObject:@(i)];
+    } else {
+        for (NSUInteger i = 0; i < self.mods.count; i++) {
+            FNVModEntry *entry = self.mods[i];
+            if (FNVSearchMatches(modNeedle, @[entry.name ?: @"", entry.identifier ?: @""])) {
+                [mods addObject:@(i)];
+            }
+        }
+    }
+    self.filteredModIndices = mods;
+
+    NSString *pluginNeedle = self.pluginFilter ?: @"";
+    NSMutableArray<NSNumber *> *plugins = [NSMutableArray array];
+    if (pluginNeedle.length == 0) {
+        for (NSUInteger i = 0; i < self.plugins.count; i++) [plugins addObject:@(i)];
+    } else {
+        for (NSUInteger i = 0; i < self.plugins.count; i++) {
+            FNVPluginRow *row = self.plugins[i];
+            if (FNVSearchMatches(pluginNeedle, @[row.name ?: @"", row.origin ?: @""])) {
+                [plugins addObject:@(i)];
+            }
+        }
+    }
+    self.filteredPluginIndices = plugins;
+}
+
+- (void)modSearchChanged:(NSSearchField *)sender {
+    self.modFilter = sender.stringValue ?: @"";
+    [self rebuildFilteredIndices];
+    [self.modsTable reloadData];
+}
+
+- (void)pluginSearchChanged:(NSSearchField *)sender {
+    self.pluginFilter = sender.stringValue ?: @"";
+    [self rebuildFilteredIndices];
+    [self.pluginsTable reloadData];
+}
+
+- (FNVModEntry *)visibleModAtRow:(NSInteger)row {
+    NSInteger real = [self realModIndexForVisibleRow:row];
+    return real < 0 ? nil : self.mods[(NSUInteger)real];
+}
+
+- (FNVPluginRow *)visiblePluginAtRow:(NSInteger)row {
+    NSInteger real = [self realPluginIndexForVisibleRow:row];
+    return real < 0 ? nil : self.plugins[(NSUInteger)real];
+}
+
 - (FNVModEntry *)modAtRow:(NSInteger)row {
     if (row < 0 || row >= (NSInteger)self.mods.count) return nil;
     return self.mods[(NSUInteger)row];
@@ -1320,15 +1683,43 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     return self.plugins[(NSUInteger)row];
 }
 
+// Row under the cursor (context menu) or else the selection, resolved through the active filter.
+- (FNVModEntry *)targetedMod {
+    NSInteger row = self.modsTable.clickedRow;
+    if (row < 0) row = self.modsTable.selectedRow;
+    return [self visibleModAtRow:row];
+}
+
+- (FNVPluginRow *)targetedPlugin {
+    NSInteger row = self.pluginsTable.clickedRow;
+    if (row < 0) row = self.pluginsTable.selectedRow;
+    return [self visiblePluginAtRow:row];
+}
+
+- (NSInteger)targetedModVisibleRow {
+    NSInteger row = self.modsTable.clickedRow;
+    if (row < 0) row = self.modsTable.selectedRow;
+    return row;
+}
+
+- (NSInteger)targetedPluginVisibleRow {
+    NSInteger row = self.pluginsTable.clickedRow;
+    if (row < 0) row = self.pluginsTable.selectedRow;
+    return row;
+}
+
 - (void)reloadMods {
     [self recomputeConflicts];
+    [self rebuildFilteredIndices];
     [self.modsTable reloadData];
     [self updateSummary];
 }
 
 - (void)updateSummary {
-    NSUInteger active = 0;
+    NSUInteger active = 0, modCount = 0;
     for (FNVModEntry *entry in self.mods) {
+        if (entry.isSeparator) continue;          // separators are not mods
+        modCount++;
         if (entry.enabled) active++;
     }
     NSUInteger pluginCount = 0;
@@ -1337,7 +1728,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     }
     self.summaryLabel.stringValue = [NSString stringWithFormat:@"%@ · %lu mods (%lu active) · %lu plugins",
                                      self.activeProfile ?: kFNVDefaultProfileName,
-                                     (unsigned long)self.mods.count, (unsigned long)active,
+                                     (unsigned long)modCount, (unsigned long)active,
                                      (unsigned long)pluginCount];
     [self updateOverwriteButton];
 }
@@ -1384,7 +1775,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     NSMutableArray<NSArray<NSString *> *> *lists = [NSMutableArray arrayWithCapacity:self.mods.count];
     for (NSUInteger index = 0; index < self.mods.count; index++) {
         FNVModEntry *entry = self.mods[index];
-        if (!entry.enabled || !FNVIsDirectory([self modPathForEntry:entry])) {
+        if (!entry.enabled || entry.isSeparator || !FNVIsDirectory([self modPathForEntry:entry])) {
             [lists addObject:@[]];
             continue;
         }
@@ -1428,6 +1819,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 - (void)reloadPlugins {
     [self rebuildPluginRows];
     [self validatePlugins];
+    [self rebuildFilteredIndices];
     [self.pluginsTable reloadData];
     [self updateSummary];
 }
@@ -1471,11 +1863,12 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     }
     // Enabled mods, ascending priority: only top-level Data/ plugins are loaded by the engine.
     for (FNVModEntry *entry in self.mods) {
-        if (!entry.enabled) continue;
+        if (!entry.enabled || entry.isSeparator) continue;
         NSString *root = [self modPathForEntry:entry];
         if (!FNVIsDirectory(root)) continue;
         NSString *label = entry.name.length ? entry.name : entry.identifier;
         for (NSString *leaf in [fm contentsOfDirectoryAtPath:root error:NULL]) {
+            if (FNVIsHiddenFileName(leaf)) continue;          // "Foo.esp.mohidden" is hidden
             NSString *fullPath = [root stringByAppendingPathComponent:leaf];
             if (FNVIsDirectory(fullPath)) continue;
             NSString *ext = leaf.pathExtension.lowercaseString;
@@ -1486,6 +1879,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     }
     // Runtime overwrite folder (top-level only).
     for (NSString *leaf in [fm contentsOfDirectoryAtPath:self.overwriteDir error:NULL]) {
+        if (FNVIsHiddenFileName(leaf)) continue;
         NSString *fullPath = [self.overwriteDir stringByAppendingPathComponent:leaf];
         if (FNVIsDirectory(fullPath)) continue;
         NSString *ext = leaf.pathExtension.lowercaseString;
@@ -1545,6 +1939,27 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     self.plugins = rows;
     [self.pluginInfoCache removeAllObjects];
     self.lootNotes = @{};   // stale once the discovered plugin set changes
+    self.lootUserRules = [FNVPluginSorter loadUserRulesForGameDir:self.gameDir];
+}
+
+// A plugin's persisted user rule summary, or nil. Reads the cache filled by rebuildPluginRows so
+// rendering a long table never re-reads userlist.json per row.
+- (NSString *)userRuleSummaryForPluginName:(NSString *)pluginName {
+    if (pluginName.length == 0) return nil;
+    NSDictionary *rule = self.lootUserRules[pluginName.lowercaseString];
+    if (rule.count == 0) return nil;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSString *group = [rule[@"group"] isKindOfClass:NSString.class] ? rule[@"group"] : nil;
+    if (group.length) [parts addObject:[NSString stringWithFormat:@"group=%@", group]];
+    NSArray<NSString *> *after = [rule[@"after"] isKindOfClass:NSArray.class] ? rule[@"after"] : nil;
+    if (after.count) [parts addObject:[NSString stringWithFormat:@"after=%@",
+                                       [after componentsJoinedByString:@", "]]];
+    if (parts.count == 0) return nil;
+    return [NSString stringWithFormat:@"LOOT user rule: %@", [parts componentsJoinedByString:@", "]];
+}
+
+- (NSString *)userRuleSummaryForPlugin:(NSString *)pluginName {
+    return [self userRuleSummaryForPluginName:pluginName];
 }
 
 - (void)validatePlugins {
@@ -1604,7 +2019,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 #pragma mark Table data source / delegate
 
 - (NSInteger)numberOfRowsInTableView:(NSTableView *)tableView {
-    return (NSInteger)(tableView == self.modsTable ? self.mods.count : self.plugins.count);
+    return (NSInteger)(tableView == self.modsTable ? [self visibleModCount] : [self visiblePluginCount]);
 }
 
 - (NSView *)tableView:(NSTableView *)tableView viewForTableColumn:(NSTableColumn *)tableColumn row:(NSInteger)row {
@@ -1614,13 +2029,15 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     if ([identifier isEqualToString:@"check"]) {
         NSButton *check = [NSButton checkboxWithTitle:@"" target:self
                                                action:isMods ? @selector(modEnabledToggled:) : @selector(pluginEnabledToggled:)];
-        check.tag = row;
+        check.tag = row;                       // a *visible* row: the toggles map it back
         check.allowsMixedState = NO;
         if (isMods) {
-            FNVModEntry *entry = [self modAtRow:row];
+            FNVModEntry *entry = [self visibleModAtRow:row];
+            if (!entry) return [NSView new];
+            if (entry.isSeparator) return [NSView new];       // a separator has no checkbox
             check.state = entry.enabled ? NSControlStateValueOn : NSControlStateValueOff;
         } else {
-            FNVPluginRow *plugin = [self pluginAtRow:row];
+            FNVPluginRow *plugin = [self visiblePluginAtRow:row];
             check.state = plugin.enabled ? NSControlStateValueOn : NSControlStateValueOff;
             check.enabled = !plugin.pinned;
         }
@@ -1628,15 +2045,33 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     }
 
     if (isMods) {
-        FNVModEntry *entry = [self modAtRow:row];
+        FNVModEntry *entry = [self visibleModAtRow:row];
         if (!entry) return [NSTextField labelWithString:@""];
+        NSInteger realRow = [self realModIndexForVisibleRow:row];
         if ([identifier isEqualToString:@"index"]) {
-            NSTextField *label = [NSTextField labelWithString:[NSString stringWithFormat:@"%ld", (long)row]];
+            if (entry.isSeparator) {
+                NSTextField *dash = [NSTextField labelWithString:@"—"];
+                dash.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
+                dash.textColor = NSColor.tertiaryLabelColor;
+                return dash;
+            }
+            NSTextField *label = [NSTextField labelWithString:[NSString stringWithFormat:@"%ld", (long)realRow]];
             label.font = [NSFont monospacedDigitSystemFontOfSize:11 weight:NSFontWeightRegular];
             label.textColor = NSColor.secondaryLabelColor;
             return label;
         }
         if ([identifier isEqualToString:@"name"]) {
+            if (entry.isSeparator) {
+                // "── Name ──" in the accent colour: a category header, not a mod.
+                NSString *title = entry.name.length ? entry.name : @"Category";
+                NSTextField *header = [NSTextField labelWithString:
+                    [NSString stringWithFormat:@"── %@ ──", title]];
+                header.font = [NSFont boldSystemFontOfSize:12];
+                header.textColor = NSColor.controlAccentColor ?: NSColor.secondaryLabelColor;
+                header.lineBreakMode = NSLineBreakByTruncatingTail;
+                header.toolTip = @"Category separator — a visual divider in the priority list";
+                return header;
+            }
             NSTextField *label = [NSTextField labelWithString:entry.name ?: entry.identifier];
             label.lineBreakMode = NSLineBreakByTruncatingMiddle;
             if (!entry.enabled) label.textColor = NSColor.tertiaryLabelColor;
@@ -1644,8 +2079,14 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
             if (entry.archive.length) [tips addObject:[NSString stringWithFormat:@"Archive: %@", entry.archive]];
             if (entry.installedAt.length) [tips addObject:[NSString stringWithFormat:@"Installed: %@", entry.installedAt]];
             [tips addObject:[NSString stringWithFormat:@"Priority %ld of %lu (higher wins conflicts)",
-                             (long)row, (unsigned long)self.mods.count]];
+                             (long)realRow, (unsigned long)self.mods.count]];
             label.toolTip = [tips componentsJoinedByString:@"\n"];
+            return label;
+        }
+        if (entry.isSeparator) {
+            NSTextField *label = [NSTextField labelWithString:@"Separator"];
+            label.font = [NSFont systemFontOfSize:11];
+            label.textColor = NSColor.tertiaryLabelColor;
             return label;
         }
         // status
@@ -1654,9 +2095,20 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
         else if (entry.overwriteCount > 0) [status appendString:@"▲ "];
         else if (entry.overwrittenCount > 0) [status appendString:@"▼ "];
         if (entry.hasX86Dll) [status appendString:@"⚠️ DLL"];
+        BOOL updateAvailable = entry.latestVersion.length > 0 &&
+            [FNVNexusClient isRemoteVersion:entry.latestVersion newerThanLocal:entry.version];
+        if (updateAvailable) {
+            if (status.length > 0) [status appendString:@" "];
+            [status appendString:@"⬆"];
+        }
         NSTextField *label = [NSTextField labelWithString:status];
         label.font = [NSFont systemFontOfSize:11];
         NSMutableArray<NSString *> *tips = [NSMutableArray array];
+        if (updateAvailable) {
+            NSString *local = entry.version.length ? entry.version : @"unknown";
+            [tips addObject:[NSString stringWithFormat:@"Update available: v%@ -> v%@",
+                                                       local, entry.latestVersion]];
+        }
         if (entry.overwriteCount) [tips addObject:[NSString stringWithFormat:@"Overwrites %ld file(s) from lower-priority mods", (long)entry.overwriteCount]];
         if (entry.overwrittenCount) [tips addObject:[NSString stringWithFormat:@"%ld file(s) are overridden by higher-priority mods", (long)entry.overwrittenCount]];
         if (entry.hasX86Dll) [tips addObject:@"Contains Windows x86 .dll plugins that cannot load natively on Apple silicon"];
@@ -1665,7 +2117,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
         return label;
     }
 
-    FNVPluginRow *plugin = [self pluginAtRow:row];
+    FNVPluginRow *plugin = [self visiblePluginAtRow:row];
     if (!plugin) return [NSTextField labelWithString:@""];
     if ([identifier isEqualToString:@"index"]) {
         NSString *text = @"—";
@@ -1687,6 +2139,12 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
         label.lineBreakMode = NSLineBreakByTruncatingMiddle;
         // Missing-master diagnostics win; otherwise append any LOOT masterlist notes.
         NSString *lootNote = self.lootNotes[plugin.name.lowercaseString];
+        NSString *userNote = [self userRuleSummaryForPlugin:plugin.name];
+        if (userNote.length) {
+            lootNote = lootNote.length
+                ? [NSString stringWithFormat:@"%@\n\n%@", userNote, lootNote]
+                : userNote;
+        }
         if (plugin.note.length && lootNote.length &&
             ![plugin.note hasPrefix:@"Missing master"]) {
             label.toolTip = [NSString stringWithFormat:@"%@\n\nLOOT:\n%@", plugin.note, lootNote];
@@ -1712,6 +2170,8 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
 - (id<NSPasteboardWriting>)tableView:(NSTableView *)tableView pasteboardWriterForRow:(NSInteger)row {
     BOOL isMods = (tableView == self.modsTable);
+    // A filtered list is display-only: reordering it would corrupt the real priority order.
+    if (isMods ? [self modsFiltered] : [self pluginsFiltered]) return nil;
     if (!isMods) {
         FNVPluginRow *plugin = [self pluginAtRow:row];
         if (!plugin || plugin.pinned) return nil;
@@ -1738,6 +2198,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
         return NSDragOperationNone;
     }
     if (![pasteboard availableTypeFromArray:@[rowType]]) return NSDragOperationNone;
+    if (isMods ? [self modsFiltered] : [self pluginsFiltered]) return NSDragOperationNone;
     if (!isMods && row < 1) return NSDragOperationNone;   // keep the base master pinned at 0
     [tableView setDropRow:row dropOperation:NSTableViewDropAbove];
     return NSDragOperationMove;
@@ -1769,6 +2230,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
         return installed;
     }
 
+    if (isMods ? [self modsFiltered] : [self pluginsFiltered]) return NO;   // see pasteboardWriter
     NSString *rowType = isMods ? kFNVModRowDragType : kFNVPluginRowDragType;
     NSString *value = [pasteboard stringForType:rowType];
     if (!value) return NO;
@@ -1787,8 +2249,11 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
         [self saveState];
         [self reloadMods];
         [self reloadPlugins];
-        [self.modsTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)destination]
-                    byExtendingSelection:NO];
+        NSInteger visible = [self visibleRowForRealModIndex:destination];
+        if (visible >= 0) {
+            [self.modsTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)visible]
+                        byExtendingSelection:NO];
+        }
         return YES;
     }
 
@@ -1804,16 +2269,20 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     [self validatePlugins];
     [self.pluginsTable reloadData];
     [self updateSummary];
-    [self.pluginsTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)destination]
-                    byExtendingSelection:NO];
+    NSInteger visible = [self visibleRowForRealPluginIndex:destination];
+    if (visible >= 0) {
+        [self.pluginsTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)visible]
+                      byExtendingSelection:NO];
+    }
     return YES;
 }
 
 #pragma mark Mod actions
 
 - (void)modEnabledToggled:(NSButton *)sender {
-    FNVModEntry *entry = [self modAtRow:sender.tag];
+    FNVModEntry *entry = [self visibleModAtRow:sender.tag];
     if (!entry) return;
+    if (entry.isSeparator) return;          // separators are never enabled/disabled
     entry.enabled = (sender.state == NSControlStateValueOn);
     [self saveState];
     [self reloadMods];
@@ -1821,7 +2290,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 }
 
 - (void)pluginEnabledToggled:(NSButton *)sender {
-    FNVPluginRow *row = [self pluginAtRow:sender.tag];
+    FNVPluginRow *row = [self visiblePluginAtRow:sender.tag];
     if (!row) return;
     if (row.pinned) {
         sender.state = NSControlStateValueOn;
@@ -1928,6 +2397,11 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 }
 
 - (BOOL)installArchiveAtURL:(NSURL *)url {
+    return [self installArchiveAtURL:url identifier:NULL];
+}
+
+// outIdentifier receives the mods/<id> leaf that was created (used by the Nexus download flow).
+- (BOOL)installArchiveAtURL:(NSURL *)url identifier:(NSString **)outIdentifier {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *temp = [NSTemporaryDirectory() stringByAppendingPathComponent:
                          [NSString stringWithFormat:@"macbeth-mod-%@", NSUUID.UUID.UUIDString]];
@@ -1995,6 +2469,9 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
             entry.installedAt = [formatter stringFromDate:NSDate.date];
             entry.enabled = YES;
             entry.hasX86Dll = hasDll;
+            entry.archivePath = url.path ?: @"";
+            entry.nexusModId = [FNVNexusClient guessModIdFromArchiveFilename:url.lastPathComponent];
+            entry.fomodChoices = plan.selectedChoices.count ? plan.selectedChoices : nil;
             [self.mods addObject:entry];
             self.modsById[identifier.lowercaseString] = entry;
 
@@ -2016,6 +2493,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
             fprintf(stderr, "[modmgr] fomod install %s -> %s (dll=%d, plugins=%lu)\n",
                     url.lastPathComponent.UTF8String, identifier.UTF8String,
                     hasDll ? 1 : 0, (unsigned long)installedPlugins.count);
+            if (outIdentifier) *outIdentifier = identifier;
             return YES;
         }
         if (!parseFailed) {
@@ -2115,6 +2593,8 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     entry.installedAt = [formatter stringFromDate:NSDate.date];
     entry.enabled = YES;
     entry.hasX86Dll = hasDll;
+    entry.archivePath = url.path ?: @"";
+    entry.nexusModId = [FNVNexusClient guessModIdFromArchiveFilename:url.lastPathComponent];
     [self.mods addObject:entry];
     self.modsById[identifier.lowercaseString] = entry;
 
@@ -2138,6 +2618,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     fprintf(stderr, "[modmgr] installed %s -> %s (dll=%d, plugins=%lu)\n",
             url.lastPathComponent.UTF8String, identifier.UTF8String,
             hasDll ? 1 : 0, (unsigned long)installedPlugins.count);
+    if (outIdentifier) *outIdentifier = identifier;
     return YES;
 }
 
@@ -2191,10 +2672,16 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
 - (void)removeModClicked:(id)sender {
     (void)sender;
-    NSInteger row = self.modsTable.clickedRow;
-    if (row < 0) row = self.modsTable.selectedRow;
-    FNVModEntry *entry = [self modAtRow:row];
+    FNVModEntry *entry = [self targetedMod];   // filter-aware: cursor row, else the selection
     if (!entry) return;
+
+    if (entry.isSeparator) {
+        // A separator owns no files: removing it must never touch the shared mods/ folder.
+        [self.mods removeObject:entry];
+        [self saveState];
+        [self reloadMods];
+        return;
+    }
 
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = [NSString stringWithFormat:@"Remove %@?", entry.name];
@@ -2372,6 +2859,10 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
         case 2: [self cloneProfileClicked:sender]; break;
         case 3: [self renameProfileClicked:sender]; break;
         case 4: [self deleteProfileClicked:sender]; break;
+        case 5: [self profileSettingsClicked:sender]; break;
+        case 10: [self exportModlistClicked:sender]; break;
+        case 11: [self importModlistClicked:sender]; break;
+        case 12: [self inspectExternalModlistClicked:sender]; break;
         default: break;
     }
     [self refreshProfilePopup];
@@ -2388,21 +2879,16 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     NSString *dir = FNVProfileDir(self.storageRoot, name);
     [fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:NULL];
 
-    // A brand new profile knows every shared mod but enables none of them.
     NSMutableArray<NSDictionary *> *mods = [NSMutableArray array];
     for (FNVModEntry *entry in self.mods) {
-        [mods addObject:@{
-            @"id": entry.identifier ?: @"",
-            @"name": entry.name ?: entry.identifier ?: @"",
-            @"enabled": @NO,
-            @"archive": entry.archive ?: @"",
-            @"installedAt": entry.installedAt ?: @"",
-            @"hasX86Dll": @(entry.hasX86Dll),
-        }];
+        // A brand new profile knows every shared mod but enables none of them.
+        [mods addObject:FNVModEntryJSON(entry, NO)];
     }
     NSDictionary *json = @{
         @"version": @1,
         @"archiveInvalidation": @(self.archiveInvalidation),
+        @"profileSpecificSaves": @NO,
+        @"profileSpecificIni": @NO,
         @"mods": mods,
         @"manualPlugins": @[],
     };
@@ -2521,6 +3007,638 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     [self switchToProfile:kFNVDefaultProfileName savingCurrent:NO];
     [self refreshProfilePopup];
     fprintf(stderr, "[modmgr] deleted profile %s\n", current.UTF8String);
+}
+
+#pragma mark Per-profile saves & INI isolation (Phase 3C)
+
+// profiles/<active>/Saves/ — the per-profile save-game root handed to the VFS as FNV_SAVES_DIR.
+- (NSString *)profileSavesDir {
+    return [FNVProfileDir(self.storageRoot, self.activeProfile ?: kFNVDefaultProfileName)
+        stringByAppendingPathComponent:@"Saves"];
+}
+
+// profiles/<active>/ini/ — the per-profile INI root handed to the VFS as FNV_PROFILE_INI_DIR.
+- (NSString *)profileIniDir {
+    return [FNVProfileDir(self.storageRoot, self.activeProfile ?: kFNVDefaultProfileName)
+        stringByAppendingPathComponent:@"ini"];
+}
+
+- (NSString *)userMyGamesDir {
+    NSString *base = self.userDir.path ?: @"";
+    return [base stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"My Games/%@", self.gameDir ?: @"FalloutNV"]];
+}
+
+// Non-destructive seed: every *.ini the user tree has and the profile does not gets a copy, so a
+// fresh profile starts from the current settings instead of the game's defaults.
+- (void)seedProfileIniDir {
+    NSString *target = [self profileIniDir];
+    NSString *source = [self userMyGamesDir];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    [fm createDirectoryAtPath:target withIntermediateDirectories:YES attributes:nil error:NULL];
+    for (NSString *leaf in [fm contentsOfDirectoryAtPath:source error:NULL]) {
+        if ([leaf.pathExtension caseInsensitiveCompare:@"ini"] != NSOrderedSame) continue;
+        NSString *to = [target stringByAppendingPathComponent:leaf];
+        if (FNVFileExists(to)) continue;                       // never overwrite profile edits
+        NSString *from = [source stringByAppendingPathComponent:leaf];
+        if (![fm copyItemAtPath:from toPath:to error:NULL]) {
+            fprintf(stderr, "[modmgr] could not seed profile INI %s\n", from.UTF8String);
+        }
+    }
+}
+
+- (void)profileSettingsClicked:(id)sender {
+    (void)sender;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = [NSString stringWithFormat:@"Profile Settings — %@",
+                         self.activeProfile ?: kFNVDefaultProfileName];
+    alert.informativeText = @"Isolated data lives inside this profile's folder. Toggling an option "
+                            @"never deletes existing saves or INIs.";
+    NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 420, 56)];
+    NSButton *saves = [NSButton checkboxWithTitle:
+        @"Profile-specific Save Games (isolates My Games/<Game>/Saves per profile)"
+                                          target:nil action:nil];
+    saves.frame = NSMakeRect(0, 32, 420, 20);
+    saves.state = self.profileSpecificSaves ? NSControlStateValueOn : NSControlStateValueOff;
+    [accessory addSubview:saves];
+    NSButton *ini = [NSButton checkboxWithTitle:
+        @"Profile-specific INI Files (isolates *.ini under My Games/<Game>/ per profile)"
+                                       target:nil action:nil];
+    ini.frame = NSMakeRect(0, 8, 420, 20);
+    ini.state = self.profileSpecificIni ? NSControlStateValueOn : NSControlStateValueOff;
+    [accessory addSubview:ini];
+    alert.accessoryView = accessory;
+    [alert addButtonWithTitle:@"Save"];
+    [alert addButtonWithTitle:@"Open Profile Saves"];
+    [alert addButtonWithTitle:@"Open Profile INI"];
+    [alert addButtonWithTitle:@"Cancel"];
+    NSModalResponse response = [alert runModal];
+
+    if (response == NSAlertSecondButtonReturn) {
+        [NSFileManager.defaultManager createDirectoryAtPath:[self profileSavesDir]
+                                withIntermediateDirectories:YES attributes:nil error:NULL];
+        [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:[self profileSavesDir]
+                                                       isDirectory:YES]];
+        return;
+    }
+    if (response == NSAlertThirdButtonReturn) {
+        [self seedProfileIniDir];
+        [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:[self profileIniDir]
+                                                       isDirectory:YES]];
+        return;
+    }
+    if (response != NSAlertFirstButtonReturn) return;
+
+    self.profileSpecificSaves = (saves.state == NSControlStateValueOn);
+    self.profileSpecificIni = (ini.state == NSControlStateValueOn);
+    if (self.profileSpecificSaves) {
+        [NSFileManager.defaultManager createDirectoryAtPath:[self profileSavesDir]
+                                withIntermediateDirectories:YES attributes:nil error:NULL];
+    }
+    if (self.profileSpecificIni) [self seedProfileIniDir];
+    [self saveState];
+    fprintf(stderr, "[modmgr] profile %s saves_iso=%d ini_iso=%d\n",
+            (self.activeProfile ?: kFNVDefaultProfileName).UTF8String,
+            self.profileSpecificSaves ? 1 : 0, self.profileSpecificIni ? 1 : 0);
+}
+
+#pragma mark Portable modlist export / import & external inspection (Phase 3B)
+
+// Builds the portable document for the active profile. Paths stay relative; SHA-256 digests are
+// computed for any cached archive that still exists so an import can match renamed downloads.
+- (FNVModlistDocument *)currentModlistDocument {
+    NSMutableArray<FNVModlistEntry *> *entries = [NSMutableArray array];
+    for (FNVModEntry *mod in self.mods) {
+        if (mod.isSeparator) continue;
+        FNVModlistEntry *entry = [[FNVModlistEntry alloc] init];
+        entry.identifier = mod.identifier ?: @"";
+        entry.name = mod.name.length ? mod.name : (mod.identifier ?: @"");
+        entry.enabled = mod.enabled;
+        entry.archive = mod.archive.length ? mod.archive.lastPathComponent
+                                           : (mod.archivePath.lastPathComponent ?: @"");
+        entry.nexusModId = mod.nexusModId;
+        entry.nexusFileId = mod.nexusFileId;
+        entry.version = mod.version ?: @"";
+        entry.author = mod.author ?: @"";
+        entry.hasX86Dll = mod.hasX86Dll;
+        entry.fomodChoices = mod.fomodChoices;
+        if (mod.archivePath.length && FNVFileExists(mod.archivePath)) {
+            entry.archiveSha256 = [FNVModlistIO sha256ForFileAtPath:mod.archivePath] ?: @"";
+        } else {
+            entry.archiveSha256 = @"";
+        }
+        [entries addObject:entry];
+    }
+
+    NSISO8601DateFormatter *formatter = [[NSISO8601DateFormatter alloc] init];
+    FNVModlistDocument *doc = [[FNVModlistDocument alloc] init];
+    doc.format = @"macbeth-modlist";
+    doc.version = 1;
+    doc.gameDir = self.gameDir ?: @"";
+    doc.profileName = self.activeProfile ?: kFNVDefaultProfileName;
+    doc.exportedAt = [formatter stringFromDate:NSDate.date];
+    doc.archiveInvalidation = self.archiveInvalidation;
+    doc.mods = entries;
+    doc.plugins = [self enabledPluginNames];
+    doc.manualPlugins = self.manualPlugins ?: @[];
+    return doc;
+}
+
+- (void)exportModlistClicked:(id)sender {
+    (void)sender;
+    [self saveState];
+    [self savePluginOrder];
+    [self refreshProfilePopup];
+
+    NSSavePanel *panel = [NSSavePanel savePanel];
+    panel.title = @"Export Modlist";
+    panel.message = @"A portable .macbethlist.json with the mods, load order and recorded FOMOD "
+                    @"choices of this profile. Archives are referenced by name and SHA-256, never "
+                    @"copied.";
+    NSString *name = [NSString stringWithFormat:@"%@-%@.macbethlist.json",
+                      FNVSanitizeIdentifier(self.gameDir ?: @"Game"),
+                      FNVSanitizeIdentifier(self.activeProfile ?: kFNVDefaultProfileName)];
+    panel.nameFieldStringValue = name;
+    UTType *jsonType = [UTType typeWithIdentifier:@"public.json"];
+    if (jsonType) panel.allowedContentTypes = @[jsonType];
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+
+    NSError *error = nil;
+    NSData *data = [FNVModlistIO exportModlistDocument:[self currentModlistDocument] outError:&error];
+    if (!data || ![data writeToFile:panel.URL.path atomically:YES]) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Could not export the modlist";
+        alert.informativeText = error.localizedDescription ?: [NSString stringWithFormat:
+            @"Could not write %@.", panel.URL.path.lastPathComponent];
+        alert.alertStyle = NSAlertStyleWarning;
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return;
+    }
+
+    NSAlert *done = [[NSAlert alloc] init];
+    done.messageText = @"Modlist exported";
+    done.informativeText = [NSString stringWithFormat:@"%@\n\n%lu mods · %lu enabled plugins%@",
+        panel.URL.path.lastPathComponent, (unsigned long)self.mods.count,
+        (unsigned long)[self enabledPluginNames].count,
+        self.manualPlugins.count ? [NSString stringWithFormat:@" · %lu manual plugins",
+                                                             (unsigned long)self.manualPlugins.count] : @""];
+    done.alertStyle = NSAlertStyleInformational;
+    [done addButtonWithTitle:@"OK"];
+    [done runModal];
+    fprintf(stderr, "[modmgr] exported modlist -> %s\n", panel.URL.path.UTF8String);
+}
+
+- (void)importModlistClicked:(id)sender {
+    (void)sender;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    panel.title = @"Import Modlist";
+    panel.message = @"Choose a .macbethlist.json exported by MacBeth.";
+    UTType *jsonType = [UTType typeWithIdentifier:@"public.json"];
+    if (jsonType) panel.allowedContentTypes = @[jsonType];
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+
+    NSError *error = nil;
+    NSData *data = [NSData dataWithContentsOfFile:panel.URL.path];
+    FNVModlistDocument *doc = [FNVModlistIO parseModlistData:data outError:&error];
+    if (!doc) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Could not read the modlist";
+        alert.informativeText = error.localizedDescription ?: @"Unknown error.";
+        alert.alertStyle = NSAlertStyleWarning;
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return;
+    }
+
+    if (doc.gameDir.length && [doc.gameDir caseInsensitiveCompare:self.gameDir ?: @""] != NSOrderedSame) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = [NSString stringWithFormat:@"This modlist was exported from %@", doc.gameDir];
+        alert.informativeText = [NSString stringWithFormat:
+            @"The active game is %@. Mods that belong to another game will not work; import anyway?",
+            self.gameDir ?: @"unknown"];
+        alert.alertStyle = NSAlertStyleWarning;
+        [alert addButtonWithTitle:@"Cancel"];
+        [alert addButtonWithTitle:@"Import Anyway"];
+        if ([alert runModal] != NSAlertSecondButtonReturn) return;
+    }
+
+    // Classify every entry: already installed, ready in Downloads/, or missing entirely.
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSURL *downloads = [FNVNexusClient downloadsDirectoryForGameDir:self.gameDir];
+    NSMutableArray<NSString *> *installedLines = [NSMutableArray array];
+    NSMutableArray<NSString *> *readyLines = [NSMutableArray array];
+    NSMutableArray<NSString *> *missingLines = [NSMutableArray array];
+    NSMutableArray<FNVModlistEntry *> *readyEntries = [NSMutableArray array];
+
+    for (FNVModlistEntry *entry in doc.mods) {
+        FNVModEntry *existing = self.modsById[entry.identifier.lowercaseString];
+        if (!existing) {
+            for (FNVModEntry *candidate in self.mods) {
+                if ([candidate.name caseInsensitiveCompare:entry.name] == NSOrderedSame) {
+                    existing = candidate;
+                    break;
+                }
+            }
+        }
+        if (existing) {
+            [installedLines addObject:[NSString stringWithFormat:@"  %@%@", existing.name,
+                entry.enabled ? @" (will be enabled)" : @""]];
+            continue;
+        }
+        NSString *cached = [FNVModlistIO locateLocalArchiveForEntry:entry downloadsDir:downloads];
+        if (cached.length) {
+            [readyEntries addObject:entry];
+            [readyLines addObject:[NSString stringWithFormat:@"  %@  ←  %@", entry.name,
+                                   cached.lastPathComponent]];
+            continue;
+        }
+        if (entry.nexusModId > 0) {
+            [missingLines addObject:[NSString stringWithFormat:@"  %@  (nexusmods.com/%@/mods/%ld)",
+                                     entry.name, [FNVNexusClient nexusDomainForGameDir:self.gameDir],
+                                     (long)entry.nexusModId]];
+        } else {
+            [missingLines addObject:[NSString stringWithFormat:@"  %@  (no cached archive, no Nexus id)",
+                                     entry.name]];
+        }
+    }
+
+    NSMutableString *preview = [NSMutableString string];
+    [preview appendFormat:@"Profile “%@” · exported %@\n", doc.profileName ?: @"(unnamed)",
+                            doc.exportedAt.length ? doc.exportedAt : @"unknown"];
+    if (installedLines.count) {
+        [preview appendFormat:@"\nAlready installed (%lu):\n", (unsigned long)installedLines.count];
+        for (NSString *line in installedLines) [preview appendFormat:@"%@\n", line];
+    }
+    if (readyLines.count) {
+        [preview appendFormat:@"\nReady to install from Downloads/ (%lu):\n", (unsigned long)readyLines.count];
+        for (NSString *line in readyLines) [preview appendFormat:@"%@\n", line];
+    }
+    if (missingLines.count) {
+        [preview appendFormat:@"\nMissing / not cached (%lu):\n", (unsigned long)missingLines.count];
+        for (NSString *line in missingLines) [preview appendFormat:@"%@\n", line];
+    }
+    if (doc.mods.count == 0) [preview appendString:@"\nThe document lists no mods (load order only).\n"];
+    [preview appendFormat:@"\n%lu enabled plugins · %lu manual plugins · archive invalidation %@\n",
+        (unsigned long)doc.plugins.count, (unsigned long)doc.manualPlugins.count,
+        doc.archiveInvalidation ? @"on" : @"off"];
+
+    NSTextView *textView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 560, 320)];
+    textView.editable = NO;
+    textView.selectable = YES;
+    textView.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
+    textView.string = preview;
+    textView.verticallyResizable = YES;
+    textView.textContainerInset = NSMakeSize(4, 4);
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 560, 320)];
+    scroll.hasVerticalScroller = YES;
+    scroll.documentView = textView;
+    scroll.borderType = NSBezelBorder;
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Import this modlist into a new profile?";
+    alert.informativeText = @"Profiles share the mods folder, so nothing is downloaded or duplicated "
+                            @"here: cached archives are extracted and the load order is restored.";
+    alert.accessoryView = scroll;
+    [alert addButtonWithTitle:@"Import"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+
+    NSString *suggested = doc.profileName.length ? doc.profileName : @"Imported";
+    NSString *profileName = [self promptForNewProfileNameWithTitle:@"Import into a new profile"
+                                                        suggested:suggested];
+    if (!profileName) return;
+
+    // 1. Create the profile shell (an empty mod list, base master only).
+    NSString *profileDir = FNVProfileDir(self.storageRoot, profileName);
+    [fm createDirectoryAtPath:profileDir withIntermediateDirectories:YES attributes:nil error:NULL];
+    FNVWritePluginNamesToFile(FNVProfilePluginsPath(self.storageRoot, profileName),
+                              @[FNVMasterPluginForGameDir(self.gameDir)]);
+
+    // 2. Extract every already-cached archive. FOMOD mods replay their recorded selection headlessly.
+    NSUInteger extracted = 0;
+    for (FNVModlistEntry *entry in readyEntries) {
+        NSString *archive = [FNVModlistIO locateLocalArchiveForEntry:entry downloadsDir:downloads];
+        if (!archive.length) continue;
+        NSString *identifier = FNVSanitizeIdentifier(entry.identifier ?: entry.name);
+        NSString *destination = [self.modsDir stringByAppendingPathComponent:identifier];
+        if (FNVIsDirectory(destination)) continue;
+
+        NSString *temp = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                             [NSString stringWithFormat:@"macbeth-import-%@", NSUUID.UUID.UUIDString]];
+        [fm createDirectoryAtPath:temp withIntermediateDirectories:YES attributes:nil error:NULL];
+        NSString *failure = nil;
+        if (!FNVExtractArchive(archive, temp, &failure)) {
+            fprintf(stderr, "[modmgr] import: could not extract %s: %s\n", archive.lastPathComponent.UTF8String,
+                    failure.UTF8String ?: "unknown error");
+            [fm removeItemAtPath:temp error:NULL];
+            continue;
+        }
+
+        NSMutableArray<NSString *> *installedPlugins = [NSMutableArray array];
+        BOOL applied = NO;
+        NSString *fomodConfig = FNVDetectFomod(temp);
+        if (fomodConfig) {
+            NSString *container = fomodConfig.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+            FNVFomodFileStateResolver fileStateBlock = ^FNVFomodFileState(NSString *relativePath) {
+                return [self fomodFileStateForRelativePath:relativePath];
+            };
+            NSError *replayError = nil;
+            FNVFomodInstallPlan *plan =
+                [FNVFomodInstaller replayPlanForPackageRoot:container
+                                                configPath:fomodConfig
+                                           selectedChoices:entry.fomodChoices
+                                            fileStateBlock:fileStateBlock
+                                                  outError:&replayError];
+            if (plan) {
+                [fm createDirectoryAtPath:destination withIntermediateDirectories:YES attributes:nil error:NULL];
+                if ([FNVFomodInstaller applyPlan:plan
+                                     packageRoot:container
+                                  destinationDir:destination
+                                installedPlugins:installedPlugins]) {
+                    applied = YES;
+                } else {
+                    [fm removeItemAtPath:destination error:NULL];
+                }
+            } else {
+                fprintf(stderr, "[modmgr] import: FOMOD replay failed for %s: %s\n",
+                        entry.name.UTF8String, replayError.localizedDescription.UTF8String ?: "unknown");
+            }
+        }
+
+        if (!applied) {
+            NSString *contentRoot = FNVNormalizeDataRoot(temp);
+            [fm createDirectoryAtPath:destination withIntermediateDirectories:YES attributes:nil error:NULL];
+            BOOL copied = NO;
+            for (NSString *leaf in FNVContentEntries(contentRoot)) {
+                if (fomodConfig && [leaf.lowercaseString isEqualToString:@"fomod"]) continue;
+                NSString *from = [contentRoot stringByAppendingPathComponent:leaf];
+                NSString *to = [destination stringByAppendingPathComponent:leaf];
+                if (![fm copyItemAtPath:from toPath:to error:NULL]) continue;
+                copied = YES;
+                if (!FNVIsDirectory(to)) {
+                    NSString *ext = leaf.pathExtension.lowercaseString;
+                    if ([ext isEqualToString:@"esm"] || [ext isEqualToString:@"esp"]) {
+                        [installedPlugins addObject:leaf];
+                    }
+                }
+            }
+            if (!copied) [fm removeItemAtPath:destination error:NULL];
+            else applied = YES;
+        }
+        [fm removeItemAtPath:temp error:NULL];
+        if (!applied) continue;
+        extracted++;
+
+        NSISO8601DateFormatter *formatter = [[NSISO8601DateFormatter alloc] init];
+        FNVModEntry *mod = [[FNVModEntry alloc] init];
+        mod.identifier = identifier;
+        mod.name = entry.name.length ? entry.name : identifier;
+        mod.archive = archive.lastPathComponent;
+        mod.installedAt = [formatter stringFromDate:NSDate.date];
+        mod.enabled = YES;
+        mod.hasX86Dll = FNVTreeContainsDLL(destination);
+        mod.archivePath = archive;
+        mod.nexusModId = entry.nexusModId;
+        mod.nexusFileId = entry.nexusFileId;
+        mod.version = entry.version ?: @"";
+        mod.author = entry.author ?: @"";
+        mod.fomodChoices = entry.fomodChoices;
+        [self.mods addObject:mod];
+        self.modsById[identifier.lowercaseString] = mod;
+        fprintf(stderr, "[modmgr] import: installed %s -> %s\n", archive.lastPathComponent.UTF8String,
+                identifier.UTF8String);
+    }
+
+    // 3. Persist for the new profile, then adopt the imported load order, flags and plugins.txt.
+    NSString *previousProfile = self.activeProfile;
+    self.activeProfile = profileName;
+    self.modlistPath = FNVProfileModlistPath(self.storageRoot, profileName);
+
+    // Only the mods of this document belong to the new profile; shared extra mods stay disabled.
+    NSMutableArray<FNVModEntry *> *documentMods = [NSMutableArray array];
+    for (FNVModlistEntry *entry in doc.mods) {
+        FNVModEntry *mod = self.modsById[FNVSanitizeIdentifier(entry.identifier ?: entry.name).lowercaseString];
+        if (mod && ![documentMods containsObject:mod]) [documentMods addObject:mod];
+    }
+    if (documentMods.count) self.mods = documentMods;
+
+    for (FNVModEntry *mod in self.mods) {
+        BOOL matched = NO;
+        for (FNVModlistEntry *entry in doc.mods) {
+            if ([FNVSanitizeIdentifier(entry.identifier ?: entry.name).lowercaseString
+                    isEqualToString:mod.identifier.lowercaseString]) {
+                mod.enabled = entry.enabled;
+                matched = YES;
+                break;
+            }
+        }
+        if (!matched) mod.enabled = NO;
+    }
+    if (doc.manualPlugins.count) {
+        [self.manualPlugins removeAllObjects];
+        [self.manualPlugins addObjectsFromArray:doc.manualPlugins];
+    }
+    self.archiveInvalidation = doc.archiveInvalidation;
+    [self saveState];
+
+    NSMutableArray<NSString *> *orderedPlugins = [NSMutableArray array];
+    NSString *master = FNVMasterPluginForGameDir(self.gameDir);
+    [orderedPlugins addObject:master];
+    for (NSString *name in doc.plugins) {
+        if (name.length == 0) continue;
+        if (FNVArrayContainsCaseInsensitive(orderedPlugins, name)) continue;
+        [orderedPlugins addObject:name];
+    }
+    FNVWritePluginNamesToFile(FNVProfilePluginsPath(self.storageRoot, profileName), orderedPlugins);
+
+    self.activeProfile = previousProfile;   // switchToProfile: flips active_profile.txt correctly
+    [self switchToProfile:profileName];
+    [self.archiveInvalidationCheck setState:self.archiveInvalidation ? NSControlStateValueOn
+                                                                    : NSControlStateValueOff];
+    [self refreshProfilePopup];
+
+    NSAlert *done = [[NSAlert alloc] init];
+    done.messageText = [NSString stringWithFormat:@"Imported “%@”", profileName];
+    done.informativeText = [NSString stringWithFormat:
+        @"%lu mods extracted · %lu restored from the existing install · %lu could not be found.\n\n"
+        @"Missing mods can be downloaded from their Nexus pages and installed normally; the load "
+        @"order is already in place.", (unsigned long)extracted,
+        (unsigned long)installedLines.count, (unsigned long)missingLines.count];
+    done.alertStyle = NSAlertStyleInformational;
+    [done addButtonWithTitle:@"OK"];
+    [done runModal];
+    fprintf(stderr, "[modmgr] imported modlist into profile %s (%lu extracted)\n",
+            profileName.UTF8String, (unsigned long)extracted);
+}
+
+- (void)inspectExternalModlistClicked:(id)sender {
+    (void)sender;
+    NSOpenPanel *panel = [NSOpenPanel openPanel];
+    panel.canChooseFiles = YES;
+    panel.canChooseDirectories = NO;
+    panel.allowsMultipleSelection = NO;
+    panel.title = @"Inspect Wabbajack / Collection";
+    panel.message = @"Choose a .wabbajack package, a collection.json, or an archive containing "
+                    @"either one. Nothing is downloaded; mods already in Downloads/ are offered for "
+                    @"import.";
+    NSMutableArray<UTType *> *types = [NSMutableArray array];
+    for (NSString *ext in @[@"wabbajack", @"json", @"7z", @"zip"]) {
+        UTType *type = [UTType typeWithFilenameExtension:ext];
+        if (type && ![types containsObject:type]) [types addObject:type];
+    }
+    if (types.count) panel.allowedContentTypes = types;
+    if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+
+    NSURL *downloads = [FNVNexusClient downloadsDirectoryForGameDir:self.gameDir];
+    NSError *error = nil;
+    FNVExternalModlistReport *report =
+        [FNVModlistIO inspectExternalModlistAtURL:panel.URL
+                                          gameDir:self.gameDir
+                                     downloadsDir:downloads
+                                         outError:&error];
+    if (!report) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Could not inspect the modlist";
+        alert.informativeText = error.localizedDescription ?: @"Unknown error.";
+        alert.alertStyle = NSAlertStyleWarning;
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return;
+    }
+
+    NSTextView *textView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 620, 400)];
+    textView.editable = NO;
+    textView.selectable = YES;
+    textView.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
+    textView.string = [FNVModlistIO formatExternalReport:report];
+    textView.verticallyResizable = YES;
+    textView.textContainerInset = NSMakeSize(4, 4);
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 620, 400)];
+    scroll.hasVerticalScroller = YES;
+    scroll.documentView = textView;
+    scroll.borderType = NSBezelBorder;
+
+    // Only cached, ARM64-compatible mods of a Nexus Collection can be installed in one click.
+    NSMutableArray<FNVExternalModItem *> *importable = [NSMutableArray array];
+    if ([report.sourceFormat isEqualToString:@"Nexus Collection"]) {
+        for (FNVExternalModItem *item in report.items) {
+            if (item.compatibility == FNVModCompatCompatible && item.localArchivePath.length) {
+                [importable addObject:item];
+            }
+        }
+    }
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = [NSString stringWithFormat:@"%@ · %@", report.sourceFormat ?: @"Modlist",
+                                                   report.title ?: @"(untitled)"];
+    alert.informativeText = [NSString stringWithFormat:
+        @"%ld mods · %ld compatible · %ld need attention · %ld cached in Downloads/%@",
+        (long)report.totalCount, (long)report.compatibleCount, (long)report.incompatibleCount,
+        (long)report.localAvailableCount,
+        importable.count ? @". Commit an ARM64-compatible subset below." : @" for this game."];
+    alert.accessoryView = scroll;
+    if (importable.count) [alert addButtonWithTitle:@"Import Local Compatible Mods"];
+    [alert addButtonWithTitle:@"Close"];
+    NSModalResponse response = [alert runModal];
+    if (!importable.count || response != NSAlertFirstButtonReturn) return;
+
+    NSString *profileName = [self promptForNewProfileNameWithTitle:@"Import cached compatible mods"
+                                                        suggested:[NSString stringWithFormat:@"%@ Imported",
+                                                                   report.title ?: @"Collection"]];
+    if (!profileName) return;
+    [self installCachedExternalItems:importable intoProfile:profileName];
+}
+
+// Extracts every item whose archive is already cached into a brand new profile.
+- (void)installCachedExternalItems:(NSArray<FNVExternalModItem *> *)items
+                       intoProfile:(NSString *)profileName {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *profileDir = FNVProfileDir(self.storageRoot, profileName);
+    [fm createDirectoryAtPath:profileDir withIntermediateDirectories:YES attributes:nil error:NULL];
+    FNVWritePluginNamesToFile(FNVProfilePluginsPath(self.storageRoot, profileName),
+                              @[FNVMasterPluginForGameDir(self.gameDir)]);
+
+    NSString *previousProfile = self.activeProfile;
+    self.activeProfile = profileName;
+    self.modlistPath = FNVProfileModlistPath(self.storageRoot, profileName);
+    self.mods = [NSMutableArray array];
+    [self.modsById removeAllObjects];
+    [self.manualPlugins removeAllObjects];
+
+    NSUInteger installed = 0;
+    for (FNVExternalModItem *item in items) {
+        NSString *archive = item.localArchivePath;
+        if (!FNVIsDirectory(self.modsDir)) break;
+        if (!FNVFileExists(archive)) continue;
+        NSString *identifier = FNVSanitizeIdentifier(item.name.length ? item.name : archive.lastPathComponent);
+        NSString *destination = [self.modsDir stringByAppendingPathComponent:identifier];
+
+        NSString *temp = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                             [NSString stringWithFormat:@"macbeth-import-%@", NSUUID.UUID.UUIDString]];
+        [fm createDirectoryAtPath:temp withIntermediateDirectories:YES attributes:nil error:NULL];
+        NSString *failure = nil;
+        if (!FNVExtractArchive(archive, temp, &failure)) {
+            fprintf(stderr, "[modmgr] import: could not extract %s: %s\n", archive.lastPathComponent.UTF8String,
+                    failure.UTF8String ?: "unknown error");
+            [fm removeItemAtPath:temp error:NULL];
+            continue;
+        }
+        NSString *contentRoot = FNVNormalizeDataRoot(temp);
+        [fm createDirectoryAtPath:destination withIntermediateDirectories:YES attributes:nil error:NULL];
+        BOOL copied = NO;
+        for (NSString *leaf in FNVContentEntries(contentRoot)) {
+            if ([leaf.lowercaseString isEqualToString:@"fomod"]) continue;
+            if ([fm copyItemAtPath:[contentRoot stringByAppendingPathComponent:leaf]
+                            toPath:[destination stringByAppendingPathComponent:leaf]
+                             error:NULL]) {
+                copied = YES;
+            }
+        }
+        [fm removeItemAtPath:temp error:NULL];
+        if (!copied) {
+            [fm removeItemAtPath:destination error:NULL];
+            continue;
+        }
+
+        NSISO8601DateFormatter *formatter = [[NSISO8601DateFormatter alloc] init];
+        FNVModEntry *mod = [[FNVModEntry alloc] init];
+        mod.identifier = identifier;
+        mod.name = item.name.length ? item.name : identifier;
+        mod.archive = archive.lastPathComponent;
+        mod.installedAt = [formatter stringFromDate:NSDate.date];
+        mod.enabled = YES;
+        mod.hasX86Dll = FNVTreeContainsDLL(destination);
+        mod.archivePath = archive;
+        mod.nexusModId = item.nexusModId;
+        mod.nexusFileId = item.nexusFileId;
+        mod.version = item.version ?: @"";
+        mod.author = item.author ?: @"";
+        [self.mods addObject:mod];
+        self.modsById[identifier.lowercaseString] = mod;
+        installed++;
+    }
+
+    [self saveState];
+    self.activeProfile = previousProfile;
+    [self switchToProfile:profileName];
+    [self reloadMods];
+    [self reloadPlugins];
+    [self refreshProfilePopup];
+
+    NSAlert *done = [[NSAlert alloc] init];
+    done.messageText = [NSString stringWithFormat:@"Imported %lu mod%@ into “%@”",
+                        (unsigned long)installed, installed == 1 ? @"" : @"s", profileName];
+    done.informativeText = @"x86-only mods were skipped; install any remaining compatible mods from "
+                            @"their Nexus pages to complete the collection.";
+    done.alertStyle = NSAlertStyleInformational;
+    [done addButtonWithTitle:@"OK"];
+    [done runModal];
+    fprintf(stderr, "[modmgr] imported %lu cached collection mods into %s\n",
+            (unsigned long)installed, profileName.UTF8String);
 }
 
 #pragma mark Overwrite (Phase 2C)
@@ -2677,13 +3795,232 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     fprintf(stderr, "[modmgr] overwrite cleared (%lu files)\n", (unsigned long)count);
 }
 
+#pragma mark Phase 3C: filtered reordering guard & category separators
+
+// A filtered list is display-only: reordering through it would scramble the real priority order.
+- (BOOL)refuseReorderWhileFiltered {
+    if (![self modsFiltered] && ![self pluginsFiltered]) return NO;
+    NSBeep();
+    self.summaryLabel.stringValue = @"Clear the search field to reorder mods or plugins.";
+    return YES;
+}
+
+- (void)createSeparatorClicked:(id)sender {
+    (void)sender;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Create category separator";
+    alert.informativeText = @"A separator is a visual divider in the priority list. It installs "
+                            @"nothing and never affects conflicts or the load order.";
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 320, 24)];
+    field.placeholderString = @"e.g. Textures";
+    alert.accessoryView = field;
+    // Focus the text field immediately so typing works without clicking it first.
+    [alert layout];
+    [alert.window makeFirstResponder:field];
+    [alert addButtonWithTitle:@"Create"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+
+    NSString *name = [field.stringValue stringByTrimmingCharactersInSet:
+                         NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (name.length == 0) return;
+
+    FNVModEntry *separator = [[FNVModEntry alloc] init];
+    separator.identifier = [NSString stringWithFormat:@"--separator-%@",
+                            [NSUUID.UUID.UUIDString substringToIndex:8]].lowercaseString;
+    separator.name = name;
+    separator.archive = @"";
+    separator.installedAt = @"";
+    separator.enabled = NO;
+    separator.isSeparator = YES;
+
+    // Insert right after the selected row, or at the end when nothing is selected.
+    NSInteger insertAt = [self targetedModVisibleRow];
+    NSInteger realInsert = insertAt < 0 ? (NSInteger)self.mods.count
+                                        : [self realModIndexForVisibleRow:insertAt] + 1;
+    if (realInsert < 0 || realInsert > (NSInteger)self.mods.count) realInsert = (NSInteger)self.mods.count;
+    [self.mods insertObject:separator atIndex:(NSUInteger)realInsert];
+    self.modsById[separator.identifier.lowercaseString] = separator;
+    [self saveState];
+    [self reloadMods];
+    fprintf(stderr, "[modmgr] created separator %s at %ld\n", name.UTF8String, (long)realInsert);
+}
+
+#pragma mark Phase 3C: hide / unhide individual files
+
+// Lists every file under mods/<id>/ — both plain and ".mohidden" — with the state the browser
+// shows: Active (visible to the game), Hidden, Overwrites (also shipped by a lower mod) and
+// Overridden (shadowed by a higher-priority mod).
+- (NSArray<NSDictionary<NSString *, NSString *> *> *)fileBrowserRowsForEntry:(FNVModEntry *)entry {
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *rows = [NSMutableArray array];
+    NSString *root = [self modPathForEntry:entry];
+    if (!FNVIsDirectory(root)) return rows;
+    NSUInteger index = [self.mods indexOfObject:entry];
+    if (index == NSNotFound) index = 0;
+
+    NSMutableArray<NSString *> *visible = [NSMutableArray array];
+    FNVEnumerateFilesEx(root, YES, ^(NSString *relPath, NSString *fullPath) {
+        (void)fullPath;
+        [visible addObject:relPath];
+    });
+    [visible sortUsingSelector:@selector(caseInsensitiveCompare:)];
+
+    for (NSString *rel in visible) {
+        BOOL hidden = FNVIsHiddenFileName(rel);
+        NSString *gameRel = FNVVisibleRelativePath(rel);
+        NSString *state = hidden ? @"Hidden" : @"Active";
+        NSArray<NSNumber *> *owners = self.conflictOwners[gameRel.lowercaseString];
+        if (!hidden && index < self.mods.count) {
+            // Overwrites = beats a lower-priority mod; Overridden = shadowed by a higher one.
+            BOOL wins = NO, loses = NO;
+            for (NSNumber *owner in owners) {
+                NSUInteger other = owner.unsignedIntegerValue;
+                if (other == index) continue;
+                if (other < index) wins = YES;
+                else loses = YES;
+            }
+            if (wins && loses) state = @"Overwrites & Overridden";
+            else if (wins) state = @"Overwrites";
+            else if (loses) state = @"Overridden";
+        }
+        [rows addObject:@{@"path": rel, @"state": state}];
+    }
+    return rows;
+}
+
+// Renames <file> <-> <file>.mohidden on disk. Returns the new relative path, or nil on failure.
+- (NSString *)toggleHiddenStateForFile:(NSString *)relPath inEntry:(FNVModEntry *)entry {
+    NSString *root = [self modPathForEntry:entry];
+    NSString *from = [root stringByAppendingPathComponent:relPath];
+    NSString *targetRel = FNVIsHiddenFileName(relPath) ? [relPath stringByDeletingPathExtension]
+                                                       : [relPath stringByAppendingString:@".mohidden"];
+    NSString *to = [root stringByAppendingPathComponent:targetRel];
+    if (!FNVFileExists(from)) return nil;
+    if (FNVFileExists(to)) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Both spellings exist";
+        alert.informativeText = [NSString stringWithFormat:
+            @"“%@” and “%@” are both on disk. Delete the one you do not want and try again.",
+            relPath, targetRel];
+        alert.alertStyle = NSAlertStyleWarning;
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return nil;
+    }
+    NSError *error = nil;
+    if (![NSFileManager.defaultManager moveItemAtPath:from toPath:to error:&error]) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Could not change the file's visibility";
+        alert.informativeText = error.localizedDescription ?: @"Unknown filesystem error.";
+        alert.alertStyle = NSAlertStyleWarning;
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return nil;
+    }
+    fprintf(stderr, "[modmgr] %s %s\n", FNVIsHiddenFileName(relPath) ? "unhid" : "hid",
+            targetRel.UTF8String);
+    return targetRel;
+}
+
+- (void)browseFilesClicked:(id)sender {
+    (void)sender;
+    FNVModEntry *entry = [self targetedMod];
+    if (!entry || entry.isSeparator) return;
+
+    NSWindow *panel = [[NSWindow alloc] initWithContentRect:NSMakeRect(0, 0, 680, 440)
+                                                  styleMask:(NSWindowStyleMaskTitled |
+                                                             NSWindowStyleMaskClosable)
+                                                    backing:NSBackingStoreBuffered
+                                                      defer:NO];
+    panel.title = [NSString stringWithFormat:@"Files — %@", entry.name ?: entry.identifier];
+    panel.releasedWhenClosed = NO;
+    NSView *content = panel.contentView;
+
+    NSTextField *hint = [NSTextField labelWithString:
+        @"A file renamed to “<name>.mohidden” is invisible to the game but kept on disk."];
+    hint.frame = NSMakeRect(16, 406, 648, 16);
+    hint.font = [NSFont systemFontOfSize:11];
+    hint.textColor = NSColor.secondaryLabelColor;
+    [content addSubview:hint];
+
+    NSTableView *table = [[NSTableView alloc] initWithFrame:NSMakeRect(0, 0, 648, 320)];
+    table.usesAlternatingRowBackgroundColors = YES;
+    table.allowsMultipleSelection = NO;
+    NSTableColumn *pathColumn = [[NSTableColumn alloc] initWithIdentifier:@"path"];
+    pathColumn.title = @"Relative Path";
+    pathColumn.width = 470;
+    [table addTableColumn:pathColumn];
+    NSTableColumn *stateColumn = [[NSTableColumn alloc] initWithIdentifier:@"state"];
+    stateColumn.title = @"State";
+    stateColumn.width = 160;
+    [table addTableColumn:stateColumn];
+    table.headerView = [[NSTableHeaderView alloc] init];
+
+    // A tiny local data source/delegate: the browser is self-contained and modal.
+    NSMutableArray<NSDictionary<NSString *, NSString *> *> *rows = [NSMutableArray arrayWithArray:
+        [self fileBrowserRowsForEntry:entry]];
+    FNVFileBrowserSource *source = [[FNVFileBrowserSource alloc] initWithRows:rows];
+    __block NSString *pendingSelection = nil;
+    __weak FNVFileBrowserSource *weakSource = source;
+    void (^refresh)(void) = ^{
+        [rows setArray:[self fileBrowserRowsForEntry:entry]];
+        weakSource.rows = rows;
+        [table reloadData];
+    };
+    source.actionHandler = ^(NSString *relPath) {
+        NSString *updated = [self toggleHiddenStateForFile:relPath inEntry:entry];
+        if (updated) pendingSelection = updated;
+        refresh();
+        if (pendingSelection.length) {
+            for (NSUInteger i = 0; i < rows.count; i++) {
+                if ([rows[i][@"path"] isEqualToString:pendingSelection]) {
+                    [table selectRowIndexes:[NSIndexSet indexSetWithIndex:i] byExtendingSelection:NO];
+                    [table scrollRowToVisible:(NSInteger)i];
+                    break;
+                }
+            }
+        }
+    };
+    table.dataSource = source;
+    table.delegate = source;
+
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(16, 72, 648, 320)];
+    scroll.hasVerticalScroller = YES;
+    scroll.borderType = NSBezelBorder;
+    scroll.documentView = table;
+    [content addSubview:scroll];
+
+    NSButton *toggleButton = [NSButton buttonWithTitle:@"Hide / Unhide File" target:source
+                                                action:@selector(toggleClicked:)];
+    toggleButton.frame = NSMakeRect(16, 30, 170, 30);
+    toggleButton.toolTip = @"Rename the selected file to “<name>.mohidden” (or back again)";
+    source.table = table;
+    [content addSubview:toggleButton];
+
+    NSButton *closeButton = [NSButton buttonWithTitle:@"Close" target:source
+                                               action:@selector(closeClicked:)];
+    closeButton.frame = NSMakeRect(566, 30, 98, 30);
+    closeButton.keyEquivalent = @"\r";
+    source.window = panel;
+    [content addSubview:closeButton];
+
+    [panel center];
+    [NSApp runModalForWindow:panel];
+    [panel orderOut:nil];
+    [panel close];
+
+    // Hidden files change conflict resolution and plugin discovery: refresh both panes.
+    [self reloadMods];
+    [self reloadPlugins];
+}
+
 #pragma mark Rename
 
 - (void)beginRenameForRow:(NSInteger)row {
     FNVModEntry *entry = [self modAtRow:row];
     if (!entry) return;
     NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = @"Rename mod";
+    alert.messageText = entry.isSeparator ? @"Rename separator" : @"Rename mod";
     alert.informativeText = @"Display name shown in this list only.";
     NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 320, 24)];
     field.stringValue = entry.name ?: entry.identifier;
@@ -2706,6 +4043,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
 - (void)moveModUpClicked:(id)sender {
     (void)sender;
+    if ([self refuseReorderWhileFiltered]) return;
     NSInteger row = self.modsTable.selectedRow;
     if (row <= 0 || row >= (NSInteger)self.mods.count) return;
     [self.mods exchangeObjectAtIndex:(NSUInteger)row withObjectAtIndex:(NSUInteger)(row - 1)];
@@ -2718,6 +4056,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
 - (void)moveModDownClicked:(id)sender {
     (void)sender;
+    if ([self refuseReorderWhileFiltered]) return;
     NSInteger row = self.modsTable.selectedRow;
     if (row < 0 || row + 1 >= (NSInteger)self.mods.count) return;
     [self.mods exchangeObjectAtIndex:(NSUInteger)row withObjectAtIndex:(NSUInteger)(row + 1)];
@@ -2730,6 +4069,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
 - (void)movePluginUpClicked:(id)sender {
     (void)sender;
+    if ([self refuseReorderWhileFiltered]) return;
     NSInteger row = self.pluginsTable.selectedRow;
     if (row <= 1 || row >= (NSInteger)self.plugins.count) return;
     FNVPluginRow *row0 = [self pluginAtRow:row - 1];
@@ -2745,6 +4085,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
 - (void)movePluginDownClicked:(id)sender {
     (void)sender;
+    if ([self refuseReorderWhileFiltered]) return;
     NSInteger row = self.pluginsTable.selectedRow;
     if (row < 1 || row + 1 >= (NSInteger)self.plugins.count) return;
     [self.plugins exchangeObjectAtIndex:(NSUInteger)row withObjectAtIndex:(NSUInteger)(row + 1)];
@@ -2813,6 +4154,12 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
 - (void)sortPluginsClicked:(id)sender {
     (void)sender;
+    if ([self pluginsFiltered]) {
+        // Sorting always applies to the whole load order; an invisible row would confuse the
+        // before/after preview, so ask for an unfiltered view first.
+        [self refuseReorderWhileFiltered];
+        return;
+    }
     if (self.plugins.count < 2) {
         NSAlert *alert = [[NSAlert alloc] init];
         alert.messageText = @"Nothing to sort";
@@ -2835,9 +4182,13 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     }
 
     NSString *cachePath = [fm fileExistsAtPath:cacheURL.path] ? cacheURL.path : nil;
+    // Phase 3C: the user's own LOOT overrides ride along and outrank the masterlist.
+    NSDictionary<NSString *, NSDictionary *> *userRules =
+        [FNVPluginSorter loadUserRulesForGameDir:self.gameDir];
     FNVSortResult *result = [FNVPluginSorter sortPlugins:[self sortInputsForEnabledPlugins]
                                                  gameDir:self.gameDir
-                                          masterlistPath:cachePath];
+                                          masterlistPath:cachePath
+                                               userRules:userRules];
 
     NSMutableString *text = [NSMutableString string];
     if (result.usedMasterlist) {
@@ -2848,6 +4199,10 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     } else {
         [text appendString:@"Offline sort (no LOOT masterlist cached yet).\n"
                         @"Masters, TES4 master dependencies and official DLC order are still applied.\n\n"];
+    }
+    if (userRules.count) {
+        [text appendFormat:@"User rules: %lu plugin%@ overridden in userlist.json\n\n",
+                           (unsigned long)userRules.count, userRules.count == 1 ? @"" : @"s"];
     }
     if (result.movedCount > 0) {
         [text appendFormat:@"%lu plugin%@ move%@:\n", (unsigned long)result.movedCount,
@@ -2909,6 +4264,175 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     [alert runModal];
 }
 
+#pragma mark LOOT user rules (Phase 3C)
+
+- (void)reloadAfterUserRuleChange {
+    [self rebuildPluginRows];
+    [self validatePlugins];
+    [self rebuildFilteredIndices];
+    [self.pluginsTable reloadData];
+    [self updateSummary];
+}
+
+- (BOOL)storeUserRules:(NSDictionary<NSString *, NSDictionary *> *)rules {
+    NSError *error = nil;
+    if ([FNVPluginSorter saveUserRules:rules forGameDir:self.gameDir outError:&error]) {
+        self.lootUserRules = [FNVPluginSorter loadUserRulesForGameDir:self.gameDir];
+        return YES;
+    }
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Could not save the LOOT user rules";
+    alert.informativeText = error.localizedDescription ?: @"Unknown error.";
+    alert.alertStyle = NSAlertStyleWarning;
+    [alert addButtonWithTitle:@"OK"];
+    [alert runModal];
+    return NO;
+}
+
+// "Load After..." — pick another plugin plus the summary of the current user edges.
+- (void)editLootAfterRuleClicked:(id)sender {
+    (void)sender;
+    FNVPluginRow *plugin = [self targetedPlugin];
+    if (!plugin || plugin.pinned) return;
+
+    NSMutableDictionary<NSString *, NSDictionary *> *rules =
+        [[FNVPluginSorter loadUserRulesForGameDir:self.gameDir] mutableCopy];
+    NSMutableDictionary *rule = [(rules[plugin.name.lowercaseString] ?: @{}) mutableCopy];
+    NSArray<NSString *> *current = [rule[@"after"] isKindOfClass:NSArray.class] ? rule[@"after"] : @[];
+
+    NSMutableArray<NSString *> *choices = [NSMutableArray array];
+    for (FNVPluginRow *candidate in self.plugins) {
+        if (candidate == plugin) continue;
+        if ([candidate.name caseInsensitiveCompare:plugin.name] == NSOrderedSame) continue;
+        [choices addObject:candidate.name];
+    }
+    if (choices.count == 0) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"No other plugins to load after";
+        alert.informativeText = @"Enable at least one more plugin first.";
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return;
+    }
+
+    NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 340, 26) pullsDown:NO];
+    [popup addItemsWithTitles:choices];
+    NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 360, 92)];
+    NSTextField *label = [NSTextField labelWithString:[NSString stringWithFormat:@"%@ loads after:", plugin.name]];
+    label.frame = NSMakeRect(0, 68, 360, 18);
+    label.font = [NSFont systemFontOfSize:11];
+    label.textColor = NSColor.secondaryLabelColor;
+    [accessory addSubview:label];
+    popup.frame = NSMakeRect(0, 40, 360, 26);
+    [accessory addSubview:popup];
+    NSTextField *summary = [NSTextField labelWithString:current.count
+        ? [NSString stringWithFormat:@"Current rules: %@", [current componentsJoinedByString:@", "]]
+        : @"Current rules: none"];
+    summary.frame = NSMakeRect(0, 8, 360, 18);
+    summary.font = [NSFont systemFontOfSize:10];
+    summary.textColor = NSColor.tertiaryLabelColor;
+    summary.lineBreakMode = NSLineBreakByTruncatingTail;
+    [accessory addSubview:summary];
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = [NSString stringWithFormat:@"Load After — %@", plugin.name];
+    alert.informativeText = @"A user rule is stored in userlist.json and applied on top of the LOOT "
+                            @"masterlist. Rules that would create a cycle are ignored with a warning.";
+    alert.accessoryView = accessory;
+    [alert addButtonWithTitle:@"Add Rule"];
+    [alert addButtonWithTitle:@"Clear Rules"];
+    [alert addButtonWithTitle:@"Cancel"];
+    NSModalResponse response = [alert runModal];
+
+    if (response == NSAlertSecondButtonReturn) {
+        [rule removeObjectForKey:@"after"];
+        if (rule.count) rules[plugin.name.lowercaseString] = rule;
+        else [rules removeObjectForKey:plugin.name.lowercaseString];
+        if ([self storeUserRules:rules]) [self reloadAfterUserRuleChange];
+        return;
+    }
+    if (response != NSAlertFirstButtonReturn) return;
+
+    NSString *target = popup.titleOfSelectedItem;
+    if (target.length == 0) return;
+    NSMutableArray<NSString *> *updated = [NSMutableArray array];
+    for (NSString *name in current) {
+        if ([name caseInsensitiveCompare:target] == NSOrderedSame) continue;
+        [updated addObject:name];
+    }
+    [updated addObject:target];
+    rule[@"after"] = updated;
+    rules[plugin.name.lowercaseString] = rule;
+    if ([self storeUserRules:rules]) [self reloadAfterUserRuleChange];
+}
+
+// "Assign LOOT Group..." — overrides the masterlist group for one plugin.
+- (void)assignLootGroupClicked:(id)sender {
+    (void)sender;
+    FNVPluginRow *plugin = [self targetedPlugin];
+    if (!plugin || plugin.pinned) return;
+
+    NSMutableDictionary<NSString *, NSDictionary *> *rules =
+        [[FNVPluginSorter loadUserRulesForGameDir:self.gameDir] mutableCopy];
+    NSDictionary *rule = rules[plugin.name.lowercaseString] ?: @{};
+
+    NSURL *cacheURL = [FNVPluginSorter masterlistCacheURLForGameDir:self.gameDir];
+    NSString *cachePath = FNVFileExists(cacheURL.path) ? cacheURL.path : nil;
+    NSArray<NSString *> *groups = [FNVPluginSorter knownGroupNamesForGameDir:self.gameDir
+                                                              masterlistPath:cachePath];
+
+    NSMutableArray<NSString *> *choices = [NSMutableArray arrayWithObject:@"(Auto / Masterlist)"];
+    for (NSString *group in groups) {
+        if (!FNVArrayContainsCaseInsensitive(choices, group)) [choices addObject:group];
+    }
+    NSString *assigned = [rule[@"group"] isKindOfClass:NSString.class] ? rule[@"group"] : nil;
+
+    NSPopUpButton *popup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(0, 0, 340, 26) pullsDown:NO];
+    [popup addItemsWithTitles:choices];
+    if (assigned.length && [popup itemWithTitle:assigned]) [popup selectItemWithTitle:assigned];
+
+    NSView *accessory = [[NSView alloc] initWithFrame:NSMakeRect(0, 0, 360, 56)];
+    NSTextField *label = [NSTextField labelWithString:
+        [NSString stringWithFormat:@"LOOT group for %@:", plugin.name]];
+    label.frame = NSMakeRect(0, 32, 360, 18);
+    label.font = [NSFont systemFontOfSize:11];
+    label.textColor = NSColor.secondaryLabelColor;
+    [accessory addSubview:label];
+    popup.frame = NSMakeRect(0, 2, 360, 26);
+    [accessory addSubview:popup];
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Assign LOOT Group";
+    alert.informativeText = @"The user group overrides the masterlist group and is applied the next "
+                            @"time you sort plugins.";
+    alert.accessoryView = accessory;
+    [alert addButtonWithTitle:@"Assign"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+
+    NSMutableDictionary *updated = [rule mutableCopy];
+    NSString *picked = popup.titleOfSelectedItem;
+    if (picked.length == 0 || [picked isEqualToString:@"(Auto / Masterlist)"]) {
+        [updated removeObjectForKey:@"group"];
+    } else {
+        updated[@"group"] = picked;
+    }
+    if (updated.count) rules[plugin.name.lowercaseString] = updated;
+    else [rules removeObjectForKey:plugin.name.lowercaseString];
+    if ([self storeUserRules:rules]) [self reloadAfterUserRuleChange];
+}
+
+- (void)clearLootUserRulesClicked:(id)sender {
+    (void)sender;
+    FNVPluginRow *plugin = [self targetedPlugin];
+    if (!plugin) return;
+    NSMutableDictionary<NSString *, NSDictionary *> *rules =
+        [[FNVPluginSorter loadUserRulesForGameDir:self.gameDir] mutableCopy];
+    if (rules[plugin.name.lowercaseString] == nil) return;
+    [rules removeObjectForKey:plugin.name.lowercaseString];
+    if ([self storeUserRules:rules]) [self reloadAfterUserRuleChange];
+}
+
 - (void)addManualPluginClicked:(id)sender {
     (void)sender;
     NSAlert *alert = [[NSAlert alloc] init];
@@ -2954,9 +4478,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
 - (void)removeManualPluginClicked:(id)sender {
     (void)sender;
-    NSInteger row = self.pluginsTable.clickedRow;
-    if (row < 0) row = self.pluginsTable.selectedRow;
-    FNVPluginRow *plugin = [self pluginAtRow:row];
+    FNVPluginRow *plugin = [self targetedPlugin];   // filter-aware: cursor row, else the selection
     if (!plugin || plugin.pinned) return;
     if (!plugin.manual) return;   // only entries added with "+ Add Manual..." are removable
     for (NSUInteger i = 0; i < self.manualPlugins.count; i++) {
@@ -2976,14 +4498,30 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 - (NSMenu *)makeModsMenu {
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Mods"];
     menu.autoenablesItems = NO;
+    menu.delegate = self;
     [menu addItemWithTitle:@"Enable / Disable" action:@selector(toggleSelectedMod:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"Rename..." action:@selector(renameSelectedMod:) keyEquivalent:@""].target = self;
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"Move Up" action:@selector(moveModUpClicked:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"Move Down" action:@selector(moveModDownClicked:) keyEquivalent:@""].target = self;
     [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *reinstallItem =
+        [menu addItemWithTitle:@"Reinstall Mod..." action:@selector(reinstallModClicked:) keyEquivalent:@""];
+    reinstallItem.tag = 100;
+    reinstallItem.target = self;
+    NSMenuItem *openNexusItem =
+        [menu addItemWithTitle:@"Open on Nexus Mods" action:@selector(openOnNexusClicked:) keyEquivalent:@""];
+    openNexusItem.tag = 101;
+    openNexusItem.target = self;
+    [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"View Conflicts..." action:@selector(viewConflictsClicked:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"Reveal in Finder" action:@selector(revealSelectedMod:) keyEquivalent:@""].target = self;
+    [menu addItem:[NSMenuItem separatorItem]];
+    [menu addItemWithTitle:@"Create Separator..." action:@selector(createSeparatorClicked:) keyEquivalent:@""].target = self;
+    NSMenuItem *browseItem =
+        [menu addItemWithTitle:@"Browse & Hide Files..." action:@selector(browseFilesClicked:) keyEquivalent:@""];
+    browseItem.tag = 102;
+    browseItem.target = self;
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"Remove..." action:@selector(removeModClicked:) keyEquivalent:@""].target = self;
     return menu;
@@ -3000,16 +4538,24 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     [menu addItemWithTitle:@"Sort Plugins" action:@selector(sortPluginsClicked:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"Update LOOT Masterlist" action:@selector(updateLootClicked:) keyEquivalent:@""].target = self;
     [menu addItem:[NSMenuItem separatorItem]];
+    NSMenuItem *afterItem =
+        [menu addItemWithTitle:@"Load After..." action:@selector(editLootAfterRuleClicked:) keyEquivalent:@""];
+    afterItem.tag = 110;
+    afterItem.target = self;
+    NSMenuItem *groupItem =
+        [menu addItemWithTitle:@"Assign LOOT Group..." action:@selector(assignLootGroupClicked:) keyEquivalent:@""];
+    groupItem.tag = 111;
+    groupItem.target = self;
+    [menu addItemWithTitle:@"Clear LOOT User Rules" action:@selector(clearLootUserRulesClicked:) keyEquivalent:@""].target = self;
+    [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"Remove Manual Entry" action:@selector(removeManualPluginClicked:) keyEquivalent:@""].target = self;
     return menu;
 }
 
 - (void)toggleSelectedMod:(id)sender {
     (void)sender;
-    NSInteger row = self.modsTable.clickedRow;
-    if (row < 0) row = self.modsTable.selectedRow;
-    FNVModEntry *entry = [self modAtRow:row];
-    if (!entry) return;
+    FNVModEntry *entry = [self targetedMod];   // filter-aware: cursor row, else the selection
+    if (!entry || entry.isSeparator) return;   // a separator has no enabled state
     entry.enabled = !entry.enabled;
     [self saveState];
     [self reloadMods];
@@ -3018,16 +4564,12 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
 - (void)renameSelectedMod:(id)sender {
     (void)sender;
-    NSInteger row = self.modsTable.clickedRow;
-    if (row < 0) row = self.modsTable.selectedRow;
-    [self beginRenameForRow:row];
+    [self beginRenameForRow:[self realModIndexForVisibleRow:[self targetedModVisibleRow]]];
 }
 
 - (void)toggleSelectedPlugin:(id)sender {
     (void)sender;
-    NSInteger row = self.pluginsTable.clickedRow;
-    if (row < 0) row = self.pluginsTable.selectedRow;
-    FNVPluginRow *plugin = [self pluginAtRow:row];
+    FNVPluginRow *plugin = [self targetedPlugin];   // filter-aware: cursor row, else the selection
     if (!plugin || plugin.pinned) return;
     plugin.enabled = !plugin.enabled;
     [self savePluginOrder];
@@ -3038,9 +4580,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
 - (void)revealSelectedMod:(id)sender {
     (void)sender;
-    NSInteger row = self.modsTable.clickedRow;
-    if (row < 0) row = self.modsTable.selectedRow;
-    FNVModEntry *entry = [self modAtRow:row];
+    FNVModEntry *entry = [self targetedMod];   // filter-aware: cursor row, else the selection
     if (!entry) return;
     NSString *path = [self modPathForEntry:entry];
     if (FNVIsDirectory(path)) {
@@ -3050,9 +4590,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
 - (void)viewConflictsClicked:(id)sender {
     (void)sender;
-    NSInteger row = self.modsTable.clickedRow;
-    if (row < 0) row = self.modsTable.selectedRow;
-    FNVModEntry *entry = [self modAtRow:row];
+    FNVModEntry *entry = [self targetedMod];   // filter-aware: cursor row, else the selection
     if (!entry) return;
     if (!entry.enabled) {
         NSAlert *alert = [[NSAlert alloc] init];
@@ -3084,7 +4622,8 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
             }
         }
     }
-    [text appendFormat:@"%@ — priority %ld of %lu\n\n", entry.name, (long)row, (unsigned long)self.mods.count];
+    [text appendFormat:@"%@ — priority %ld of %lu\n\n", entry.name, (long)index,
+                       (unsigned long)self.mods.count];
     if (wins.count == 0 && losses.count == 0) {
         [text appendString:@"No file conflicts detected for this mod.\n"];
     }
@@ -3124,6 +4663,509 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     [alert runModal];
 }
 
+#pragma mark Nexus Mods (Phase 3A)
+
+// Cached archive for a mod: the recorded archivePath, then Downloads/<Game>/<archive>.
+- (NSString *)cachedArchivePathForEntry:(FNVModEntry *)entry {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (entry.archivePath.length && [fm fileExistsAtPath:entry.archivePath]) return entry.archivePath;
+    if (entry.archive.length) {
+        NSString *candidate = [[FNVNexusClient downloadsDirectoryForGameDir:self.gameDir].path
+            stringByAppendingPathComponent:entry.archive.lastPathComponent];
+        if ([fm fileExistsAtPath:candidate]) return candidate;
+    }
+    return nil;
+}
+
+// Replaces mods/<id>/ with a fresh extraction of the same archive. Priority (array position),
+// display name and enabled state are preserved; Nexus metadata is carried over.
+- (BOOL)reinstallEntry:(FNVModEntry *)entry withArchivePath:(NSString *)archive {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *temp = [NSTemporaryDirectory() stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@"macbeth-reinstall-%@", NSUUID.UUID.UUIDString]];
+    [fm createDirectoryAtPath:temp withIntermediateDirectories:YES attributes:nil error:NULL];
+
+    NSString *failure = nil;
+    if (!FNVExtractArchive(archive, temp, &failure)) {
+        [self alertInstallFailure:archive.lastPathComponent detail:failure ?: @"unknown error"];
+        [fm removeItemAtPath:temp error:NULL];
+        return NO;
+    }
+
+    NSMutableArray<NSString *> *installedPlugins = [NSMutableArray array];
+    BOOL applied = NO;
+    NSDictionary *fomodChoices = nil;
+    NSString *fomodConfig = FNVDetectFomod(temp);
+    if (fomodConfig) {
+        NSString *container = fomodConfig.stringByDeletingLastPathComponent.stringByDeletingLastPathComponent;
+        FNVFomodFileStateResolver fileStateBlock = ^FNVFomodFileState(NSString *relativePath) {
+            return [self fomodFileStateForRelativePath:relativePath];
+        };
+        BOOL parseFailed = NO;
+        FNVFomodInstallPlan *plan =
+            [FNVFomodInstaller runWizardForPackageRoot:container
+                                            configPath:fomodConfig
+                                           archiveName:archive.lastPathComponent
+                                        fileStateBlock:fileStateBlock
+                                        outParseFailed:&parseFailed];
+        if (plan) {
+            // Phase 3B: keep the wizard selection so the mod can be replayed headlessly later.
+            NSDictionary *recordedChoices = plan.selectedChoices.count ? plan.selectedChoices : nil;
+            // Build the replacement next to the live folder so the swap stays atomic enough.
+            NSString *staging = [self.modsDir stringByAppendingPathComponent:
+                                     [NSString stringWithFormat:@".reinstall-%@", NSUUID.UUID.UUIDString]];
+            [fm createDirectoryAtPath:staging withIntermediateDirectories:YES attributes:nil error:NULL];
+            if ([FNVFomodInstaller applyPlan:plan
+                                 packageRoot:container
+                              destinationDir:staging
+                          installedPlugins:installedPlugins]) {
+                fomodChoices = recordedChoices;
+                NSString *destination = [self modPathForEntry:entry];
+                [fm removeItemAtPath:destination error:NULL];
+                NSError *moveError = nil;
+                if ([fm moveItemAtPath:staging toPath:destination error:&moveError]) {
+                    applied = YES;
+                } else {
+                    fprintf(stderr, "[modmgr] reinstall: could not replace %s: %s\n",
+                            destination.UTF8String,
+                            moveError.localizedDescription.UTF8String ?: "unknown error");
+                }
+            }
+            [fm removeItemAtPath:staging error:NULL];
+        } else if (!parseFailed) {
+            [fm removeItemAtPath:temp error:NULL];
+            return NO;   // the user cancelled the wizard
+        }
+    }
+
+    if (!applied) {
+        // Plain (or unreadable-FOMOD) archive: replace the folder content with the Data/ root.
+        NSString *contentRoot = FNVNormalizeDataRoot(temp);
+        NSString *staging = [self.modsDir stringByAppendingPathComponent:
+                                 [NSString stringWithFormat:@".reinstall-%@", NSUUID.UUID.UUIDString]];
+        [fm createDirectoryAtPath:staging withIntermediateDirectories:YES attributes:nil error:NULL];
+        BOOL copied = NO;
+        for (NSString *leaf in FNVContentEntries(contentRoot)) {
+            if (fomodConfig && [leaf.lowercaseString isEqualToString:@"fomod"]) continue;
+            NSString *from = [contentRoot stringByAppendingPathComponent:leaf];
+            NSString *to = [staging stringByAppendingPathComponent:leaf];
+            if ([fm copyItemAtPath:from toPath:to error:NULL]) {
+                copied = YES;
+                if (!FNVIsDirectory(to)) {
+                    NSString *ext = leaf.pathExtension.lowercaseString;
+                    if ([ext isEqualToString:@"esm"] || [ext isEqualToString:@"esp"]) {
+                        [installedPlugins addObject:leaf];
+                    }
+                }
+            }
+        }
+        if (copied) {
+            NSString *destination = [self modPathForEntry:entry];
+            [fm removeItemAtPath:destination error:NULL];
+            if ([fm moveItemAtPath:staging toPath:destination error:NULL]) applied = YES;
+        } else {
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.messageText = [NSString stringWithFormat:@"Nothing to install in %@",
+                                                           archive.lastPathComponent];
+            alert.informativeText = @"The archive did not contain any Data files after normalisation.";
+            [alert addButtonWithTitle:@"OK"];
+            [alert runModal];
+        }
+        [fm removeItemAtPath:staging error:NULL];
+    }
+
+    [fm removeItemAtPath:temp error:NULL];
+    if (!applied) return NO;
+
+    entry.hasX86Dll = FNVTreeContainsDLL([self modPathForEntry:entry]);
+    entry.archivePath = archive;
+    entry.archive = archive.lastPathComponent;
+    if (entry.fomodChoices == nil && fomodChoices.count) entry.fomodChoices = fomodChoices;
+    if (entry.nexusModId == 0) {
+        entry.nexusModId = [FNVNexusClient guessModIdFromArchiveFilename:archive.lastPathComponent];
+    }
+    [self saveState];
+    [self reloadMods];
+    [self reloadPlugins];
+    [self autoEnableInstalledPlugins:installedPlugins];
+
+    fprintf(stderr, "[modmgr] reinstalled %s -> %s\n", archive.lastPathComponent.UTF8String,
+            entry.identifier.UTF8String);
+    return YES;
+}
+
+- (void)reinstallModClicked:(id)sender {
+    (void)sender;
+    if (self.busy) return;
+    if (![self.window makeFirstResponder:self.modsTable]) return;   // commits an in-place rename
+    FNVModEntry *entry = [self targetedMod];   // filter-aware: cursor row, else the selection
+    if (!entry) return;
+
+    NSString *archive = [self cachedArchivePathForEntry:entry];
+    if (!archive) {
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.canChooseFiles = YES;
+        panel.canChooseDirectories = NO;
+        panel.allowsMultipleSelection = NO;
+        panel.message = [NSString stringWithFormat:
+            @"Choose the original archive to reinstall “%@” from. Its priority, name and "
+            @"enabled state are preserved.", entry.name ?: entry.identifier];
+        NSMutableArray<UTType *> *types = [NSMutableArray array];
+        for (NSString *ext in [FNVArchiveExtensions() arrayByAddingObjectsFromArray:@[@"gz", @"xz", @"bz2"]]) {
+            UTType *type = [UTType typeWithFilenameExtension:ext];
+            if (type && ![types containsObject:type]) [types addObject:type];
+        }
+        if (types.count) panel.allowedContentTypes = types;
+        if ([panel runModal] != NSModalResponseOK || !panel.URL) return;
+        archive = panel.URL.path;
+    }
+
+    if (![self reinstallEntry:entry withArchivePath:archive]) {
+        fprintf(stderr, "[modmgr] reinstall of %s failed\n", entry.identifier.UTF8String);
+    }
+}
+
+- (void)openOnNexusClicked:(id)sender {
+    (void)sender;
+    if (![self.window makeFirstResponder:self.modsTable]) return;
+    FNVModEntry *entry = [self targetedMod];   // filter-aware: cursor row, else the selection
+    if (!entry || entry.nexusModId <= 0) return;
+    NSURL *url = [FNVNexusClient nexusWebURLForGameDir:self.gameDir modId:entry.nexusModId];
+    if (url) [NSWorkspace.sharedWorkspace openURL:url];
+}
+
+// Keeps the context menu's availability in step with the row under the cursor.
+- (void)menuNeedsUpdate:(NSMenu *)menu {
+    FNVModEntry *entry = [self targetedMod];   // filter-aware: cursor row, else the selection
+    FNVPluginRow *plugin = [self targetedPlugin];
+    for (NSMenuItem *item in menu.itemArray) {
+        if (item.tag == 100) item.enabled = (entry != nil) && !entry.isSeparator && !self.busy;
+        if (item.tag == 101) item.enabled = (entry != nil) && !entry.isSeparator && entry.nexusModId > 0;
+        if (item.tag == 102) item.enabled = (entry != nil) && !entry.isSeparator;
+        if (item.tag == 110 || item.tag == 111) item.enabled = (plugin != nil) && !plugin.pinned;
+    }
+}
+
+- (void)busyChanged:(BOOL)busy status:(NSString *)status {
+    self.busy = busy;
+    self.nexusPopup.enabled = !busy;
+    if (status.length) {
+        self.summaryLabel.stringValue = status;
+        [self.summaryLabel displayIfNeeded];
+    } else {
+        [self updateSummary];
+    }
+}
+
+- (void)nexusPopupAction:(id)sender {
+    NSInteger tag = [sender isKindOfClass:NSMenuItem.class]
+        ? ((NSMenuItem *)sender).tag
+        : self.nexusPopup.selectedItem.tag;
+    // Pull-downs keep item 0 as their title; restore it so the next click opens the menu again.
+    [self.nexusPopup selectItemAtIndex:0];
+    switch (tag) {
+        case 1: [self downloadFromNxmClicked:sender]; break;
+        case 2: [self checkForUpdatesClicked:sender]; break;
+        case 3: {
+            NSURL *dir = [FNVNexusClient downloadsDirectoryForGameDir:self.gameDir];
+            [NSWorkspace.sharedWorkspace openURL:dir];
+            break;
+        }
+        case 4: [FNVNexusClient presentSettingsFromWindow:self.window]; break;
+        default: break;
+    }
+}
+
+- (void)downloadFromNxmClicked:(id)sender {
+    (void)sender;
+    if (self.busy) return;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Download from Nexus";
+    alert.informativeText = @"Paste an nxm:// link or a www.nexusmods.com mod URL.";
+    NSTextField *field = [[NSTextField alloc] initWithFrame:NSMakeRect(0, 0, 400, 24)];
+    field.placeholderString = @"nxm://newvegas/mods/2672/files/91234?key=...&expires=...";
+    NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
+    NSString *clipboard = [pasteboard stringForType:NSPasteboardTypeString];
+    if (clipboard.length && [[FNVNexusClient parseNxmURLString:clipboard] isKindOfClass:FNVNxmLink.class] &&
+        ([clipboard hasPrefix:@"nxm://"] || [clipboard containsString:@"nexusmods.com"])) {
+        field.stringValue = clipboard;
+    }
+    alert.accessoryView = field;
+    [alert layout];
+    [alert.window makeFirstResponder:field];
+    [alert addButtonWithTitle:@"Download"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    [self downloadFromNxmString:field.stringValue];
+}
+
+// Prompts for the API key and reports whether one is available afterwards.
+- (BOOL)ensureApiKeyWithPrompt:(NSString *)reason {
+    if ([FNVNexusClient apiKey].length > 0) return YES;
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"A Nexus Mods API key is required";
+    alert.informativeText = [NSString stringWithFormat:
+        @"%@\n\nAdd your personal API key (Nexus Mods → My Account → API Access) in Nexus Settings. "
+        @"Nexus Premium accounts can download and check for updates directly; free accounts can "
+        @"still use “Mod Manager Download” nxm:// links.", reason ?: @""];
+    [alert addButtonWithTitle:@"Open Nexus Settings…"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return NO;
+    [FNVNexusClient presentSettingsFromWindow:self.window];
+    return [FNVNexusClient apiKey].length > 0;
+}
+
+// Opens the mod page when the API cannot resolve a concrete file (free accounts, web URLs).
+- (void)openModPageForLink:(FNVNxmLink *)link message:(NSString *)message {
+    NSURL *web = [FNVNexusClient nexusWebURLForGameDir:link.gameDir ?: self.gameDir modId:link.modId];
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Open the mod page on Nexus?";
+    alert.informativeText = message.length ? message : @"Choose a file and click “Mod Manager Download”.";
+    [alert addButtonWithTitle:@"Open Nexus Mod Page"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    if (web) [NSWorkspace.sharedWorkspace openURL:web];
+}
+
+// Extracts an archive filename from a download URL, or nil when the last path component is not a
+// usable mod archive (CDN URLs often end in an opaque token or a display name).
+- (NSString *)archiveFilenameFromDownloadURL:(NSURL *)url {
+    NSString *leaf = url.lastPathComponent.stringByRemovingPercentEncoding;
+    if (leaf.length == 0) return nil;
+    NSRange query = [leaf rangeOfString:@"?"];
+    if (query.location != NSNotFound) leaf = [leaf substringToIndex:query.location];
+    NSString *ext = leaf.pathExtension.lowercaseString;
+    if (ext.length == 0) return nil;
+    NSArray<NSString *> *archives = @[@"zip", @"7z", @"rar", @"tar", @"gz", @"tgz", @"xz", @"bz2"];
+    if (![archives containsObject:ext]) return nil;
+    if (leaf.length <= ext.length + 1) return nil;
+    return leaf;
+}
+
+// Full nxm:// workflow: resolve the download link, download into Downloads/<Game>/ and install the
+// archive into the mod manager, attaching the Nexus metadata afterwards.
+- (void)downloadFromNxmString:(NSString *)raw {
+    FNVNxmLink *link = [FNVNexusClient parseNxmURLString:raw];
+    if (!link) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"That is not a Nexus link MacBeth understands";
+        alert.informativeText = @"Use “Mod Manager Download” on a Nexus mod page (nxm://…), or paste a "
+                                @"https://www.nexusmods.com/<game>/mods/<id> URL.";
+        alert.alertStyle = NSAlertStyleWarning;
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return;
+    }
+    NSString *targetGame = link.gameDir ?: self.gameDir;
+    BOOL otherGame = [targetGame caseInsensitiveCompare:self.gameDir] != NSOrderedSame;
+
+    if (link.isWebURL && link.fileId <= 0) {
+        [self openModPageForLink:link message:
+            @"This is a mod page URL, not a file download. Pick a file on the page and press "
+            @"“Mod Manager Download” (Nexus Premium or a free account with the site’s manual "
+            @"download flow)."];
+        return;
+    }
+    if (![self ensureApiKeyWithPrompt:@"Downloading a Nexus file needs your API key."]) return;
+    if (otherGame) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = [NSString stringWithFormat:@"This link targets %@", targetGame];
+        alert.informativeText = [NSString stringWithFormat:
+            @"The download is saved to %@ but installed into the %@ mod list.",
+            [FNVNexusClient downloadsDirectoryForGameDir:targetGame].path, self.gameDir];
+        [alert addButtonWithTitle:@"Continue"];
+        [alert addButtonWithTitle:@"Cancel"];
+        if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    }
+
+    [self busyChanged:YES status:@"Contacting the Nexus…"];
+    __block FNVNexusModInfo *info = nil;
+    __block NSArray<FNVNexusDownloadLink *> *links = nil;
+    __block NSError *linkError = nil;
+    __block NSError *infoError = nil;
+    NSString *domain = link.domain ?: [FNVNexusClient nexusDomainForGameDir:targetGame];
+    dispatch_sync(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [FNVNexusClient fetchModInfoForDomain:domain modId:link.modId outInfo:&info outError:&infoError];
+        [FNVNexusClient fetchDownloadLinksForLink:link outLinks:&links outError:&linkError];
+    });
+    if (infoError) {
+        fprintf(stderr, "[nexus] mod info for %ld failed: %s\n", (long)link.modId,
+                infoError.localizedDescription.UTF8String ?: "unknown error");
+    }
+    if (links.count == 0) {
+        [self busyChanged:NO status:nil];
+        NSString *reason = linkError.localizedDescription ?:
+            @"The Nexus API did not return a download link for this file.";
+        [self openModPageForLink:link message:reason];
+        return;
+    }
+
+    FNVNexusDownloadLink *chosen = links.firstObject;
+    // The CDN mirror's name is a display label (“Nexus Global Content Delivery Network”), not a
+    // filename. Only keep the URL's last path component when it really is a mod archive; otherwise
+    // pass nil so FNVNexusClient uses the HTTP Content-Disposition suggestedFilename / URL path.
+    NSString *suggested = [self archiveFilenameFromDownloadURL:chosen.uri];
+    NSURL *destDir = [FNVNexusClient downloadsDirectoryForGameDir:targetGame];
+    NSString *title = info.name.length
+        ? [NSString stringWithFormat:@"%@ (%@)", info.name, targetGame]
+        : [NSString stringWithFormat:@"Nexus mod %ld", (long)link.modId];
+    [self busyChanged:YES status:[NSString stringWithFormat:@"Downloading %@…", title]];
+    NSError *downloadError = nil;
+    NSString *path = [FNVNexusClient downloadArchiveFromURL:chosen.uri
+                                               toDirectory:destDir
+                                         suggestedFilename:suggested
+                                              displayTitle:title
+                                                  outError:&downloadError];
+    if (!path) {
+        [self busyChanged:NO status:nil];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"The Nexus download did not complete";
+        alert.informativeText = downloadError.localizedDescription ?: @"Unknown error.";
+        alert.alertStyle = NSAlertStyleWarning;
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return;
+    }
+
+    NSString *extension = path.pathExtension.lowercaseString;
+    BOOL isArchive = [FNVArchiveExtensions() containsObject:extension] ||
+                     [extension isEqualToString:@"gz"] || [extension isEqualToString:@"xz"] ||
+                     [extension isEqualToString:@"bz2"];
+    if (!isArchive) {
+        [self busyChanged:NO status:nil];
+        [NSWorkspace.sharedWorkspace activateFileViewerSelectingURLs:@[[NSURL fileURLWithPath:path]]];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Downloaded a file MacBeth cannot install";
+        alert.informativeText = [NSString stringWithFormat:@"%@ was saved but is not a mod archive.",
+                                                           path.lastPathComponent];
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return;
+    }
+
+    [self busyChanged:YES status:[NSString stringWithFormat:@"Installing %@…",
+                                                           path.lastPathComponent]];
+    NSString *identifier = nil;
+    BOOL installed = [self installArchiveAtURL:[NSURL fileURLWithPath:path] identifier:&identifier];
+    [self busyChanged:NO status:nil];
+    if (!installed) return;
+
+    FNVModEntry *entry = identifier.length ? self.modsById[identifier.lowercaseString] : nil;
+    if (entry) {
+        entry.archivePath = path;
+        entry.archive = path.lastPathComponent;
+        entry.nexusModId = link.modId;
+        entry.nexusFileId = link.fileId;
+        if (info.version.length) entry.version = info.version;
+        if (info.author.length) entry.author = info.author;
+        if (info.name.length && entry.name.length == 0) entry.name = info.name;
+        [self saveState];
+        [self reloadMods];
+    }
+    fprintf(stderr, "[nexus] installed mod %ld file %ld -> %s\n", (long)link.modId,
+            (long)link.fileId, path.UTF8String);
+}
+
+// Live nxm:// delivery while this window is open (posted by +handleNxmURL:fromWindow:).
+- (void)nxmURLNotification:(NSNotification *)notification {
+    NSURL *url = [notification.object isKindOfClass:NSURL.class] ? notification.object : nil;
+    NSString *target = notification.userInfo[@"gameDir"];
+    NSMutableDictionary *state = notification.userInfo[@"state"];
+    if (!url || self.closed) return;
+    if (target.length && [target caseInsensitiveCompare:self.gameDir] != NSOrderedSame) return;
+    if (state) state[@"handled"] = @YES;
+    if (self.busy) return;
+    [self downloadFromNxmString:url.absoluteString];
+}
+
+// Checks every mod that carries a Nexus id for a newer file version.
+- (void)checkForUpdatesClicked:(id)sender {
+    (void)sender;
+    if (self.busy) return;
+    NSMutableArray<FNVModEntry *> *tracked = [NSMutableArray array];
+    for (FNVModEntry *entry in self.mods) {
+        if (!entry.isSeparator && entry.nexusModId > 0) [tracked addObject:entry];
+    }
+    if (tracked.count == 0) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"No Nexus-linked mods to check";
+        alert.informativeText = @"Mods installed from an nxm:// link (or with a Nexus archive name) "
+                                @"carry a Nexus mod id. Install one and try again.";
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return;
+    }
+    if (![self ensureApiKeyWithPrompt:@"Checking for updates needs your API key."]) return;
+
+    [self busyChanged:YES status:@"Checking the Nexus for updates…"];
+    __block NSMutableArray<NSArray<id> *> *results = [NSMutableArray array];
+    NSArray<NSString *> *domains = @[[FNVNexusClient nexusDomainForGameDir:self.gameDir]];
+    dispatch_sync(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (FNVModEntry *entry in tracked) {
+            FNVNexusModInfo *info = nil;
+            NSError *error = nil;
+            if ([FNVNexusClient fetchModInfoForDomain:domains.firstObject
+                                                modId:entry.nexusModId
+                                              outInfo:&info
+                                             outError:&error]) {
+                if (info) [results addObject:@[entry, info]];
+            } else {
+                fprintf(stderr, "[nexus] update check for mod %ld failed: %s\n",
+                        (long)entry.nexusModId,
+                        error.localizedDescription.UTF8String ?: "unknown error");
+            }
+        }
+    });
+
+    NSMutableArray<FNVModEntry *> *updated = [NSMutableArray array];
+    for (NSArray<id> *pair in results) {
+        FNVModEntry *entry = pair[0];
+        FNVNexusModInfo *info = pair[1];
+        if (info.version.length == 0) continue;
+        if (entry.version.length == 0) {
+            // No local version recorded: adopt the remote one without flagging an update.
+            entry.version = info.version;
+            continue;
+        }
+        if ([FNVNexusClient isRemoteVersion:info.version newerThanLocal:entry.version]) {
+            entry.latestVersion = info.version;
+            [updated addObject:entry];
+        }
+    }
+    [self saveState];
+    [self busyChanged:NO status:nil];
+    [self reloadMods];
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    if (updated.count == 0) {
+        alert.messageText = @"Everything is up to date";
+        alert.informativeText = [NSString stringWithFormat:
+            @"Checked %lu Nexus-linked mod%@; no newer files were published.",
+            (unsigned long)tracked.count, tracked.count == 1 ? @"" : @"s"];
+    } else {
+        NSMutableString *list = [NSMutableString string];
+        for (FNVModEntry *entry in updated) {
+            [list appendFormat:@"• %@: v%@ → v%@\n", entry.name ?: entry.identifier,
+                                entry.version.length ? entry.version : @"?",
+                                entry.latestVersion];
+        }
+        alert.messageText = [NSString stringWithFormat:@"%lu update%@ available",
+                             (unsigned long)updated.count, updated.count == 1 ? @"" : @"s"];
+        alert.informativeText = [NSString stringWithFormat:
+            @"Checked %lu Nexus-linked mod%@.\n\n%@\nUpdates are downloaded with “Download from "
+            @"NXM / URL…” or the mod’s page on Nexus.", (unsigned long)tracked.count,
+            tracked.count == 1 ? @"" : @"s", list];
+    }
+    [alert addButtonWithTitle:updated.count ? @"Open Nexus Mods" : @"OK"];
+    if (updated.count) [alert addButtonWithTitle:@"OK"];
+    if (updated.count && [alert runModal] == NSAlertFirstButtonReturn) {
+        for (FNVModEntry *entry in updated) {
+            NSURL *url = [FNVNexusClient nexusWebURLForGameDir:self.gameDir modId:entry.nexusModId];
+            if (url) [NSWorkspace.sharedWorkspace openURL:url];
+        }
+    }
+}
+
 #pragma mark NSWindowDelegate & window-level archive drop
 
 - (NSDragOperation)draggingEntered:(id<NSDraggingInfo>)sender {
@@ -3155,16 +5197,83 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
 - (void)windowWillClose:(NSNotification *)notification {
     (void)notification;
+    self.closed = YES;
+    [NSNotificationCenter.defaultCenter removeObserver:self
+                                                  name:FNVModManagerNxmURLNotification
+                                                object:nil];
     [self saveState];
     [self savePluginOrder];
     [NSApp stopModal];
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 
 @end
 
 #pragma mark - Public entry points
 
+NSString *const FNVModManagerNxmURLNotification = @"FNVModManagerNxmURLNotification";
+
 @implementation FNVModManager
+
++ (void)handleNxmURL:(NSURL *)url
+          fromWindow:(NSWindow *)parentWindow
+    fallbackGameDir:(NSString *)fallbackGameDir {
+    (void)parentWindow;
+    if (![url isKindOfClass:NSURL.class]) return;
+    NSString *raw = url.absoluteString;
+    if (raw.length == 0) return;
+
+    FNVNxmLink *link = [FNVNexusClient parseNxmURLString:raw];
+    if (!link) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Unsupported Nexus link";
+        alert.informativeText = [NSString stringWithFormat:
+            @"“%@” is not an nxm:// download link or a Nexus mod page URL.", raw];
+        alert.alertStyle = NSAlertStyleWarning;
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return;
+    }
+
+    NSString *targetGameDir = link.gameDir.length
+        ? link.gameDir
+        : (fallbackGameDir.length ? fallbackGameDir : @"FalloutNV");
+
+    // 1. An already open mod manager for this game takes the link live.
+    NSMutableDictionary *state = [NSMutableDictionary dictionary];
+    [NSNotificationCenter.defaultCenter postNotificationName:FNVModManagerNxmURLNotification
+                                                      object:url
+                                                    userInfo:@{@"gameDir": targetGameDir, @"state": state}];
+    if ([state[@"handled"] boolValue]) {
+        fprintf(stderr, "[modmgr] nxm link handed to the open %s manager\n",
+                targetGameDir.UTF8String);
+        return;
+    }
+
+    // 2. Nothing is open: install it and show the manager for the target game.
+    fprintf(stderr, "[modmgr] nxm link for %s with no manager open, opening one\n",
+            targetGameDir.UTF8String);
+    FNVModManagerWindow *controller = [[FNVModManagerWindow alloc] initWithGameDir:targetGameDir
+                                                                         gameRoot:nil
+                                                                          userDir:nil];
+    NSWindow *window = [controller makeWindow];
+    [window center];
+    [window makeKeyAndOrderFront:nil];
+    // Kick the import once the modal session is running, so the download panel is the one the
+    // user interacts with (the timer is in NSRunLoopCommonModes, which includes the modal mode).
+    NSTimer *timer = [NSTimer timerWithTimeInterval:0.05
+                                            repeats:NO
+                                              block:^(NSTimer *fired) {
+        (void)fired;
+        [controller downloadFromNxmString:raw];
+    }];
+    [NSRunLoop.mainRunLoop addTimer:timer forMode:NSRunLoopCommonModes];
+    [NSApp runModalForWindow:window];
+    [window orderOut:nil];
+}
 
 + (NSURL *)defaultGameRootForGameDir:(NSString *)gameDir {
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -3172,10 +5281,51 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     if (FNVIsSkyrim(gameDir)) envRoot = getenv("SKYRIM_ROOT");
     if (!envRoot || !envRoot[0]) envRoot = getenv("FNV_ROOT");
     if (envRoot && envRoot[0]) return [NSURL fileURLWithPath:@(envRoot) isDirectory:YES];
+
+    NSString *dir = gameDir.length ? gameDir : GAME_DIR;
+    NSString *master = FNVMasterPluginForGameDir(dir);
+
+    // The running .app only owns its own game: honour its bundled GameData when the requested game
+    // is the one this bundle ships, or when GameData actually contains that game's master plugin.
     NSURL *bundleGameData = [NSBundle.mainBundle.resourceURL URLByAppendingPathComponent:@"GameData"
                                                                            isDirectory:YES];
+    if (bundleGameData && [fm fileExistsAtPath:bundleGameData.path]) {
+        BOOL sameGame = [dir caseInsensitiveCompare:GAME_DIR] == NSOrderedSame;
+        NSURL *bundleMaster = [bundleGameData URLByAppendingPathComponent:master];
+        if (sameGame || [fm fileExistsAtPath:bundleMaster.path]) return bundleGameData;
+    }
+
+    // Another game (e.g. Fallout 3.app handling nxm://newvegas/...): probe the sibling MacBeth
+    // bundles for a GameData that holds the requested game's master ESM.
+    NSArray<NSString *> *appNames = [self bundleAppNamesForGameDir:dir];
+    NSArray<NSString *> *roots = @[@"~/Applications", @"/Applications"];
+    for (NSString *appName in appNames) {
+        NSString *bundleName = [appName stringByAppendingPathExtension:@"app"];
+        for (NSString *root in roots) {
+            NSString *base = [root stringByExpandingTildeInPath];
+            NSURL *candidate = [[[NSURL fileURLWithPath:base isDirectory:YES]
+                                    URLByAppendingPathComponent:bundleName isDirectory:YES]
+                                   URLByAppendingPathComponent:@"Contents/Resources/GameData"
+                                                   isDirectory:YES];
+            if (![fm fileExistsAtPath:candidate.path]) continue;
+            NSURL *candidateMaster = [candidate URLByAppendingPathComponent:master];
+            if ([fm fileExistsAtPath:candidateMaster.path] ||
+                [dir caseInsensitiveCompare:GAME_DIR] == NSOrderedSame) {
+                return candidate;
+            }
+        }
+    }
+
     if (bundleGameData && [fm fileExistsAtPath:bundleGameData.path]) return bundleGameData;
     return [NSURL fileURLWithPath:fm.currentDirectoryPath isDirectory:YES];
+}
+
+// Bundle display names a MacBeth install for gameDir may use, most specific first.
++ (NSArray<NSString *> *)bundleAppNamesForGameDir:(NSString *)gameDir {
+    if (FNVIsFallout3(gameDir)) return @[@"Fallout 3", @"Fallout3", @"MacBeth"];
+    if (FNVIsOblivion(gameDir)) return @[@"Oblivion", @"The Elder Scrolls IV Oblivion", @"MacBeth"];
+    if (FNVIsSkyrim(gameDir)) return @[@"Skyrim", @"The Elder Scrolls V Skyrim", @"MacBeth"];
+    return @[@"Fallout New Vegas", @"FalloutNV", @"MacBeth"];
 }
 
 + (NSURL *)defaultUserDirForGameDir:(NSString *)gameDir {
@@ -3230,12 +5380,20 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     NSString *activeProfile = FNVActiveProfileName(storage.path);
     NSDictionary *json = FNVLoadModlist(FNVProfileModlistPath(storage.path, activeProfile)) ?: @{};
     BOOL looseNewer = FNVModlistArchiveInvalidation(json, dir);
+    // Phase 3C: optional per-profile isolation of save games and INI files. Unset by default, so
+    // the historical behaviour (the shared game files) is preserved unless the user opts in.
+    BOOL savesIso = json[@"profileSpecificSaves"] ? [json[@"profileSpecificSaves"] boolValue] : NO;
+    BOOL iniIso = json[@"profileSpecificIni"] ? [json[@"profileSpecificIni"] boolValue] : NO;
+    NSString *profileDir = FNVProfileDir(storage.path, activeProfile);
+    NSString *profileSaves = [profileDir stringByAppendingPathComponent:@"Saves"];
+    NSString *profileIni = [profileDir stringByAppendingPathComponent:@"ini"];
 
     host_vfs_clear();
     host_vfs_set_overwrite_dir(overwrite.fileSystemRepresentation);
 
     int modCount = 0;
     for (NSDictionary *item in FNVJSONModArray(json)) {
+        if (item[@"separator"] && [item[@"separator"] boolValue]) continue;   // cosmetic only
         id enabled = item[@"enabled"];
         if ([enabled isKindOfClass:NSNumber.class] && ![enabled boolValue]) continue;
         NSString *identifier = item[@"id"];
@@ -3264,9 +5422,43 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     host_vfs_set_plugin_order((const char *const *)names, nameCount);
     host_vfs_set_loose_newer(looseNewer ? 1 : 0);
 
+    // Where Archive Invalidation must be written: the profile's INI copy or the live game INI.
+    NSString *invalidationIniPath = nil;
+    if (savesIso) {
+        [fm createDirectoryAtPath:profileSaves withIntermediateDirectories:YES attributes:nil error:NULL];
+        setenv("FNV_SAVES_DIR", profileSaves.fileSystemRepresentation, 1);
+    } else {
+        unsetenv("FNV_SAVES_DIR");
+    }
+
+    if (iniIso) {
+        [fm createDirectoryAtPath:profileIni withIntermediateDirectories:YES attributes:nil error:NULL];
+        // Non-destructive seed: copy any INI the shared game folder has and the profile lacks.
+        NSString *sharedIniDir = [(userDir.path ?: @"") stringByAppendingPathComponent:
+                                     [NSString stringWithFormat:@"My Games/%@", dir]];
+        for (NSString *leaf in [fm contentsOfDirectoryAtPath:sharedIniDir error:NULL]) {
+            if ([leaf.pathExtension caseInsensitiveCompare:@"ini"] != NSOrderedSame) continue;
+            NSString *to = [profileIni stringByAppendingPathComponent:leaf];
+            if (FNVFileExists(to)) continue;                 // profile edits are never clobbered
+            [fm copyItemAtPath:[sharedIniDir stringByAppendingPathComponent:leaf] toPath:to error:NULL];
+        }
+        NSString *leaf = FNVIsOblivion(dir) ? @"Oblivion.ini" : @"FALLOUT.INI";
+        for (NSString *candidate in [fm contentsOfDirectoryAtPath:profileIni error:NULL]) {
+            if ([candidate caseInsensitiveCompare:leaf] == NSOrderedSame) {
+                invalidationIniPath = [profileIni stringByAppendingPathComponent:candidate];
+                break;
+            }
+        }
+        if (!invalidationIniPath) invalidationIniPath = [profileIni stringByAppendingPathComponent:leaf];
+        setenv("FNV_PROFILE_INI_DIR", profileIni.fileSystemRepresentation, 1);
+    } else {
+        unsetenv("FNV_PROFILE_INI_DIR");
+        invalidationIniPath = FNVMainIniPath(dir, userDir);
+    }
+
     if (looseNewer && !FNVIsSkyrim(dir)) {
 #ifndef FNV_PROBE
-        NSString *iniPath = FNVMainIniPath(dir, userDir);
+        NSString *iniPath = invalidationIniPath;
         NSString *text = [NSString stringWithContentsOfFile:iniPath
                                                    encoding:NSISOLatin1StringEncoding
                                                       error:NULL];
@@ -3288,8 +5480,9 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     if (gameRoot && userDir) {
         // Nothing else to materialise: the overlay itself is configured above.
     }
-    fprintf(stderr, "[modmgr] game=%s profile=%s mods=%d plugins=%d loose_newer=%d\n",
-            dir.UTF8String, activeProfile.UTF8String, modCount, nameCount, looseNewer ? 1 : 0);
+    fprintf(stderr, "[modmgr] game=%s profile=%s mods=%d plugins=%d loose_newer=%d saves_iso=%d ini_iso=%d\n",
+            dir.UTF8String, activeProfile.UTF8String, modCount, nameCount, looseNewer ? 1 : 0,
+            savesIso ? 1 : 0, iniIso ? 1 : 0);
 }
 
 @end

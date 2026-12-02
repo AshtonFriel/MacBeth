@@ -47,8 +47,32 @@
 
 // Sorts the given plugins. masterlistPath may be nil/empty/missing: the sort then falls back to
 // TES4 master dependencies plus the official DLC order (fully offline).
+//
+// Phase 3C: userRules carries the per-plugin LOOT overrides edited in the mod manager. Keys are
+// lowercase plugin filenames; each value may hold @"group" (NSString) and @"after" (NSArray of
+// plugin names). They take precedence over the masterlist and are always cycle-checked.
 + (FNVSortResult *)sortPlugins:(NSArray<FNVSortPluginInput *> *)plugins
                        gameDir:(NSString *)gameDir
                 masterlistPath:(NSString *)masterlistPath;
+
++ (FNVSortResult *)sortPlugins:(NSArray<FNVSortPluginInput *> *)plugins
+                       gameDir:(NSString *)gameDir
+                masterlistPath:(NSString *)masterlistPath
+                     userRules:(NSDictionary<NSString *, NSDictionary *> *)userRules;
+
+// ~/Library/Application Support/MacBeth/LOOT/<gameDir>/userlist.json (MACBETH_LOOT_DIR overrides
+// the MacBeth/LOOT root so tests and portable installs can keep user rules elsewhere).
+// Schema: { "version": 1, "rules": { "<lowercase plugin>": { "group": "Overrides",
+//           "after": ["Other.esp"] } } }
++ (NSURL *)userlistURLForGameDir:(NSString *)gameDir;
++ (NSDictionary<NSString *, NSDictionary *> *)loadUserRulesForGameDir:(NSString *)gameDir;
++ (BOOL)saveUserRules:(NSDictionary<NSString *, NSDictionary *> *)rules
+           forGameDir:(NSString *)gameDir
+             outError:(NSError **)outError;
+
+// Group names in load-order rank order, parsed from the masterlist when it exists, otherwise the
+// standard LOOT group list.
++ (NSArray<NSString *> *)knownGroupNamesForGameDir:(NSString *)gameDir
+                                    masterlistPath:(NSString *)masterlistPath;
 
 @end

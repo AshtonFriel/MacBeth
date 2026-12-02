@@ -754,6 +754,165 @@ static void FNVFomodResetSelectionsToDefaults(FNVFomodConfig *config,
     }
 }
 
+#pragma mark - Recording & headless replay of selections (Phase 3B)
+
+// JSON-safe, stable step key. The step name alone is used unless another step in the same config
+// already uses it (case-insensitively), in which case a " #<index>" suffix disambiguates.
+static NSString *FNVFomodStepKey(FNVFomodConfig *config, FNVFomodStep *step, NSUInteger index) {
+    NSString *name = step.name.length ? step.name : [NSString stringWithFormat:@"Step %lu", (unsigned long)index + 1];
+    BOOL duplicate = NO;
+    for (NSUInteger i = 0; i < config.steps.count; i++) {
+        if (i == index) continue;
+        FNVFomodStep *other = config.steps[i];
+        if ([other.name caseInsensitiveCompare:step.name] == NSOrderedSame) {
+            duplicate = YES;
+            break;
+        }
+    }
+    return duplicate ? [NSString stringWithFormat:@"%@ #%lu", name, (unsigned long)index] : name;
+}
+
+// Records the current selection state of every visible step as stepKey -> groupKey -> plugin names.
+static NSDictionary<NSString *, NSDictionary<NSString *, NSArray<NSString *> *> *> *
+FNVFomodCollectSelectedChoices(FNVFomodConfig *config, FNVFomodFileStateResolver fileStateBlock) {
+    NSMutableDictionary<NSString *, NSDictionary<NSString *, NSArray<NSString *> *> *> *out =
+        [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSString *> *flags = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < config.steps.count; i++) {
+        FNVFomodStep *step = config.steps[i];
+        if (!FNVFomodStepIsVisible(step, flags, fileStateBlock)) continue;
+        NSMutableDictionary<NSString *, NSArray<NSString *> *> *groups = [NSMutableDictionary dictionary];
+        for (FNVFomodGroup *group in step.groups) {
+            NSMutableArray<NSString *> *names = [NSMutableArray array];
+            for (FNVFomodPlugin *plugin in group.plugins) {
+                if (group.selected.count > 0 && [group.selected containsObject:plugin]) {
+                    [names addObject:plugin.name];
+                }
+            }
+            NSString *groupKey = group.name.length ? group.name : @"Options";
+            if (groups[groupKey]) groupKey = [groupKey stringByAppendingFormat:@" #%lu",
+                                                                            (unsigned long)groups.count];
+            groups[groupKey] = names;   // empty array: explicit "None" (SelectAtMostOne) or nothing chosen
+        }
+        NSString *stepKey = FNVFomodStepKey(config, step, i);
+        if (out[stepKey]) stepKey = [stepKey stringByAppendingFormat:@" #%lu", (unsigned long)i];
+        out[stepKey] = groups;
+        FNVFomodApplyStepFlags(step, flags);
+    }
+    return out;
+}
+
+// Case-insensitive dictionary lookup that also tolerates non-string keys from hand-edited JSON.
+static id FNVFomodChoiceValueForKey(NSDictionary *dictionary, NSString *key) {
+    if (![dictionary isKindOfClass:NSDictionary.class] || key.length == 0) return nil;
+    for (id candidate in dictionary) {
+        if (![candidate isKindOfClass:NSString.class]) continue;
+        if ([(NSString *)candidate caseInsensitiveCompare:key] == NSOrderedSame) return dictionary[candidate];
+    }
+    return nil;
+}
+
+// Finds the recorded group dictionary for a step: by name, by "<name> #<index>", then by index.
+static NSDictionary *FNVFomodRecordedStepChoices(NSDictionary *selectedChoices,
+                                                 FNVFomodStep *step, NSUInteger index) {
+    if (![selectedChoices isKindOfClass:NSDictionary.class] || selectedChoices.count == 0) return nil;
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    if (step.name.length) {
+        [candidates addObject:step.name];
+        [candidates addObject:[NSString stringWithFormat:@"%@ #%lu", step.name, (unsigned long)index]];
+    }
+    [candidates addObject:[NSString stringWithFormat:@"#%lu", (unsigned long)index]];
+    [candidates addObject:[NSString stringWithFormat:@"%lu", (unsigned long)index]];         // 0-based
+    [candidates addObject:[NSString stringWithFormat:@"%lu", (unsigned long)index + 1]];     // 1-based
+    for (NSString *candidate in candidates) {
+        id value = FNVFomodChoiceValueForKey(selectedChoices, candidate);
+        if ([value isKindOfClass:NSDictionary.class]) return value;
+    }
+    return nil;
+}
+
+// Finds the recorded plugin-name array for a group: by name (case-insensitive), then by index.
+static NSArray<NSString *> *FNVFomodRecordedGroupChoices(NSDictionary *stepChoices,
+                                                         FNVFomodGroup *group, NSUInteger index) {
+    if (![stepChoices isKindOfClass:NSDictionary.class] || stepChoices.count == 0) return nil;
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    if (group.name.length) [candidates addObject:group.name];
+    [candidates addObject:[NSString stringWithFormat:@"%lu", (unsigned long)index]];
+    for (NSString *candidate in candidates) {
+        id value = FNVFomodChoiceValueForKey(stepChoices, candidate);
+        if ([value isKindOfClass:NSArray.class]) {
+            NSMutableArray<NSString *> *names = [NSMutableArray array];
+            for (id item in (NSArray *)value) {
+                if ([item isKindOfClass:NSString.class] && [item length] > 0) [names addObject:item];
+            }
+            return names;
+        }
+    }
+    return nil;
+}
+
+// Applies a recorded plugin-name list to one group. Returns NO when the record cannot satisfy the
+// group's cardinality rule, in which case the caller falls back to the default selection.
+static BOOL FNVFomodApplyRecordedGroupSelection(FNVFomodGroup *group, NSArray<NSString *> *names) {
+    [group.selected removeAllObjects];
+    group.noneSelected = NO;
+    for (NSString *name in names) {
+        for (FNVFomodPlugin *plugin in group.plugins) {
+            if ([plugin.name caseInsensitiveCompare:name] == NSOrderedSame) {
+                [group.selected addObject:plugin];
+                break;
+            }
+        }
+    }
+
+    NSUInteger count = group.selected.count;
+    switch (group.type) {
+        case FNVFomodGroupTypeSelectExactlyOne:
+            if (group.plugins.count > 0 && count != 1) return NO;
+            break;
+        case FNVFomodGroupTypeSelectAtLeastOne:
+            if (group.plugins.count > 0 && count < 1) return NO;
+            break;
+        case FNVFomodGroupTypeSelectAll:
+            if (group.plugins.count > 0 && count != group.plugins.count) return NO;
+            break;
+        case FNVFomodGroupTypeSelectAtMostOne:
+        case FNVFomodGroupTypeSelectAny:
+        default:
+            break;
+    }
+    if (count == 0) group.noneSelected = YES;   // explicit "None"
+    return YES;
+}
+
+// Rebuilds the whole selection state from a recorded dictionary, walking visible steps in order so
+// condition flags keep cascading exactly like they do interactively.
+static void FNVFomodApplyRecordedSelections(FNVFomodConfig *config,
+                                            NSDictionary<NSString *, NSDictionary<NSString *, NSArray<NSString *> *> *> *selectedChoices,
+                                            FNVFomodFileStateResolver fileStateBlock) {
+    for (FNVFomodStep *step in config.steps) {
+        for (FNVFomodGroup *group in step.groups) {
+            [group.selected removeAllObjects];
+            group.noneSelected = NO;
+        }
+    }
+
+    NSMutableDictionary<NSString *, NSString *> *flags = [NSMutableDictionary dictionary];
+    for (NSUInteger i = 0; i < config.steps.count; i++) {
+        FNVFomodStep *step = config.steps[i];
+        if (!FNVFomodStepIsVisible(step, flags, fileStateBlock)) continue;
+        NSDictionary *stepChoices = FNVFomodRecordedStepChoices(selectedChoices, step, i);
+        for (NSUInteger g = 0; g < step.groups.count; g++) {
+            FNVFomodGroup *group = step.groups[g];
+            NSArray<NSString *> *names = FNVFomodRecordedGroupChoices(stepChoices, group, g);
+            if (names == nil || !FNVFomodApplyRecordedGroupSelection(group, names)) {
+                FNVFomodApplyDefaultSelection(group, flags, fileStateBlock);   // missing/invalid record
+            }
+        }
+        FNVFomodApplyStepFlags(step, flags);
+    }
+}
+
 #pragma mark - Plan construction
 
 static FNVFomodCopyOp *FNVFomodMakeCopyOp(FNVFomodFileOp *fileOp) {
@@ -1456,6 +1615,8 @@ static NSString *FNVFomodGroupRuleHint(FNVFomodGroupType type) {
     plan.author = config.author ?: @"";
     plan.version = config.version ?: @"";
     plan.operations = FNVFomodCollectOperations(config, fileStateBlock, resetDefaults);
+    // Phase 3B: record what was actually selected so the profile can replay it headlessly.
+    plan.selectedChoices = FNVFomodCollectSelectedChoices(config, fileStateBlock);
     return plan;
 }
 
@@ -1474,6 +1635,35 @@ static NSString *FNVFomodGroupRuleHint(FNVFomodGroupType type) {
                 fileStateBlock:fileStateBlock
                  resetDefaults:YES
                        modName:packageRoot.lastPathComponent];
+}
+
++ (FNVFomodInstallPlan *)replayPlanForPackageRoot:(NSString *)packageRoot
+                                       configPath:(NSString *)configPath
+                                  selectedChoices:(NSDictionary<NSString *, NSDictionary<NSString *, NSArray<NSString *> *> *> *)selectedChoices
+                                   fileStateBlock:(FNVFomodFileStateResolver)fileStateBlock
+                                         outError:(NSError **)outError {
+    if (outError) *outError = nil;
+    NSError *parseError = nil;
+    FNVFomodConfig *config = FNVFomodParseConfig(packageRoot, configPath, &parseError);
+    if (!config) {
+        if (outError) *outError = parseError;
+        return nil;
+    }
+
+    // Start from the defaults (so groups missing from the record still validate), then overlay the
+    // recorded choices before collecting files. resetDefaults:NO keeps the selection state intact.
+    FNVFomodResetSelectionsToDefaults(config, fileStateBlock);
+    if (selectedChoices.count > 0) {
+        FNVFomodApplyRecordedSelections(config, selectedChoices, fileStateBlock);
+    }
+
+    FNVFomodInstallPlan *plan = [[FNVFomodInstallPlan alloc] init];
+    plan.modName = config.modName.length ? config.modName : (packageRoot.lastPathComponent ?: @"");
+    plan.author = config.author ?: @"";
+    plan.version = config.version ?: @"";
+    plan.operations = FNVFomodCollectOperations(config, fileStateBlock, NO);
+    plan.selectedChoices = FNVFomodCollectSelectedChoices(config, fileStateBlock);
+    return plan;
 }
 
 + (BOOL)applyPlan:(FNVFomodInstallPlan *)plan

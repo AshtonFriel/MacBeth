@@ -14,6 +14,7 @@
 #ifndef FNV_PROBE
 #include "FNVNativeMedia.h"
 #import "FNVModManager.h"
+#import "FNVNexusClient.h"
 #endif
 #include "input.h"
 #include <errno.h>
@@ -638,6 +639,13 @@ static NSString *exeHash(NSURL *url) {
 #ifndef FNV_PROBE
 @property (nonatomic, strong) FNVOptionsController *optionsController;
 @property (nonatomic, strong) NSWindow *optionsWindow;
+// nxm:// links (Phase 3A). openURLs: can arrive before applicationDidFinishLaunching:; those are
+// queued and replayed once the launcher exists.
+@property (nonatomic, strong) NSMutableArray<NSURL *> *pendingNxmURLs;
+@property (nonatomic) BOOL appLaunched;
+// A cold start caused *only* by nxm:// links for another game: hand them off and quit instead of
+// flashing this game's launcher.
+@property (nonatomic) BOOL forwardedForeignNxmOnly;
 @property (nonatomic) unsigned nativeW;
 @property (nonatomic) unsigned nativeH;
 @property (nonatomic) unsigned fullPanelH;
@@ -676,6 +684,21 @@ static NSString *exeHash(NSURL *url) {
                                        keyEquivalent:@"q"];
     quitItem.target = NSApp;
     appMenuItem.submenu = appMenu;
+
+    // A standard Edit menu is what gives NSTextField / NSSecureTextField / NSTextView their
+    // Cmd+Z/X/C/V/A key equivalents: the items carry no target, so AppKit routes them to the
+    // First Responder (the focused field) in every window, launcher and Mod Manager alike.
+    NSMenuItem *editMenuItem = [NSMenuItem new];
+    [bar addItem:editMenuItem];
+    NSMenu *editMenu = [[NSMenu alloc] initWithTitle:@"Edit"];
+    [editMenu addItemWithTitle:@"Undo" action:@selector(undo:) keyEquivalent:@"z"];
+    [editMenu addItemWithTitle:@"Redo" action:@selector(redo:) keyEquivalent:@"Z"];
+    [editMenu addItem:[NSMenuItem separatorItem]];
+    [editMenu addItemWithTitle:@"Cut" action:@selector(cut:) keyEquivalent:@"x"];
+    [editMenu addItemWithTitle:@"Copy" action:@selector(copy:) keyEquivalent:@"c"];
+    [editMenu addItemWithTitle:@"Paste" action:@selector(paste:) keyEquivalent:@"v"];
+    [editMenu addItemWithTitle:@"Select All" action:@selector(selectAll:) keyEquivalent:@"a"];
+    editMenuItem.submenu = editMenu;
 
     NSMenuItem *viewMenuItem = [NSMenuItem new];
     [bar addItem:viewMenuItem];
@@ -1158,8 +1181,137 @@ static NSString *exeHash(NSURL *url) {
     [self pollControllers];
 }
 
+#ifndef FNV_PROBE
+// YES when the link names a game other than the one this .app owns.
+static BOOL FNVNxmTargetsOtherGame(FNVNxmLink *link) {
+    if (link.gameDir.length == 0) return NO;
+    return [link.gameDir caseInsensitiveCompare:GAME_DIR] != NSOrderedSame;
+}
+
+// The nxm:// scheme reaches us through CFBundleURLTypes (see tools/build.py). macOS may deliver
+// the URL before applicationDidFinishLaunching: when the app is cold-started by the link, so
+// early URLs are queued and replayed there.
+//
+// Cross-app handoff: when this .app is the system nxm:// handler but the link belongs to another
+// installed MacBeth game, the link is forwarded to that game's .app instead of being downloaded
+// here. A cold start that only carried foreign links then quits once the handoff is initiated
+// (this game's launcher must never flash open for another game's mod), and a cold start whose
+// foreign links could not be forwarded at all launches straight into the requested game's manager.
+- (void)application:(NSApplication *)application openURLs:(NSArray<NSURL *> *)urls {
+    (void)application;
+    NSMutableArray<NSURL *> *nxmURLs = [NSMutableArray array];
+    for (NSURL *url in urls) {
+        if (![url isKindOfClass:NSURL.class]) continue;
+        if ([url.scheme caseInsensitiveCompare:@"nxm"] != NSOrderedSame) continue;
+        [nxmURLs addObject:url];
+    }
+    if (nxmURLs.count == 0) return;
+
+    if (![FNVNexusClient isNxmHandlingEnabled]) {
+        fprintf(stderr, "[nxm] ignoring link (nxm handling disabled in Nexus Settings)\n");
+        return;
+    }
+
+    // Pretarget a cold start before anything is queued: if the first link belongs to another
+    // game, this launch is not a launcher launch (see the forwardedForeignNxmOnly checks in
+    // applicationDidFinishLaunching:).
+    BOOL coldStart = !self.appLaunched && !self.gameLaunched && self.pendingNxmURLs.count == 0;
+    if (coldStart) {
+        FNVNxmLink *first = [FNVNexusClient parseNxmURLString:nxmURLs.firstObject.absoluteString];
+        if (FNVNxmTargetsOtherGame(first)) self.forwardedForeignNxmOnly = YES;
+    }
+
+    NSMutableArray<NSURL *> *localURLs = [NSMutableArray array];
+    NSMutableArray<NSURL *> *foreignURLs = [NSMutableArray array];
+    for (NSURL *url in nxmURLs) {
+        FNVNxmLink *link = [FNVNexusClient parseNxmURLString:url.absoluteString];
+        if (FNVNxmTargetsOtherGame(link)) [foreignURLs addObject:url];
+        else [localURLs addObject:url];
+    }
+
+    __weak typeof(self) weakSelf = self;
+    for (NSURL *url in foreignURLs) {
+        FNVNxmLink *link = [FNVNexusClient parseNxmURLString:url.absoluteString];
+        NSString *targetGameDir = link.gameDir;
+        BOOL forwarded = [FNVNexusClient forwardNxmURL:url
+                                             toGameDir:targetGameDir
+                                            completion:^(BOOL ok) {
+            typeof(self) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (ok) {
+                // Cold-started solely to hand off a foreign link: quit so this game never shows.
+                if (strongSelf.forwardedForeignNxmOnly && !strongSelf.gameLaunched &&
+                    !strongSelf.optionsWindow) {
+                    fprintf(stderr, "[nxm] handed off to %s, exiting\n",
+                            targetGameDir.UTF8String);
+                    [NSApp terminate:nil];
+                }
+                return;
+            }
+            // The target game's .app is not installed: handle it here so the archive still
+            // lands in MacBeth/Downloads/<targetGameDir>/.
+            fprintf(stderr, "[nxm] %s is not installed, handling the link locally\n",
+                    targetGameDir.UTF8String);
+            strongSelf.forwardedForeignNxmOnly = NO;
+            [strongSelf deliverNxmURL:url];
+        }];
+        if (!forwarded) {
+            fprintf(stderr, "[nxm] %s is not installed, handling the link locally\n",
+                    targetGameDir.UTF8String);
+            self.forwardedForeignNxmOnly = NO;
+            [localURLs addObject:url];
+        }
+    }
+
+    if (localURLs.count == 0) return;
+
+    // Cold start: applicationDidFinishLaunching: replays the queue once the launcher is up.
+    // While the game runs (gameLaunched) no mod manager can be presented, so links wait for the
+    // next launch instead of interrupting the game.
+    if (!self.appLaunched || self.gameLaunched) {
+        if (!self.pendingNxmURLs) self.pendingNxmURLs = [NSMutableArray array];
+        [self.pendingNxmURLs addObjectsFromArray:localURLs];
+        return;
+    }
+    [self presentPendingNxmURLs:localURLs];
+}
+
+// Same queuing rules as openURLs: before the launcher exists the URL is replayed from
+// applicationDidFinishLaunching:, after it it is handled on the next run loop pass.
+- (void)deliverNxmURL:(NSURL *)url {
+    if (![url isKindOfClass:NSURL.class]) return;
+    if (!self.appLaunched || self.gameLaunched) {
+        if (!self.pendingNxmURLs) self.pendingNxmURLs = [NSMutableArray array];
+        [self.pendingNxmURLs addObject:url];
+        return;
+    }
+    [self presentPendingNxmURLs:@[url]];
+}
+
+- (void)presentPendingNxmURLs:(NSArray<NSURL *> *)urls {
+    if (urls.count == 0) return;
+    // Do not hold the main queue locked across the modal mod-manager window: a dispatch block
+    // queued on the main queue would not run until that modal window closes. A 0-delay
+    // performSelector runs on the next run loop pass and is honoured in the modal panel mode.
+    [self performSelector:@selector(runPendingNxmURLs:)
+               withObject:urls
+               afterDelay:0.0
+                  inModes:@[NSRunLoopCommonModes, NSModalPanelRunLoopMode]];
+}
+
+- (void)runPendingNxmURLs:(NSArray<NSURL *> *)urls {
+    for (NSURL *url in urls) {
+        if (![url isKindOfClass:NSURL.class]) continue;
+        [FNVModManager handleNxmURL:url fromWindow:self.optionsWindow fallbackGameDir:GAME_DIR];
+    }
+}
+#endif
+
 - (void)applicationDidFinishLaunching:(NSNotification *)note {
     (void)note;
+#ifndef FNV_PROBE
+    self.appLaunched = YES;
+#endif
     struct rlimit rl;
     if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur < 4096) {
         rl.rlim_cur = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max >= 4096) ? 4096 : rl.rlim_max;
@@ -1254,12 +1406,38 @@ static NSString *exeHash(NSURL *url) {
                                                                   backingW:backingW
                                                                   backingH:backingH
                                                                  refreshHz:hz];
-    if ([self.optionsController shouldShowLauncher]) {
+    // Cold-started only to hand an nxm:// link to another MacBeth game: do not show this game's
+    // launcher or start its engine, the forward completion terminates the app once macOS has
+    // opened the target .app. A link that could not be forwarded (target game not installed)
+    // clears the flag, lands in pendingNxmURLs and re-enters this branch as a *local* link: it
+    // then downloads into MacBeth/Downloads/<targetGameDir>/ without flashing this launcher.
+    if (self.forwardedForeignNxmOnly) {
+        if (self.pendingNxmURLs.count > 0) {
+            NSArray<NSURL *> *pending = [self.pendingNxmURLs copy];
+            [self.pendingNxmURLs removeAllObjects];
+            [self presentPendingNxmURLs:pending];
+        } else {
+            fprintf(stderr, "[nxm] link belongs to another MacBeth game, waiting for handoff\n");
+        }
+        return;
+    }
+
+    // An nxm:// link opened us, so the launcher must be shown even when it would be skipped.
+    BOOL hasPendingNxm = self.pendingNxmURLs.count > 0;
+    if (hasPendingNxm || [self.optionsController shouldShowLauncher]) {
         __weak typeof(self) weakSelf = self;
         self.optionsWindow = [self.optionsController presentWindowWithDelegate:self
                                                                         onPlay:^(FNVLaunchSettings settings) {
             [weakSelf launchWithSettings:settings];
         }];
+        if (hasPendingNxm) {
+            NSArray<NSURL *> *pending = [self.pendingNxmURLs copy];
+            [self.pendingNxmURLs removeAllObjects];
+            // Replay after the launcher is on screen and its modal loop is spinning.
+            // presentPendingNxmURLs: schedules the work for the next run loop pass instead of
+            // blocking the main queue behind the modal window.
+            [self presentPendingNxmURLs:pending];
+        }
         return;
     }
     [self launchWithSettings:[self.optionsController currentLaunchSettings]];

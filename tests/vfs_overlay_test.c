@@ -416,6 +416,156 @@ static void test_loose_newer(void) {
     host_vfs_clear();
 }
 
+// ---- g) MO2-style file hiding ("<name>.mohidden") -------------------------------------------
+static void test_mohidden(void) {
+    char mod1[1024], mod2[1024];
+    snprintf(mod1, sizeof mod1, "%s/mods/mod1", root);
+    snprintf(mod2, sizeof mod2, "%s/mods/mod2", root);
+    // mod2 ships the highest-priority copy of Textures/Skin.dds; hide it by renaming on disk.
+    char live[1400], hidden[1400];
+    snprintf(live, sizeof live, "%s/Textures/Skin.dds", mod2);
+    snprintf(hidden, sizeof hidden, "%s/Textures/Skin.dds.mohidden", mod2);
+    int renamed = rename(live, hidden) == 0;
+    check("fixture: mod2 texture renamed to .mohidden", renamed);
+
+    host_vfs_clear();
+    host_vfs_add_mod_dir(mod1);
+    host_vfs_add_mod_dir(mod2);   // highest priority, but its copy is hidden
+
+    char p[1024], text[64];
+    char mod1_slash[1100];
+    snprintf(mod1_slash, sizeof mod1_slash, "%s/", mod1);
+    host_path("Data\\Textures\\Skin.dds", p, sizeof p);
+    check(".mohidden file falls through to the next layer", starts_with(p, mod1_slash));
+    check(".mohidden fallthrough reads mod1 content",
+          read_via_shim("Data\\Textures\\Skin.dds", text, sizeof text) && !strcmp(text, "mod1"));
+
+    Ent ents[64];
+    int n = list_dir("Data\\Textures\\*", ents, 64);
+    check("FindFirstFileA omits .mohidden entries", n >= 0 && find_ent(ents, n, "Skin.dds.mohidden") < 0);
+    check("FindFirstFileA still lists the lower layer's Skin.dds",
+          n > 0 && find_ent(ents, n, "Skin.dds") >= 0);
+
+    // An explicit pattern for the hidden suffix keeps them reachable for tooling.
+    n = list_dir("Data\\Textures\\*.mohidden", ents, 64);
+    check("an explicit *.mohidden pattern lists hidden entries",
+          n == 1 && !strcasecmp(ents[0].name, "Skin.dds.mohidden"));
+
+    // Single-directory (no overlay) listings hide them too.
+    host_vfs_clear();
+    char stray[1400], stray_hidden[1400];
+    snprintf(stray, sizeof stray, "%s/UserDocuments/My Games/FalloutNV/Saves/old.fos", root);
+    snprintf(stray_hidden, sizeof stray_hidden,
+             "%s/UserDocuments/My Games/FalloutNV/Saves/old.fos.mohidden", root);
+    put_file("UserDocuments/My Games/FalloutNV/Saves/old.fos", "save", 2010);
+    check("fixture: save renamed to .mohidden", rename(stray, stray_hidden) == 0);
+    n = list_dir("UserDocuments\\My Games\\FalloutNV\\Saves\\*", ents, 64);
+    // The streamed listing keeps the historical "." / ".." entries; the hidden file must be gone.
+    check("single-directory listings omit .mohidden entries",
+          n >= 1 && find_ent(ents, n, "old.fos.mohidden") < 0 && find_ent(ents, n, "save1.fos") >= 0);
+    unlink(stray_hidden);
+
+    rename(hidden, live);   // restore the fixture for the following tests
+    host_vfs_clear();
+}
+
+// ---- h) optional per-profile saves & INI isolation --------------------------------------------
+static void test_profile_isolation(void) {
+    char p[1024], text[256];
+    char savesRoot[1024], iniRoot[1024];
+    snprintf(savesRoot, sizeof savesRoot, "%s/profile-saves", root);
+    snprintf(iniRoot, sizeof iniRoot, "%s/profile-ini", root);
+
+    // The manager always points FNV_USER_DIR at the game's user tree; pin it to the fixture here so
+    // the redirect logic (which keys off paths below My Games/) is what is under test.
+    char userDir[1200];
+    snprintf(userDir, sizeof userDir, "%s/UserDocuments", root);
+    setenv("FNV_USER_DIR", userDir, 1);
+    host_vfs_clear();
+    unsetenv("FNV_SAVES_DIR");
+    unsetenv("FNV_PROFILE_INI_DIR");
+    host_path("UserDocuments\\My Games\\Fallout3\\Saves\\Quick.fos", p, sizeof p);
+    check("without FNV_SAVES_DIR saves stay in UserDocuments",
+          ends_with_ci(p, "UserDocuments/My Games/Fallout3/Saves/Quick.fos"));
+
+    setenv("FNV_SAVES_DIR", savesRoot, 1);
+    host_path("UserDocuments\\My Games\\Fallout3\\Saves\\Quick.fos", p, sizeof p);
+    char want[1400];
+    snprintf(want, sizeof want, "%s/Quick.fos", savesRoot);
+    check("FNV_SAVES_DIR redirects a save file", !strcmp(p, want));
+    host_path("UserDocuments\\My Games\\Fallout3\\Saves", p, sizeof p);
+    check("FNV_SAVES_DIR redirects the Saves directory itself", !strcmp(p, savesRoot));
+    host_path("userdocuments/my games/fallout3/saves/sub/Deep.fos", p, sizeof p);
+    snprintf(want, sizeof want, "%s/sub/Deep.fos", savesRoot);
+    check("FNV_SAVES_DIR keeps the relative tail (case-insensitive match)", !strcmp(p, want));
+
+    // Writes land inside the profile's Saves directory, leaving the shared user dir untouched.
+    mkdir_p("profile-saves");
+    uint32_t h = call("CreateFileA", (uint32_t[]){str("UserDocuments\\My Games\\Fallout3\\Saves\\New.fos"),
+                                                  0x40000000u, 0, 0, 2, 0, 0}, 7);
+    check("CreateFileA writes through FNV_SAVES_DIR", h != 0xffffffffu);
+    if (h != 0xffffffffu) {
+        const char *payload = "profile save";
+        call("WriteFile", (uint32_t[]){h, str(payload), (uint32_t)strlen(payload), OUT_COUNT, 0}, 5);
+        handle_close(h);
+    }
+    check("the save landed in FNV_SAVES_DIR",
+          host_text("profile-saves/New.fos", text, sizeof text) && !strcmp(text, "profile save"));
+    check("the shared UserDocuments tree stays untouched",
+          !host_exists("UserDocuments/My Games/Fallout3/Saves/New.fos"));
+    check("reads see the profile save",
+          read_via_shim("UserDocuments\\My Games\\Fallout3\\Saves\\New.fos", text, sizeof text) &&
+          !strcmp(text, "profile save"));
+    check("GetFileAttributesA honours FNV_SAVES_DIR",
+          call("GetFileAttributesA", (uint32_t[]){str("UserDocuments\\My Games\\Fallout3\\Saves\\New.fos")},
+               1) != 0xffffffffu);
+    Ent ents[32];
+    int n = list_dir("UserDocuments\\My Games\\Fallout3\\Saves\\*", ents, 32);
+    check("FindFirstFileA lists the profile's saves", n >= 1 && find_ent(ents, n, "New.fos") >= 0);
+
+    unsetenv("FNV_SAVES_DIR");
+    host_path("UserDocuments\\My Games\\Fallout3\\Saves\\Quick.fos", p, sizeof p);
+    check("unsetting FNV_SAVES_DIR restores the normal path",
+          ends_with_ci(p, "UserDocuments/My Games/Fallout3/Saves/Quick.fos"));
+
+    // INI isolation is independent of the saves redirect.
+    setenv("FNV_PROFILE_INI_DIR", iniRoot, 1);
+    host_path("UserDocuments\\My Games\\Fallout3\\Fallout.ini", p, sizeof p);
+    snprintf(want, sizeof want, "%s/Fallout.ini", iniRoot);
+    check("FNV_PROFILE_INI_DIR redirects the main INI", !strcmp(p, want));
+    host_path("UserDocuments\\My Games\\Fallout3\\FALLOUT.INI", p, sizeof p);
+    snprintf(want, sizeof want, "%s/FALLOUT.INI", iniRoot);
+    check("the INI redirect keeps the original spelling", !strcmp(p, want));
+    host_path("UserDocuments\\My Games\\Fallout3\\notes.txt", p, sizeof p);
+    check("non-INI files under My Games keep the normal path",
+          ends_with_ci(p, "UserDocuments/My Games/Fallout3/notes.txt"));
+    host_path("UserDocuments\\My Games\\Fallout3\\Saves\\Quick.fos", p, sizeof p);
+    check("the INI redirect never touches saves",
+          ends_with_ci(p, "UserDocuments/My Games/Fallout3/Saves/Quick.fos"));
+
+    mkdir_p("profile-ini");
+    uint32_t r = call("WritePrivateProfileStringA",
+                      (uint32_t[]){str("General"), str("SStartingCell"), str("Goodsprings"),
+                                   str("UserDocuments\\My Games\\Fallout3\\Fallout.ini")}, 4);
+    check("WritePrivateProfileStringA writes into FNV_PROFILE_INI_DIR",
+          r == 1 && host_exists("profile-ini/Fallout.ini"));
+    check("the shared INI stays untouched",
+          host_text("UserDocuments/My Games/FalloutNV/Fallout.ini", text, sizeof text) &&
+          !strstr(text, "Goodsprings"));
+    call("GetPrivateProfileStringA",
+         (uint32_t[]){str("General"), str("SStartingCell"), str("none"), OUT_TEXT, 128,
+                      str("UserDocuments\\My Games\\Fallout3\\Fallout.ini")}, 6);
+    check("GetPrivateProfileStringA reads from FNV_PROFILE_INI_DIR",
+          !strcmp((char *)MEM + OUT_TEXT, "Goodsprings"));
+
+    unsetenv("FNV_PROFILE_INI_DIR");
+    host_path("UserDocuments\\My Games\\Fallout3\\Fallout.ini", p, sizeof p);
+    check("unsetting FNV_PROFILE_INI_DIR restores the normal path",
+          ends_with_ci(p, "UserDocuments/My Games/Fallout3/Fallout.ini"));
+    unsetenv("FNV_USER_DIR");
+    host_vfs_clear();
+}
+
 int main(int argc, char **argv) {
     if (argc != 2) return 2;
     root = argv[1];
@@ -424,6 +574,8 @@ int main(int argc, char **argv) {
     unsetenv("FNV_USER_DIR");
     unsetenv("SKYRIM_ROOT");
     unsetenv("SKYRIM_USER_DIR");
+    unsetenv("FNV_SAVES_DIR");
+    unsetenv("FNV_PROFILE_INI_DIR");
     MEM = calloc(1, 1 << 21);
     if (!MEM) return 2;
 
@@ -459,6 +611,8 @@ int main(int argc, char **argv) {
     test_plugin_times();
     test_write_redirect();
     test_loose_newer();
+    test_mohidden();
+    test_profile_isolation();
 
     host_vfs_clear();
     free(MEM);

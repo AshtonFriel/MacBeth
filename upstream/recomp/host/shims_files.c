@@ -91,6 +91,14 @@ static int ends_with_ci(const char *s, const char *suffix) {
     size_t l = strlen(s), m = strlen(suffix);
     return l >= m && !strcasecmp(s + l - m, suffix);
 }
+// MO2-style file hiding: a file renamed to "<name>.mohidden" is invisible to the game. Directory
+// enumerations skip those names (unless the search pattern asks for them explicitly), and a lookup
+// for "<name>" naturally misses the renamed file and falls through to the next layer.
+static int is_mohidden_name(const char *name) {
+    if (!name) return 0;
+    size_t l = strlen(name);
+    return l >= 9 && !strcasecmp(name + l - 9, ".mohidden");
+}
 static const char *path_basename(const char *p) {
     const char *base = p ? p : "";
     for (const char *q = base; *q; q++) if (*q == '/' || *q == '\\') base = q + 1;
@@ -177,6 +185,41 @@ void host_vfs_set_loose_newer(int enabled) {
     pthread_rwlock_unlock(&g_vfs_lock);
 }
 
+// Optional per-profile saves & INI isolation. Everything under UserDocuments/ routes through
+// normalize_win_path() — reads, writes, CreateFile, GetFileAttributes, FindFirstFile and the
+// profile INI calls — so redirecting the base path here covers all of them at once:
+//
+//   FNV_SAVES_DIR        My Games/<game>/Saves[/<rest>]   -> $FNV_SAVES_DIR[/<rest>]
+//   FNV_PROFILE_INI_DIR  My Games/<game>/<leaf>.ini        -> $FNV_PROFILE_INI_DIR/<leaf>
+//
+// Both are unset by default, so the resolver keeps its historical behaviour unless the manager
+// asks for profile-specific saves/INIs.
+static int user_profile_redirect(const char *rel, char *out, size_t n) {
+    if (!out || !n) return 0;
+    const char *r = rel ? rel : "";
+    if (strncasecmp(r, "My Games", 8) || (r[8] && r[8] != '/')) return 0;
+    r += 8;
+    if (*r == '/') r++;
+    const char *game_end = strchr(r, '/');          // "<game>" must be a real segment
+    if (!game_end || game_end == r) return 0;
+    const char *leaf = game_end + 1;
+
+    const char *saves = getenv("FNV_SAVES_DIR");
+    if (saves && saves[0] && !strncasecmp(leaf, "Saves", 5) && (!leaf[5] || leaf[5] == '/')) {
+        const char *rest = leaf[5] == '/' ? leaf + 6 : leaf + 5;
+        if (*rest) snprintf(out, n, "%s/%s", saves, rest);
+        else snprintf(out, n, "%s", saves);
+        return 1;
+    }
+
+    const char *ini = getenv("FNV_PROFILE_INI_DIR");
+    if (ini && ini[0] && leaf[0] && !strchr(leaf, '/') && ends_with_ci(leaf, ".ini")) {
+        snprintf(out, n, "%s/%s", ini, leaf);
+        return 1;
+    }
+    return 0;
+}
+
 // Map a Win32 path onto the host exactly as before, and also report the game-relative part (after
 // the install root / UserDocuments prefix) so the overlay can recognise paths under Data/.
 static void normalize_win_path(const char *win, char *rel_out, size_t rel_n, int *is_user_dir,
@@ -220,6 +263,8 @@ static void normalize_win_path(const char *win, char *rel_out, size_t rel_n, int
     rel[k] = 0;
     if (rel_n) snprintf(rel_out, rel_n, "%s", rel);
     if (is_user_dir) *is_user_dir = user;
+    // Optional per-profile isolation of the user directory (see user_profile_redirect).
+    if (user && user_profile_redirect(rel, base_out, base_n)) return;
     // Exactly the historical spelling: the install root always keeps its trailing slash, while a
     // user directory only does when something follows it.
     if (prefix) {
@@ -629,6 +674,7 @@ static int find_fill_common(FindObj *f, uint32_t out, int wide) {
     struct dirent *e;
     while ((e = readdir(f->d))) {
         if (e->d_name[0] == '.' && e->d_name[1] == '_') continue;     // exFAT AppleDouble junk
+        if (is_mohidden_name(e->d_name) && !ends_with_ci(f->pat, ".mohidden")) continue;
         if (fnmatch(f->pat, e->d_name, FNM_CASEFOLD)) continue;
         char full[1400]; snprintf(full, sizeof full, "%s/%s", f->dir, e->d_name);
         struct stat st; if (stat(full, &st)) continue;
@@ -661,6 +707,8 @@ static void find_collect_layer(FindEntry *entries, int *count, int cap, const ch
     while ((e = readdir(d))) {
         if (*count >= cap) break;
         if (e->d_name[0] == '.' && e->d_name[1] == '_') continue;     // exFAT AppleDouble junk
+        // Hiding a file (MO2's "<name>.mohidden") must not shadow a lower layer's copy of it.
+        if (is_mohidden_name(e->d_name) && !ends_with_ci(pat, ".mohidden")) continue;
         if (fnmatch(pat, e->d_name, FNM_CASEFOLD)) continue;
         if (find_entry_seen(entries, *count, e->d_name)) continue;     // a higher-priority layer already won
         char full[1400]; snprintf(full, sizeof full, "%s/%s", dir, e->d_name);

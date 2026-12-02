@@ -500,7 +500,7 @@ def main():
         sources += [H / (s + '.c') for s in ['d3d9', 'd3d9_mtld3d', 'dinput', 'com', 'gheap', 'input', 'sm2msl']]
     else:
         sources += [M / profile['options_src'], M / 'FNVModManager.m', M / 'FNVFomodInstaller.m',
-                    M / 'FNVPluginSorter.m',
+                    M / 'FNVPluginSorter.m', M / 'FNVNexusClient.m', M / 'FNVModlistIO.m',
                     M / 'FNVAudioMixer.c', M / 'FNVNativeMedia.m', M / 'FNVNativeVideo.m']
         if args.game == 'skyrim':
             sources.append(M / 'FNVXAudioMixer.c')
@@ -693,6 +693,11 @@ def main():
         )
         if not probe:
             info['FNVExecutableSHA256'] = digest(args.exe)
+            # Phase 3A: register as the handler for Nexus "Mod Manager Download" links.
+            info['CFBundleURLTypes'] = [{
+                'CFBundleURLName': 'Nexus Mod Manager Link',
+                'CFBundleURLSchemes': ['nxm'],
+            }]
         info['FNVGuestCallTraceEnabled'] = bool(not probe and not args.no_call_trace)
         info['FNVOptimizationLevel'] = 'O1'
         icon_source = M / 'Assets' / profile['icon']

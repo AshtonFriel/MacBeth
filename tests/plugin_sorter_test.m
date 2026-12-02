@@ -738,6 +738,211 @@ static void FNVTestUninstalledAnchor(void) {
              @"the uninstalled plugin itself still gets no metadata");
 }
 
+#pragma mark - Test 17: LOOT user rules (userlist.json)
+
+static void FNVTestUserRuleAfter(void) {
+    // Masterlist wants Master.esp first, but the user says Master.esp loads after Slave.esp.
+    NSString *yaml =
+        @"groups:\n"
+        @"  - name: default\n"
+        @"  - name: Overrides\n"
+        @"    after:\n"
+        @"      - default\n"
+        @"plugins:\n"
+        @"  - name: 'FalloutNV.esm'\n"
+        @"    group: default\n"
+        @"  - name: 'Slave.esp'\n"
+        @"    group: default\n"
+        @"  - name: 'Master.esp'\n"
+        @"    group: default\n";
+    NSString *path = FNVWriteMasterlist(@"user-after.yaml", yaml);
+    NSArray<FNVSortPluginInput *> *inputs = @[
+        FNVInput(@"FalloutNV.esm", YES, YES, @[]),
+        FNVInput(@"Master.esp", NO, NO, @[]),
+        FNVInput(@"Slave.esp", NO, NO, @[]),
+    ];
+    FNVSortResult *base = [FNVPluginSorter sortPlugins:inputs gameDir:@"FalloutNV" masterlistPath:path];
+    FNVCheck(FNVIndexOf(base.sortedNames, @"Master.esp") < FNVIndexOf(base.sortedNames, @"Slave.esp"),
+             @"without user rules the incoming order is preserved");
+
+    NSDictionary *rules = @{@"master.esp": @{@"after": @[@"Slave.esp"]}};
+    FNVSortResult *sorted = [FNVPluginSorter sortPlugins:inputs
+                                                  gameDir:@"FalloutNV"
+                                           masterlistPath:path
+                                                userRules:rules];
+    FNVCheck(FNVIndexOf(sorted.sortedNames, @"Slave.esp") < FNVIndexOf(sorted.sortedNames, @"Master.esp"),
+             @"a user \"after\" rule overrides the natural order");
+    FNVCheck(sorted.warnings.count == 0, @"the user rule applies without a cycle warning");
+    FNVCheck([sorted.sortedNames.firstObject isEqualToString:@"FalloutNV.esm"],
+             @"the pinned base master stays first with user rules");
+
+    // Sorting the result again is a fixed point.
+    NSMutableArray<FNVSortPluginInput *> *again = [NSMutableArray array];
+    for (NSString *name in sorted.sortedNames) {
+        [again addObject:FNVInput(name, [name isEqualToString:@"FalloutNV.esm"],
+                                  [name isEqualToString:@"FalloutNV.esm"], @[])];
+    }
+    FNVSortResult *twice = [FNVPluginSorter sortPlugins:again
+                                                gameDir:@"FalloutNV"
+                                         masterlistPath:path
+                                              userRules:rules];
+    FNVCheck([FNVJoined(twice.sortedNames) isEqualToString:FNVJoined(sorted.sortedNames)],
+             @"user rules sort idempotently");
+}
+
+static void FNVTestUserRuleGroup(void) {
+    NSString *yaml =
+        @"groups:\n"
+        @"  - name: default\n"
+        @"  - name: Overrides\n"
+        @"    after:\n"
+        @"      - default\n"
+        @"plugins:\n"
+        @"  - name: 'FalloutNV.esm'\n"
+        @"    group: default\n"
+        @"  - name: 'First.esp'\n"
+        @"    group: default\n"
+        @"  - name: 'Second.esp'\n"
+        @"    group: default\n";
+    NSString *path = FNVWriteMasterlist(@"user-group.yaml", yaml);
+    NSArray<FNVSortPluginInput *> *inputs = @[
+        FNVInput(@"FalloutNV.esm", YES, YES, @[]),
+        FNVInput(@"First.esp", NO, NO, @[]),
+        FNVInput(@"Second.esp", NO, NO, @[]),
+    ];
+
+    // Move First.esp into Overrides (a later group) with a user rule.
+    NSDictionary *rules = @{@"first.esp": @{@"group": @"Overrides"}};
+    FNVSortResult *sorted = [FNVPluginSorter sortPlugins:inputs
+                                                  gameDir:@"FalloutNV"
+                                           masterlistPath:path
+                                                userRules:rules];
+    FNVCheck(FNVIndexOf(sorted.sortedNames, @"Second.esp") < FNVIndexOf(sorted.sortedNames, @"First.esp"),
+             @"a user group override reorders against the masterlist group");
+
+    // The masterlist says Overrides; the user says default -> the user wins.
+    NSString *yaml2 =
+        @"groups:\n"
+        @"  - name: default\n"
+        @"  - name: Overrides\n"
+        @"    after:\n"
+        @"      - default\n"
+        @"plugins:\n"
+        @"  - name: 'FalloutNV.esm'\n"
+        @"    group: default\n"
+        @"  - name: 'Pinned.esp'\n"
+        @"    group: Overrides\n"
+        @"  - name: 'Plain.esp'\n"
+        @"    group: default\n";
+    NSString *path2 = FNVWriteMasterlist(@"user-group2.yaml", yaml2);
+    NSArray<FNVSortPluginInput *> *inputs2 = @[
+        FNVInput(@"FalloutNV.esm", YES, YES, @[]),
+        FNVInput(@"Pinned.esp", NO, NO, @[]),
+        FNVInput(@"Plain.esp", NO, NO, @[]),
+    ];
+    FNVSortResult *masterlistWins = [FNVPluginSorter sortPlugins:inputs2
+                                                         gameDir:@"FalloutNV"
+                                                  masterlistPath:path2];
+    FNVCheck(FNVIndexOf(masterlistWins.sortedNames, @"Plain.esp") <
+             FNVIndexOf(masterlistWins.sortedNames, @"Pinned.esp"),
+             @"masterlist group puts Pinned.esp after Plain.esp");
+    FNVSortResult *userWins = [FNVPluginSorter sortPlugins:inputs2
+                                                   gameDir:@"FalloutNV"
+                                            masterlistPath:path2
+                                                 userRules:@{@"pinned.esp": @{@"group": @"default"}}];
+    FNVCheck(FNVIndexOf(userWins.sortedNames, @"Pinned.esp") <
+             FNVIndexOf(userWins.sortedNames, @"Plain.esp"),
+             @"a user group override beats the masterlist group assignment");
+}
+
+static void FNVTestUserRuleCycle(void) {
+    // B.esp is a hard master dependency of A.esp, so A.esp can never load before B.esp.
+    NSArray<FNVSortPluginInput *> *inputs = @[
+        FNVInput(@"FalloutNV.esm", YES, YES, @[]),
+        FNVInput(@"B.esp", NO, NO, @[]),
+        FNVInput(@"A.esp", NO, NO, @[@"B.esp"]),
+    ];
+    NSDictionary *rules = @{@"b.esp": @{@"after": @[@"A.esp"]}};
+    FNVSortResult *sorted = [FNVPluginSorter sortPlugins:inputs
+                                                  gameDir:@"FalloutNV"
+                                           masterlistPath:nil
+                                                userRules:rules];
+    FNVCheck(FNVIndexOf(sorted.sortedNames, @"B.esp") < FNVIndexOf(sorted.sortedNames, @"A.esp"),
+             @"a user rule conflicting with a MAST edge is skipped");
+    FNVCheck(FNVHasWarning(sorted.warnings, @"B.esp loads after A.esp"),
+             @"the skipped user rule reports a cycle warning");
+    FNVCheck(sorted.sortedNames.count == 3, @"no plugin is dropped when a user rule cycles");
+}
+
+static void FNVTestUserRuleStore(void) {
+    NSString *lootRoot = [gWorkRoot stringByAppendingPathComponent:@"loot-store"];
+    setenv("MACBETH_LOOT_DIR", lootRoot.fileSystemRepresentation, 1);
+
+    NSURL *url = [FNVPluginSorter userlistURLForGameDir:@"FalloutNV"];
+    FNVCheck([url.path hasSuffix:@"/loot-store/FalloutNV/userlist.json"],
+             @"userlist.json honours MACBETH_LOOT_DIR and the game directory");
+    FNVCheck([FNVPluginSorter loadUserRulesForGameDir:@"FalloutNV"].count == 0,
+             @"a missing userlist.json loads as an empty rule set");
+
+    NSDictionary *rules = @{
+        @"SomeMod.esp": @{@"group": @"Overrides", @"after": @[@"Other.esp", @"Third.esp"]},
+        @"broken.esp": @{@"after": @[]},
+    };
+    NSError *error = nil;
+    FNVCheck([FNVPluginSorter saveUserRules:rules forGameDir:@"FalloutNV" outError:&error],
+             @"saveUserRules writes userlist.json");
+    FNVCheck(error == nil, @"saveUserRules reports no error");
+
+    FNVCheck([NSFileManager.defaultManager fileExistsAtPath:url.path],
+             @"userlist.json exists on disk");
+    NSData *data = [NSData dataWithContentsOfFile:url.path];
+    NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    FNVCheck([json[@"version"] isEqual:@1], @"userlist.json records version 1");
+
+    NSDictionary<NSString *, NSDictionary *> *loaded = [FNVPluginSorter loadUserRulesForGameDir:@"FalloutNV"];
+    FNVCheck([loaded[@"somemod.esp"][@"group"] isEqualToString:@"Overrides"],
+             @"user rules round-trip with lowercase keys");
+    FNVCheck([loaded[@"somemod.esp"][@"after"] isEqual:@[@"Other.esp", @"Third.esp"]],
+             @"user rules round-trip their after list");
+    FNVCheck(loaded[@"broken.esp"] == nil, @"empty rules are dropped when saving");
+
+    FNVCheck([FNVPluginSorter saveUserRules:@{} forGameDir:@"FalloutNV" outError:NULL],
+             @"clearing the user rules succeeds");
+    FNVCheck([FNVPluginSorter loadUserRulesForGameDir:@"FalloutNV"].count == 0,
+             @"cleared user rules load as empty");
+
+    unsetenv("MACBETH_LOOT_DIR");
+}
+
+static void FNVTestKnownGroups(void) {
+    NSArray<NSString *> *fallback = [FNVPluginSorter knownGroupNamesForGameDir:@"FalloutNV"
+                                                                masterlistPath:nil];
+    FNVCheck([FNVJoined(fallback) isEqualToString:
+                 @"Very Early Loaders, DLC, Fixes & Resources, Early Loaders, default, Overrides, Dynamic Patches"],
+             @"without a masterlist the standard LOOT group list is returned");
+
+    NSString *yaml =
+        @"groups:\n"
+        @"  - name: Early\n"
+        @"  - name: default\n"
+        @"    after:\n"
+        @"      - Early\n"
+        @"  - name: Overrides\n"
+        @"    after:\n"
+        @"      - default\n"
+        @"  - name: Dynamic Patches\n"
+        @"    after:\n"
+        @"      - Overrides\n"
+        @"plugins:\n"
+        @"  - name: 'FalloutNV.esm'\n"
+        @"    group: default\n";
+    NSString *path = FNVWriteMasterlist(@"known-groups.yaml", yaml);
+    NSArray<NSString *> *names = [FNVPluginSorter knownGroupNamesForGameDir:@"FalloutNV"
+                                                             masterlistPath:path];
+    FNVCheck([FNVJoined(names) isEqualToString:@"Early, default, Overrides, Dynamic Patches"],
+             @"group names are parsed from the masterlist in declaration order");
+}
+
 #pragma mark - main
 
 #pragma mark - main
@@ -770,6 +975,11 @@ int main(int argc, const char *argv[]) {
         FNVTestNonPluginRequirements();
         FNVTestBlockScalars();
         FNVTestUninstalledAnchor();
+        FNVTestUserRuleAfter();
+        FNVTestUserRuleGroup();
+        FNVTestUserRuleCycle();
+        FNVTestUserRuleStore();
+        FNVTestKnownGroups();
 
         [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
 

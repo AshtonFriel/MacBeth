@@ -17,6 +17,7 @@
 
 static NSString *const kFNVSortErrorDomain = @"MacBeth.FNVPluginSorter";
 static NSString *const kFNVSortCacheLeaf = @"masterlist.yaml";
+static NSString *const kFNVSortUserlistLeaf = @"userlist.json";
 
 #pragma mark - Small helpers
 
@@ -32,6 +33,18 @@ static NSString *FNVSortGameKey(NSString *gameDir) {
     if ([dir caseInsensitiveCompare:@"Skyrim"] == NSOrderedSame) return @"Skyrim";
     if ([dir caseInsensitiveCompare:@"Fallout3"] == NSOrderedSame) return @"Fallout3";
     return @"FalloutNV";
+}
+
+// The standard LOOT groups, in load-order rank order: the fallback group list when no masterlist
+// is cached yet (see +knownGroupNamesForGameDir:masterlistPath:).
+static NSArray<NSString *> *FNVSortStandardGroups(void) {
+    static NSArray<NSString *> *groups;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        groups = @[@"Very Early Loaders", @"DLC", @"Fixes & Resources", @"Early Loaders",
+                   @"default", @"Overrides", @"Dynamic Patches"];
+    });
+    return groups;
 }
 
 static NSArray<NSString *> *FNVSortOfficialOrder(NSString *gameKey) {
@@ -1125,6 +1138,145 @@ static FNVSortHeapEntry FNVSortHeapPop(FNVSortHeapEntry *heap, NSUInteger *count
 
 @implementation FNVPluginSorter
 
+#pragma mark - User rules (userlist.json)
+
+// MacBeth/LOOT root. MACBETH_LOOT_DIR replaces the Application Support prefix so headless tests
+// (and portable installs) keep their user rules out of the real container.
+static NSString *FNVSortLootRootDirectory(void) {
+    const char *override = getenv("MACBETH_LOOT_DIR");
+    if (override && override[0]) return @(override);
+    NSURL *appSupport = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
+                                                             inDomains:NSUserDomainMask].firstObject;
+    NSString *base = appSupport.path ?: [@"~/Library/Application Support" stringByExpandingTildeInPath];
+    return [base stringByAppendingPathComponent:@"MacBeth/LOOT"];
+}
+
+// Normalises a rules dictionary from disk/UI: lowercase plugin keys, only "group" (non-empty
+// string) and "after" (array of strings) survive, and entries that end up empty are dropped.
+static NSDictionary<NSString *, NSDictionary *> *
+FNVSortSanitizeUserRules(NSDictionary<NSString *, NSDictionary *> *rules) {
+    if (![rules isKindOfClass:NSDictionary.class] || rules.count == 0) return @{};
+    NSMutableDictionary<NSString *, NSDictionary *> *out = [NSMutableDictionary dictionary];
+    for (id key in rules) {
+        if (![key isKindOfClass:NSString.class] || [key length] == 0) continue;
+        id value = rules[key];
+        if (![value isKindOfClass:NSDictionary.class]) continue;
+        NSMutableDictionary *entry = [NSMutableDictionary dictionary];
+        id group = ((NSDictionary *)value)[@"group"];
+        if ([group isKindOfClass:NSString.class] && FNVSortTrim(group).length) {
+            entry[@"group"] = FNVSortTrim(group);
+        }
+        id after = ((NSDictionary *)value)[@"after"];
+        if ([after isKindOfClass:NSArray.class]) {
+            NSMutableArray<NSString *> *names = [NSMutableArray array];
+            for (id item in (NSArray *)after) {
+                if (![item isKindOfClass:NSString.class]) continue;
+                NSString *name = FNVSortTrim(item).lastPathComponent;
+                if (name.length == 0) continue;
+                BOOL duplicate = NO;
+                for (NSString *existing in names) {
+                    if ([existing caseInsensitiveCompare:name] == NSOrderedSame) { duplicate = YES; break; }
+                }
+                if (!duplicate) [names addObject:name];
+            }
+            if (names.count) entry[@"after"] = names;
+        }
+        NSString *lower = [(NSString *)key lowercaseString];
+        if (entry.count) out[lower] = entry;
+    }
+    return out;
+}
+
++ (NSURL *)userlistURLForGameDir:(NSString *)gameDir {
+    NSString *key = FNVSortGameKey(gameDir);
+    NSString *path = [FNVSortLootRootDirectory() stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@"%@/%@", key, kFNVSortUserlistLeaf]];
+    return [NSURL fileURLWithPath:path];
+}
+
++ (NSDictionary<NSString *, NSDictionary *> *)loadUserRulesForGameDir:(NSString *)gameDir {
+    NSURL *url = [self userlistURLForGameDir:gameDir];
+    NSData *data = url.path.length ? [NSData dataWithContentsOfFile:url.path] : nil;
+    if (data.length == 0) return @{};
+    id json = [NSJSONSerialization JSONObjectWithData:data options:0 error:NULL];
+    if (![json isKindOfClass:NSDictionary.class]) return @{};
+    id rules = ((NSDictionary *)json)[@"rules"];
+    if (![rules isKindOfClass:NSDictionary.class]) return @{};
+    return FNVSortSanitizeUserRules(rules);
+}
+
++ (BOOL)saveUserRules:(NSDictionary<NSString *, NSDictionary *> *)rules
+           forGameDir:(NSString *)gameDir
+             outError:(NSError **)outError {
+    NSURL *url = [self userlistURLForGameDir:gameDir];
+    NSDictionary *json = @{@"version": @1, @"rules": FNVSortSanitizeUserRules(rules)};
+    NSError *error = nil;
+    NSData *data = [NSJSONSerialization dataWithJSONObject:json
+                                                   options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
+                                                     error:&error];
+    if (!data) {
+        if (outError) *outError = error ?: FNVSortError(@"Could not serialise the LOOT user rules.");
+        return NO;
+    }
+    NSError *fmError = nil;
+    [NSFileManager.defaultManager createDirectoryAtPath:url.URLByDeletingLastPathComponent.path
+                            withIntermediateDirectories:YES
+                                             attributes:nil
+                                                  error:&fmError];
+    if (fmError) {
+        if (outError) *outError = fmError;
+        return NO;
+    }
+    if (![data writeToURL:url atomically:YES]) {
+        if (outError) *outError = FNVSortError([NSString stringWithFormat:
+            @"Could not write the LOOT user rules at %@.", url.path]);
+        return NO;
+    }
+    return YES;
+}
+
++ (NSArray<NSString *> *)knownGroupNamesForGameDir:(NSString *)gameDir
+                                    masterlistPath:(NSString *)masterlistPath {
+    (void)gameDir;
+    NSString *text = nil;
+    if (masterlistPath.length) {
+        text = [NSString stringWithContentsOfFile:masterlistPath encoding:NSUTF8StringEncoding error:NULL];
+        if (!text) {
+            text = [NSString stringWithContentsOfFile:masterlistPath
+                                             encoding:NSISOLatin1StringEncoding
+                                                error:NULL];
+        }
+    }
+    if (text.length == 0) return FNVSortStandardGroups();
+
+    // Only the top-level groups: section matters, because plugins: entries also carry "group:".
+    NSMutableArray<NSString *> *names = [NSMutableArray array];
+    NSMutableDictionary<NSString *, NSNumber *> *seen = [NSMutableDictionary dictionary];
+    BOOL inGroups = NO;
+    for (NSString *rawLine in [text componentsSeparatedByCharactersInSet:
+                                   NSCharacterSet.newlineCharacterSet]) {
+        NSString *line = FNVSortStripComment(rawLine);
+        if (line.length == 0) continue;
+        NSUInteger indent = 0;
+        while (indent < line.length && ([line characterAtIndex:indent] == ' ' ||
+                                        [line characterAtIndex:indent] == '\t')) indent++;
+        NSString *trimmed = FNVSortTrim(line);
+        if (indent == 0) {
+            inGroups = [trimmed hasPrefix:@"groups:"];
+            continue;
+        }
+        if (!inGroups || ![trimmed hasPrefix:@"- "]) continue;
+        NSString *key = nil, *value = nil;
+        if (!FNVSortSplitKeyValue(FNVSortTrim([trimmed substringFromIndex:2]), &key, &value)) continue;
+        if (![key isEqualToString:@"name"]) continue;
+        NSString *name = FNVSortUnquote(value);
+        if (name.length == 0 || seen[name.lowercaseString]) continue;
+        seen[name.lowercaseString] = @YES;
+        [names addObject:name];
+    }
+    return names.count ? names : FNVSortStandardGroups();
+}
+
 + (NSURL *)masterlistCacheURLForGameDir:(NSString *)gameDir {
     NSString *key = FNVSortGameKey(gameDir);
     NSURL *appSupport = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
@@ -1220,6 +1372,14 @@ static FNVSortHeapEntry FNVSortHeapPop(FNVSortHeapEntry *heap, NSUInteger *count
 + (FNVSortResult *)sortPlugins:(NSArray<FNVSortPluginInput *> *)plugins
                        gameDir:(NSString *)gameDir
                 masterlistPath:(NSString *)masterlistPath {
+    // The historical entry point stays byte-for-byte deterministic: no user rules are involved.
+    return [self sortPlugins:plugins gameDir:gameDir masterlistPath:masterlistPath userRules:nil];
+}
+
++ (FNVSortResult *)sortPlugins:(NSArray<FNVSortPluginInput *> *)plugins
+                       gameDir:(NSString *)gameDir
+                masterlistPath:(NSString *)masterlistPath
+                     userRules:(NSDictionary<NSString *, NSDictionary *> *)userRules {
     FNVSortResult *result = [[FNVSortResult alloc] init];
     result.sortedNames = @[];
     result.changes = @[];
@@ -1291,9 +1451,14 @@ static FNVSortHeapEntry FNVSortHeapPop(FNVSortHeapEntry *heap, NSUInteger *count
     }
     NSInteger defaultGroupRank = 0;
     if (groupRankByName[@"default"]) defaultGroupRank = groupRankByName[@"default"].integerValue;
+    // Phase 3C: a user "group" override takes precedence over the masterlist assignment.
+    NSDictionary<NSString *, NSDictionary *> *user = FNVSortSanitizeUserRules(userRules);
     for (NSUInteger i = 0; i < count; i++) {
         NSDictionary *rule = rules[lowers[i]];
         NSString *groupName = [rule[@"group"] isKindOfClass:NSString.class] ? rule[@"group"] : nil;
+        NSString *userGroup = [user[lowers[i]][@"group"] isKindOfClass:NSString.class]
+            ? user[lowers[i]][@"group"] : nil;
+        if (userGroup.length) groupName = userGroup;
         NSInteger rank = defaultGroupRank;
         if (groupName.length) {
             NSNumber *value = groupRankByName[groupName.lowercaseString];
@@ -1385,36 +1550,62 @@ static FNVSortHeapEntry FNVSortHeapPop(FNVSortHeapEntry *heap, NSUInteger *count
     // Soft: LOOT "after" rules, only within a tier and only when they stay acyclic. Candidate
     // edges are applied in a stable (name, target) order so contradictory rules resolve the same
     // way regardless of the incoming load order — sorting the output twice is a fixed point.
+    // User rules come first: an explicit "load after" the user just edited must win over an
+    // opposing masterlist edge (a genuine conflict still degrades to a cycle warning).
     NSMutableArray<NSArray<NSNumber *> *> *softCandidates = [NSMutableArray array];
+    NSMutableArray<NSArray<NSNumber *> *> *masterlistCandidates = [NSMutableArray array];
+    for (NSUInteger i = 0; i < count; i++) {
+        for (NSString *target in user[lowers[i]][@"after"]) {
+            NSString *targetLower = target.lastPathComponent.lowercaseString;
+            if (targetLower.length == 0) continue;
+            for (NSUInteger j = 0; j < count; j++) {
+                if (j == i || ![lowers[j] isEqualToString:targetLower]) continue;
+                // The tier partition (pinned base, masters, regular plugins) always wins, so a
+                // user edge can only pull a plugin later within its own or a later tier.
+                if (tiers[j] <= tiers[i]) [softCandidates addObject:@[@(j), @(i)]];
+                break;
+            }
+        }
+    }
     for (NSUInteger i = 0; i < count; i++) {
         for (NSString *target in rules[lowers[i]][@"after"]) {
             NSString *targetLower = target.lastPathComponent.lowercaseString;
             if (targetLower.length == 0) continue;
             for (NSUInteger j = 0; j < count; j++) {
                 if (j == i || ![lowers[j] isEqualToString:targetLower]) continue;
-                if (tiers[j] == tiers[i]) [softCandidates addObject:@[@(j), @(i)]];
+                if (tiers[j] == tiers[i]) [masterlistCandidates addObject:@[@(j), @(i)]];
                 break;
             }
         }
     }
-    [softCandidates sortUsingComparator:^NSComparisonResult(NSArray<NSNumber *> *a, NSArray<NSNumber *> *b) {
+    // Each family is sorted on its own so user edits keep precedence over masterlist edges.
+    NSComparator candidateOrder = ^NSComparisonResult(NSArray<NSNumber *> *a, NSArray<NSNumber *> *b) {
         NSComparisonResult bySource = [lowers[a[0].unsignedIntegerValue]
             caseInsensitiveCompare:lowers[b[0].unsignedIntegerValue]];
         if (bySource != NSOrderedSame) return bySource;
         return [lowers[a[1].unsignedIntegerValue]
             caseInsensitiveCompare:lowers[b[1].unsignedIntegerValue]];
-    }];
-    for (NSArray<NSNumber *> *candidate in softCandidates) {
-        NSUInteger from = candidate[0].unsignedIntegerValue;   // must load first
-        NSUInteger to = candidate[1].unsignedIntegerValue;     // "loads after"
-        if ([successors[from] containsObject:@(to)]) continue;
-        if (reachable(to, from)) {
-            [softWarnings addObject:[NSString stringWithFormat:
-                @"Ignored LOOT rule “%@ loads after %@”: it would create a load-order cycle.",
-                names[to], names[from]]];
-            continue;
+    };
+    [softCandidates sortUsingComparator:candidateOrder];
+    [masterlistCandidates sortUsingComparator:candidateOrder];
+    for (NSUInteger round = 0; round < 2; round++) {
+        NSMutableSet<NSString *> *recorded = [NSMutableSet set];
+        for (NSArray<NSNumber *> *candidate in (round == 0 ? softCandidates : masterlistCandidates)) {
+            NSUInteger from = candidate[0].unsignedIntegerValue;   // must load first
+            NSUInteger to = candidate[1].unsignedIntegerValue;     // "loads after"
+            if ([successors[from] containsObject:@(to)]) continue;
+            if (reachable(to, from)) {
+                // One warning per rule, however many times the pattern matched.
+                NSString *key = [NSString stringWithFormat:@"%lu>%lu", (unsigned long)from, (unsigned long)to];
+                if ([recorded containsObject:key]) continue;
+                [recorded addObject:key];
+                [softWarnings addObject:[NSString stringWithFormat:
+                    @"Ignored LOOT rule “%@ loads after %@”: it would create a load-order cycle.",
+                    names[to], names[from]]];
+                continue;
+            }
+            addEdge(from, to);
         }
-        addEdge(from, to);
     }
 
     // ---- Kahn with a min-heap keyed by (tier, group rank, official order, original index) ----

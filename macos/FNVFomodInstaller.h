@@ -33,6 +33,10 @@ typedef FNVFomodFileState (^FNVFomodFileStateResolver)(NSString *relativePath);
 @property (nonatomic, copy) NSString *author;
 @property (nonatomic, copy) NSString *version;
 @property (nonatomic, copy) NSArray<FNVFomodCopyOp *> *operations;
+// Phase 3B: JSON-safe record of what the user picked, so a profile can be replayed headlessly.
+// stepKey (step name, or "<name> #<index>" for duplicate names) -> groupKey (group name) ->
+// array of selected plugin names. An empty array is the explicit "None" of SelectAtMostOne.
+@property (nonatomic, copy) NSDictionary<NSString *, NSDictionary<NSString *, NSArray<NSString *> *> *> *selectedChoices;
 @end
 
 @interface FNVFomodInstaller : NSObject
@@ -43,6 +47,16 @@ typedef FNVFomodFileState (^FNVFomodFileStateResolver)(NSString *relativePath);
                                                 configPath:(NSString *)configPath
                                             fileStateBlock:(FNVFomodFileStateResolver)fileStateBlock
                                                   outError:(NSError **)outError;
+
+// Phase 3B: replays a recorded selection (see FNVFomodInstallPlan.selectedChoices) without any UI.
+// Steps are matched by name or stringified index; groups by name (case-insensitive) and plugins
+// by name (case-insensitive). Any group missing from selectedChoices falls back to its default
+// selection, so an older or partial record still produces a complete install plan.
++ (FNVFomodInstallPlan *)replayPlanForPackageRoot:(NSString *)packageRoot
+                                       configPath:(NSString *)configPath
+                                  selectedChoices:(NSDictionary<NSString *, NSDictionary<NSString *, NSArray<NSString *> *> *> *)selectedChoices
+                                   fileStateBlock:(FNVFomodFileStateResolver)fileStateBlock
+                                         outError:(NSError **)outError;
 
 // Presents the modal AppKit FOMOD wizard. Returns nil on Cancel or parse error.
 // Sets *outParseFailed = YES only when ModuleConfig.xml could not be parsed.
