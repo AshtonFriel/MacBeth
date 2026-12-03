@@ -172,6 +172,8 @@ static void rs_bridge_load(void) {
     }
 
     [candidates addObject:[[FNVReShade.rootDirectory URLByAppendingPathComponent:@"libmacbeth_reshade.dylib"] path]];
+    [candidates addObject:[@"~/Library/Caches/MacBeth/reshade/libmacbeth_reshade.dylib"
+                        stringByExpandingTildeInPath]];
     [candidates addObject:[@"~/Library/Caches/fnv-macos/reshade/libmacbeth_reshade.dylib"
                         stringByExpandingTildeInPath]];
 

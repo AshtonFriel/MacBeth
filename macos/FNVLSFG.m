@@ -142,6 +142,7 @@ static BOOL load_bridge(void) {
     [paths addObject:[home stringByAppendingPathComponent:@"Library/Application Support/Fallout-ElderScrolls/LosslessScaling/libLSFGBridge.dylib"]];
     [paths addObject:[home stringByAppendingPathComponent:@"Library/Application Support/Lightscale/lsfg-arm64/libLSFGBridge.dylib"]];
     [paths addObject:[home stringByAppendingPathComponent:@"Library/Application Support/FalloutNV/libLSFGBridge.dylib"]];
+    [paths addObject:[home stringByAppendingPathComponent:@"Library/Caches/MacBeth/lsfg/libLSFGBridge.dylib"]];
     [paths addObject:[home stringByAppendingPathComponent:@"Library/Caches/fnv-macos/lsfg/libLSFGBridge.dylib"]];
 
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -180,6 +181,7 @@ int fnv_lsfg_is_bridge_available(void) {
         [home stringByAppendingPathComponent:@"Library/Application Support/Fallout-ElderScrolls/LosslessScaling/libLSFGBridge.dylib"],
         [home stringByAppendingPathComponent:@"Library/Application Support/Lightscale/lsfg-arm64/libLSFGBridge.dylib"],
         [home stringByAppendingPathComponent:@"Library/Application Support/FalloutNV/libLSFGBridge.dylib"],
+        [home stringByAppendingPathComponent:@"Library/Caches/MacBeth/lsfg/libLSFGBridge.dylib"],
         [home stringByAppendingPathComponent:@"Library/Caches/fnv-macos/lsfg/libLSFGBridge.dylib"],
     ];
     for (NSString *p in paths) {

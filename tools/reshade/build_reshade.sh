@@ -10,11 +10,11 @@
 # Third-party sources are NEVER vendored into this repository. They are fetched
 # as pinned shallow clones into:
 #
-#   ${RESHADE_CACHE_DIR:-$HOME/Library/Caches/fnv-macos/reshade}/src/{reshade,SPIRV-Cross,imgui}
+#   ${RESHADE_CACHE_DIR:-$HOME/Library/Caches/MacBeth/reshade}/src/{reshade,SPIRV-Cross,imgui}
 #
 # and built into:
 #
-#   ${RESHADE_CACHE_DIR:-$HOME/Library/Caches/fnv-macos/reshade}/build
+#   ${RESHADE_CACHE_DIR:-$HOME/Library/Caches/MacBeth/reshade}/build
 #
 # The finished library is copied to:
 #
@@ -58,7 +58,7 @@ IMGUI_TAG="v1.92.9b"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
-CACHE="${RESHADE_CACHE_DIR:-${HOME}/Library/Caches/fnv-macos/reshade}"
+CACHE="${RESHADE_CACHE_DIR:-${HOME}/Library/Caches/MacBeth/reshade}"
 SRC_DIR="${CACHE}/src"
 BUILD_DIR="${CACHE}/build"
 OUT_DIR="${OUT_DIR:-${CACHE}}"

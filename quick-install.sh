@@ -16,7 +16,7 @@
 #   --lang <lang>     language for Steam/GOG downloads: en (default), fr, de, es, it,
 #                     pl, cs/cz, ru, ja (varies by game/store; full English names also accepted)
 #   --dmg             also wrap the app in "<App Name>.dmg"
-#   --keep-cache      keep ~/Library/Caches/fnv-macos after a successful build (for faster rebuilds)
+#   --keep-cache      keep ~/Library/Caches/MacBeth after a successful build (for faster rebuilds)
 #   --keep-ghidra     keep the Ghidra project and P-code JSONL after translation (implies --keep-cache)
 #   --unpack-drm      unattended: allow downloading Steamless + Mono to strip SteamStub DRM
 #   --no-steam        keep Steam builds in offline mode (skip Steam launcher, overlay & libsteam_api.dylib; already default for Fallout 3 and Oblivion)
@@ -59,7 +59,7 @@ HOMEBREW_UNINSTALL_URL="https://raw.githubusercontent.com/Homebrew/install/HEAD/
 APP_NAME="Fallout New Vegas"
 VOLNAME="$APP_NAME"
 DEST_DIR="$HOME/Applications"
-CACHE_ROOT="$HOME/Library/Caches/fnv-macos"
+CACHE_ROOT="$HOME/Library/Caches/MacBeth"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # ---------------------------------------------------------------------------
@@ -237,7 +237,7 @@ Options:
                                   Skyrim (Steam): en, fr, de, es, it, pl, cs, ru, ja
                                   Oblivion (Steam 22330): en, fr, de, es, it
   --dmg                         Also wrap the built app in "<App Name>.dmg"
-  --keep-cache                  Keep ~/Library/Caches/fnv-macos after building
+  --keep-cache                  Keep ~/Library/Caches/MacBeth after building
   --keep-ghidra                 Keep Ghidra project & P-code JSONL (implies --keep-cache)
   --unpack-drm                  Unattended: strip SteamStub DRM with Steamless + Mono
   --no-steam                    Keep Steam builds offline (skip launcher & overlay)
@@ -282,7 +282,7 @@ GOG_LANG="en-US"
 BREW_INSTALLED=()
 # Packages installed by any run are remembered outside CACHE_ROOT: a run that fails after the
 # installs must not lose the "how to uninstall" hint when the script is run again (issue #5).
-BREW_STATE_DIR="$HOME/Library/Caches/fnv-macos-installer"
+BREW_STATE_DIR="$HOME/Library/Caches/MacBeth-installer"
 BREW_STATE_FILE="$BREW_STATE_DIR/brew-installed"
 BREW_SELF_INSTALLED=no
 BREW_ADDED_TO_PATH=no

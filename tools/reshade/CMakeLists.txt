@@ -37,10 +37,10 @@ endif()
 # Locate the pinned third-party source trees
 # ---------------------------------------------------------------------------
 if(NOT RESHADE_SRC_DIR)
-  set(RESHADE_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../Library/Caches/fnv-macos/reshade/src/reshade")
+  set(RESHADE_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../Library/Caches/MacBeth/reshade/src/reshade")
 endif()
 if(NOT SPIRV_CROSS_SRC_DIR)
-  set(SPIRV_CROSS_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../Library/Caches/fnv-macos/reshade/src/SPIRV-Cross")
+  set(SPIRV_CROSS_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../Library/Caches/MacBeth/reshade/src/SPIRV-Cross")
 endif()
 
 if(NOT EXISTS "${RESHADE_SRC_DIR}/source/effect_codegen_spirv.cpp")
@@ -57,7 +57,7 @@ endif()
 # Dear ImGui (Stage R2A overlay). Never vendored into the repo; build_reshade.sh
 # shallow-clones ocornut/imgui at a pinned tag into the cache.
 if(NOT IMGUI_SRC_DIR)
-  set(IMGUI_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../Library/Caches/fnv-macos/reshade/src/imgui")
+  set(IMGUI_SRC_DIR "${CMAKE_CURRENT_SOURCE_DIR}/../../../../Library/Caches/MacBeth/reshade/src/imgui")
 endif()
 if(NOT EXISTS "${IMGUI_SRC_DIR}/imgui.cpp")
   message(FATAL_ERROR
