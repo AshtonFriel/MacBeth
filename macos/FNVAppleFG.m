@@ -19,8 +19,12 @@
 
 #import "FNVAppleFG.h"
 
+#import <Availability.h>
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
+
+#if defined(__MAC_26_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_26_0
+
 #import <MetalFX/MetalFX.h>
 #import <VideoToolbox/VideoToolbox.h>
 #import <CoreVideo/CoreVideo.h>
@@ -2720,3 +2724,52 @@ const char *fnv_apple_fg_status(void) {
     snprintf(line, sizeof(line), "%s %dx%d %dx", name, atomic_load(&g_status_w), atomic_load(&g_status_h), mult);
     return line;
 }
+
+#else
+
+// Built with a macOS SDK older than 26.0 (e.g. Xcode 16 / MacOSX15.x SDK on macOS 14/15):
+// VTFrameProcessor, VTMotionEstimationSession, and MTLFXFrameInterpolator are unavailable.
+// Returning NO from fnv_apple_fg_is_available() falls back cleanly to Apple Vision 2x.
+
+BOOL fnv_apple_fg_is_available(id<MTLDevice> dev) {
+    (void)dev;
+    return NO;
+}
+
+void fnv_apple_fg_set_multiplier(int multiplier) {
+    (void)multiplier;
+}
+
+void fnv_apple_fg_set_prefer_metalfx(int prefer) {
+    (void)prefer;
+}
+
+FNVAppleFGOutput fnv_apple_fg_present(id<MTLDevice> dev, id<MTLCommandBuffer> cmd, id<MTLTexture> currTex,
+                                      id<MTLTexture> drawableTex, double interval) {
+    (void)dev; (void)cmd; (void)currTex; (void)drawableTex; (void)interval;
+    FNVAppleFGOutput none = { FNVAppleFGInactive, nil, 0 };
+    return none;
+}
+
+FNVAppleFGOutput fnv_apple_fg_present_with_scene(id<MTLDevice> dev, id<MTLCommandBuffer> cmd, id<MTLTexture> currTex,
+                                                 id<MTLTexture> drawableTex, double interval,
+                                                 const FNVAppleFGSceneData *scene) {
+    (void)dev; (void)cmd; (void)currTex; (void)drawableTex; (void)interval; (void)scene;
+    FNVAppleFGOutput none = { FNVAppleFGInactive, nil, 0 };
+    return none;
+}
+
+BOOL fnv_apple_fg_encode_extra(id<MTLCommandBuffer> cmd, int extraIndex, id<MTLTexture> drawableTex) {
+    (void)cmd; (void)extraIndex; (void)drawableTex;
+    return NO;
+}
+
+void fnv_apple_fg_finish_extras(void) {}
+
+void fnv_apple_fg_reset(void) {}
+
+const char *fnv_apple_fg_status(void) {
+    return "inactive 0x0 2x";
+}
+
+#endif
