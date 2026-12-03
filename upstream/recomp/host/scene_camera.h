@@ -35,5 +35,20 @@ typedef int32_t (*Mtld3dCameraProviderFn)(Mtld3dSceneCamera *out);
 // has_cam is set, 0 otherwise (no camera, orthographic, or a game without a camera source yet).
 int macbeth_scene_camera_query(Mtld3dSceneCamera *out);
 
+// Returns 1 when this game build has a native NiCamera hook (FNV today; FO3/Oblivion/Skyrim later).
+int macbeth_scene_camera_supported(void);
+
 // Record the render size the scene is drawn at (reported back in scene_w / scene_h).
 void macbeth_scene_camera_set_scene_size(uint32_t w, uint32_t h);
+
+// Called on the guest render thread on a depth-only Clear (D3DCLEAR_ZBUFFER without TARGET) so the
+// world camera is preserved before the 1st-person weapon pass replaces NiCamera.
+void macbeth_scene_camera_note_clear(uint32_t clear_flags);
+
+// Called on the guest render thread right before Present: pushes the frame's world camera snapshot
+// into a lock-protected FIFO for the Metal presenter thread (Apple Frame Gen MetalFX Camera mode).
+void macbeth_scene_camera_capture_present(void);
+
+// Called on the Metal presenter thread inside phase 0: pops the matching camera snapshot for the
+// frame being presented. Returns 1 when `out->has_cam` is populated, 0 otherwise.
+int macbeth_scene_camera_consume_present(Mtld3dSceneCamera *out);

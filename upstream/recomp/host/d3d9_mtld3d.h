@@ -13,6 +13,11 @@ int d3d9_mtld3d_active(void);
 void d3d9_mtld3d_set_depth_capture(int enabled);
 void *d3d9_mtld3d_get_present_depth(void);
 
+// Pre-HUD scene color capture for native MetalFX Frame Interpolator UI separation
+// (MTLFXFrameInterpolator.uiTextureComposited = YES). Optional: older dylibs return NULL.
+void d3d9_mtld3d_set_scene_color_capture(int enabled);
+void *d3d9_mtld3d_get_present_scene_color(void);
+
 // Temporal upscaling (MetalFX Temporal). Optional: supports_temporal() is 0 when the dylib lacks the
 // temporal exports, and the other calls are then no-ops. set_temporal_config(NULL) restores the defaults.
 // The scene camera is reported to libmtld3d through macbeth_scene_camera_query (scene_camera.h).

@@ -65,7 +65,17 @@ static int g_mfx_supported;
 static NSUInteger g_w, g_h;
 static MTLPixelFormat g_drawable_fmt;
 
+typedef struct {
+    int valid;
+    double pos[3];
+    float cam[15];
+} FGCameraSnap;
+
 static id<MTLTexture> g_ring[FG_RING_SLOTS];
+static id<MTLTexture> g_ring_depth[FG_RING_SLOTS];
+static id<MTLTexture> g_ring_scene[FG_RING_SLOTS];
+static int g_ring_has_ui[FG_RING_SLOTS];
+static FGCameraSnap g_ring_cam[FG_RING_SLOTS];
 static int g_ring_head;
 static uint64_t g_cap_seq;
 static int g_cap_slot = -1;
@@ -82,6 +92,7 @@ static id<MTLBuffer> g_cut_buf[4];
 static id<MTLLibrary> g_lib;
 static id<MTLComputePipelineState> g_pso_420, g_pso_420_scaled, g_pso_luma;
 static id<MTLComputePipelineState> g_pso_copy_motion, g_pso_global_motion, g_pso_despeckle;
+static id<MTLComputePipelineState> g_pso_copy_depth, g_pso_cam_motion, g_pso_prepare_scene;
 static id<MTLComputePipelineState> g_pso_weight, g_pso_cut;
 static id<MTLRenderPipelineState> g_pso_blend_bgra, g_pso_blend_yuv, g_pso_copy;
 static id<MTLRenderPipelineState> g_pso_blend_bgra_srgb, g_pso_blend_yuv_srgb, g_pso_copy_srgb;
@@ -93,12 +104,16 @@ static dispatch_queue_t g_init_dq;
 
 // Target frame multiplier (2 or 4). Only ANE produces 4x; MetalFX always produces 2x.
 static _Atomic int g_multiplier = 2;
+static _Atomic int g_prefer_metalfx;
+static _Atomic int g_mfx_cam_active;
+static _Atomic int g_mfx_ui_active;
 
 // Ready result, published by an engine and consumed by the next present.
 static int g_res_valid;
 static int g_res_epoch;
 static int g_res_engine;
 static int g_res_count;
+static int g_res_ui_composited;
 static uint64_t g_res_prev_seq, g_res_curr_seq;
 static int g_res_prev_slot, g_res_curr_slot;
 static int g_res_out_index[3];
@@ -162,6 +177,7 @@ static id<MTLBuffer> g_mfx_global;
 static int g_mfx_size_valid;
 static int g_mfx_depth_clear;
 static int g_mfx_first = 1;
+static int g_mfx_last_ui;
 static uint64_t g_mfx_last_curr;
 static int g_mfx_warmup;
 static int g_mfx_samples;
@@ -197,6 +213,26 @@ static int fg_env_engine(void) {
     if (!strcasecmp(env, "metalfx") || !strcasecmp(env, "mfx")) return FG_ENGINE_METALFX;
     if (!strcasecmp(env, "vision")) return -1;
     return FG_ENGINE_NONE;
+}
+
+static int fg_preferred_engine(void) {
+    int env = fg_env_engine();
+    if (env != FG_ENGINE_NONE) return env;
+    return atomic_load(&g_prefer_metalfx) ? FG_ENGINE_METALFX : FG_ENGINE_NONE;
+}
+
+static float fg_cam_mv_sign(void) {
+    static int inited = 0;
+    static float sign = 1.0f;
+    if (!inited) {
+        const char *env = getenv("FNV_APPLE_FG_MVSIGN");
+        if (env && env[0]) {
+            float v = strtof(env, NULL);
+            if (v == -1.0f || v == 1.0f) sign = v;
+        }
+        inited = 1;
+    }
+    return sign;
 }
 
 static int fg_blend_enabled(void) {
@@ -559,6 +595,85 @@ static NSString *const kFGShaderSource =
     "    for (uint i = 0; i < sc; ++i) total += scratch[i];\n"
     "    out[0] = total / 256.0f;\n"
     "  }\n"
+    "}\n"
+    "\n"
+    "kernel void fg_copy_depth_r32f(depth2d<float, access::read> src [[texture(0)]],\n"
+    "                               texture2d<float, access::write> dst [[texture(1)]],\n"
+    "                               uint2 gid [[thread_position_in_grid]]) {\n"
+    "  uint dw = dst.get_width(), dh = dst.get_height();\n"
+    "  if (gid.x >= dw || gid.y >= dh) return;\n"
+    "  uint sw = src.get_width(), sh = src.get_height();\n"
+    "  uint2 q = uint2((uint64_t(gid.x) * uint64_t(sw)) / uint64_t(dw),\n"
+    "                  (uint64_t(gid.y) * uint64_t(sh)) / uint64_t(dh));\n"
+    "  q = min(q, uint2(sw - 1u, sh - 1u));\n"
+    "  float z = src.read(q);\n"
+    "  dst.write(float4(z, 0.0f, 0.0f, 1.0f), gid);\n"
+    "}\n"
+    "\n"
+    "struct FGCamMotionUniforms {\n"
+    "  float c[15];\n"
+    "  float p[15];\n"
+    "  float d[3];\n"
+    "  float mv_sign;\n"
+    "};\n"
+    "\n"
+    "kernel void fg_camera_motion(texture2d<float, access::read> dep [[texture(0)]],\n"
+    "                             texture2d<half, access::write> mv [[texture(1)]],\n"
+    "                             constant FGCamMotionUniforms& k [[buffer(0)]],\n"
+    "                             uint2 p [[thread_position_in_grid]]) {\n"
+    "  uint w = mv.get_width(), h = mv.get_height();\n"
+    "  if (p.x >= w || p.y >= h) return;\n"
+    "  float2 uv = (float2(p) + 0.5f) / float2(w, h);\n"
+    "  uint2 q = min(p, uint2(dep.get_width() - 1u, dep.get_height() - 1u));\n"
+    "  float z = dep.read(q).r;\n"
+    "  float3 D = float3(k.c[0], k.c[1], k.c[2]);\n"
+    "  float3 U = float3(k.c[3], k.c[4], k.c[5]);\n"
+    "  float3 R = float3(k.c[6], k.c[7], k.c[8]);\n"
+    "  float l = k.c[9], r = k.c[10], t = k.c[11], b = k.c[12], n = k.c[13], f = k.c[14];\n"
+    "  float ff = f / (f - n);\n"
+    "  float den = 1.0f - z / ff;\n"
+    "  float dv = den > (n / f) * 0.5f ? (n / den) : f;\n"
+    "  float2 ndc = float2(uv.x * 2.0f - 1.0f, 1.0f - uv.y * 2.0f);\n"
+    "  float tx = l + (ndc.x + 1.0f) * 0.5f * (r - l);\n"
+    "  float ty = b + (ndc.y + 1.0f) * 0.5f * (t - b);\n"
+    "  float3 v = dv * D + dv * tx * R + dv * ty * U + float3(k.d[0], k.d[1], k.d[2]);\n"
+    "  float3 D2 = float3(k.p[0], k.p[1], k.p[2]);\n"
+    "  float3 U2 = float3(k.p[3], k.p[4], k.p[5]);\n"
+    "  float3 R2 = float3(k.p[6], k.p[7], k.p[8]);\n"
+    "  float l2 = k.p[9], r2 = k.p[10], t2 = k.p[11], b2 = k.p[12];\n"
+    "  float d2 = dot(v, D2);\n"
+    "  if (d2 < 1e-4f) {\n"
+    "    mv.write(half4(0.0h), p);\n"
+    "    return;\n"
+    "  }\n"
+    "  float2 n2 = float2(\n"
+    "      2.0f * (dot(v, R2) / d2 - l2) / (r2 - l2) - 1.0f,\n"
+    "      2.0f * (dot(v, U2) / d2 - b2) / (t2 - b2) - 1.0f);\n"
+    "  float2 prev = float2(n2.x * 0.5f + 0.5f, 0.5f - n2.y * 0.5f);\n"
+    "  float2 delta_px = (prev - uv) * float2(w, h) * k.mv_sign;\n"
+    "  mv.write(half4(half2(delta_px), 0.0h, 0.0h), p);\n"
+    "}\n"
+    "\n"
+    "kernel void fg_prepare_scene_color(texture2d<half, access::read> post_tex [[texture(0)]],\n"
+    "                                   texture2d<half, access::sample> raw_bb [[texture(1)]],\n"
+    "                                   texture2d<half, access::sample> raw_scene [[texture(2)]],\n"
+    "                                   texture2d<half, access::write> out_scene [[texture(3)]],\n"
+    "                                   uint2 gid [[thread_position_in_grid]]) {\n"
+    "  uint w = out_scene.get_width(), h = out_scene.get_height();\n"
+    "  if (gid.x >= w || gid.y >= h) return;\n"
+    "  constexpr sampler s_near(filter::nearest, address::clamp_to_edge, coord::normalized);\n"
+    "  constexpr sampler s_lin(filter::linear, address::clamp_to_edge, coord::normalized);\n"
+    "  float2 uv = (float2(gid) + 0.5f) / float2(w, h);\n"
+    "  half3 r = raw_bb.sample(s_near, uv).rgb;\n"
+    "  half3 sc_near = raw_scene.sample(s_near, uv).rgb;\n"
+    "  half3 d = abs(r - sc_near);\n"
+    "  half diff = max(d.r, max(d.g, d.b));\n"
+    "  if (diff > (1.5h / 255.0h)) {\n"
+    "    half3 sc = raw_scene.sample(s_lin, uv).rgb;\n"
+    "    out_scene.write(half4(sc, 1.0h), gid);\n"
+    "  } else {\n"
+    "    out_scene.write(post_tex.read(gid), gid);\n"
+    "  }\n"
     "}\n";
 
 // ---- Pipelines ----------------------------------------------------------------------------------
@@ -581,6 +696,9 @@ static int fg_build_pipelines(id<MTLDevice> dev) {
         { &g_pso_copy_motion, "fg_copy_motion" },
         { &g_pso_global_motion, "fg_global_motion" },
         { &g_pso_despeckle, "fg_despeckle" },
+        { &g_pso_copy_depth, "fg_copy_depth_r32f" },
+        { &g_pso_cam_motion, "fg_camera_motion" },
+        { &g_pso_prepare_scene, "fg_prepare_scene_color" },
         { &g_pso_weight, "fg_weight" },
         { &g_pso_cut, "fg_cut" },
     };
@@ -1307,6 +1425,7 @@ static void fg_mfx_ensure_resources(id<MTLDevice> dev, NSUInteger w, NSUInteger 
     d.outputTextureFormat = MTLPixelFormatBGRA8Unorm;
     d.depthTextureFormat = MTLPixelFormatR32Float;
     d.motionTextureFormat = MTLPixelFormatRG16Float;
+    d.uiTextureFormat = MTLPixelFormatBGRA8Unorm;
     d.inputWidth = w;
     d.inputHeight = h;
     d.outputWidth = w;
@@ -1369,7 +1488,7 @@ static id<MTLTexture> fg_wrap_motion(id<MTLDevice> dev, CVPixelBufferRef pb) {
 }
 
 static void fg_mfx_publish(id<MTLTexture> out, int out_index, uint64_t prev_seq, uint64_t curr_seq,
-                           int prev_slot, int curr_slot, int epoch) {
+                           int prev_slot, int curr_slot, int epoch, int ui_composited) {
     os_unfair_lock_lock(&g_lock);
     if (epoch != g_epoch) {
         os_unfair_lock_unlock(&g_lock);
@@ -1381,6 +1500,7 @@ static void fg_mfx_publish(id<MTLTexture> out, int out_index, uint64_t prev_seq,
     g_res_epoch = epoch;
     g_res_engine = FG_ENGINE_METALFX;
     g_res_count = 1;
+    g_res_ui_composited = ui_composited;
     g_res_prev_seq = prev_seq;
     g_res_curr_seq = curr_seq;
     g_res_prev_slot = prev_slot;
@@ -1469,6 +1589,10 @@ static void fg_mfx_encode(id<MTLDevice> dev, CVPixelBufferRef vectors, uint64_t 
     g_mfx.outputTexture = g_mfx_out[out_index];
     g_mfx.depthTexture = g_mfx_depth;
     g_mfx.motionTexture = g_mfx_dense;
+    g_mfx.uiTexture = nil;
+    g_mfx.uiTextureComposited = NO;
+    g_mfx_last_ui = 0;
+    atomic_store(&g_mfx_ui_active, 0);
     g_mfx.motionVectorScaleX = 1;
     g_mfx.motionVectorScaleY = 1;
     g_mfx.depthReversed = NO;
@@ -1493,7 +1617,139 @@ static void fg_mfx_encode(id<MTLDevice> dev, CVPixelBufferRef vectors, uint64_t 
             }
             g_mfx_samples++;
             g_mfx_time = (g_mfx_samples == 1) ? spent : (g_mfx_time * 0.9 + spent * 0.1);
-            if (produces) fg_mfx_publish(g_mfx_out[out_index], out_index, prev_seq, curr_seq, prev_slot, curr_slot, epoch);
+            if (produces) fg_mfx_publish(g_mfx_out[out_index], out_index, prev_seq, curr_seq, prev_slot, curr_slot, epoch, 0);
+            else atomic_store(&g_mfx_out_busy[out_index], 0);
+            fg_finish_inflight();
+        });
+    }];
+    [cb commit];
+}
+
+typedef struct {
+    float c[15];
+    float p[15];
+    float d[3];
+    float mv_sign;
+} FGCamMotionUniforms;
+
+static void fg_mfx_encode_camera(id<MTLDevice> dev, id<MTLTexture> ring_prev, id<MTLTexture> ring_curr,
+                                 id<MTLTexture> scene_prev, id<MTLTexture> scene_curr,
+                                 int prev_has_ui, int curr_has_ui,
+                                 id<MTLTexture> depth_curr, const FGCameraSnap *prev_cam, const FGCameraSnap *curr_cam,
+                                 uint64_t prev_seq, uint64_t curr_seq, int prev_slot, int curr_slot,
+                                 double interval, int epoch) {
+    (void)dev;
+    if (epoch != g_epoch || !g_mfx || !g_mfx_size_valid || !g_pso_cam_motion || !g_mfx_dense) {
+        atomic_store(&g_inflight, 0);
+        return;
+    }
+    int out_index = fg_mfx_take_output();
+    if (out_index < 0) { atomic_store(&g_inflight, 0); return; }
+
+    double dx = curr_cam->pos[0] - prev_cam->pos[0];
+    double dy = curr_cam->pos[1] - prev_cam->pos[1];
+    double dz = curr_cam->pos[2] - prev_cam->pos[2];
+    double dist2 = dx * dx + dy * dy + dz * dz;
+    float dot_d = curr_cam->cam[0] * prev_cam->cam[0] +
+                  curr_cam->cam[1] * prev_cam->cam[1] +
+                  curr_cam->cam[2] * prev_cam->cam[2];
+    float near_p = curr_cam->cam[13];
+    float far_p = curr_cam->cam[14];
+    int cam_cut = (dist2 > 500.0 * 500.0) || (dot_d < 0.7f) || !(near_p > 0.0f && far_p > near_p);
+    if (near_p < 0.001f) near_p = 0.001f;
+    if (far_p <= near_p + 1.0f) far_p = near_p + 1000.0f;
+
+    float rl = fabsf(curr_cam->cam[10] - curr_cam->cam[9]);
+    float tb = fabsf(curr_cam->cam[11] - curr_cam->cam[12]);
+    float fov_deg = (tb > 1e-4f) ? (2.0f * atanf(0.5f * tb) * (180.0f / 3.14159265f)) : 75.0f;
+    if (fov_deg < 10.0f || fov_deg > 170.0f) fov_deg = 75.0f;
+    float aspect = (rl > 1e-4f && tb > 1e-4f) ? (rl / tb) : ((float)g_w / (float)(g_h ? g_h : 1));
+
+    int use_ui = (prev_has_ui && curr_has_ui && scene_prev && scene_curr) ? 1 : 0;
+    int ui_changed = (use_ui != g_mfx_last_ui);
+    int reset = g_mfx_first || (g_mfx_last_curr != prev_seq) || cam_cut || ui_changed;
+    if (reset) { g_mfx_warmup = (cam_cut || ui_changed) ? 1 : 2; g_mfx_first = 0; }
+    g_mfx_last_ui = use_ui;
+    g_mfx_last_curr = curr_seq;
+    int produces = (g_mfx_warmup == 0);
+    if (!produces) g_mfx_warmup--;
+
+    id<MTLCommandBuffer> cb = [g_cmd_queue commandBuffer];
+    if (!cb) {
+        atomic_store(&g_mfx_out_busy[out_index], 0);
+        atomic_store(&g_inflight, 0);
+        return;
+    }
+
+    FGCamMotionUniforms u;
+    memcpy(u.c, curr_cam->cam, sizeof(u.c));
+    memcpy(u.p, prev_cam->cam, sizeof(u.p));
+    u.d[0] = (float)dx;
+    u.d[1] = (float)dy;
+    u.d[2] = (float)dz;
+    u.mv_sign = fg_cam_mv_sign();
+
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    [ce setComputePipelineState:g_pso_cam_motion];
+    [ce setTexture:depth_curr atIndex:0];
+    [ce setTexture:g_mfx_dense atIndex:1];
+    [ce setBytes:&u length:sizeof(u) atIndex:0];
+    [ce dispatchThreadgroups:MTLSizeMake((g_w + 15) / 16, (g_h + 15) / 16, 1)
+       threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [ce endEncoding];
+
+    if (use_ui) {
+        g_mfx.colorTexture = scene_curr;
+        g_mfx.prevColorTexture = scene_prev;
+        g_mfx.uiTexture = ring_curr;
+        g_mfx.uiTextureComposited = YES;
+    } else {
+        g_mfx.colorTexture = ring_curr;
+        g_mfx.prevColorTexture = ring_prev;
+        g_mfx.uiTexture = nil;
+        g_mfx.uiTextureComposited = NO;
+    }
+    g_mfx.outputTexture = g_mfx_out[out_index];
+    g_mfx.depthTexture = depth_curr;
+    g_mfx.motionTexture = g_mfx_dense;
+    g_mfx.motionVectorScaleX = 1.0f;
+    g_mfx.motionVectorScaleY = 1.0f;
+    g_mfx.depthReversed = NO;
+    g_mfx.nearPlane = near_p;
+    g_mfx.farPlane = far_p;
+    g_mfx.fieldOfView = fov_deg;
+    g_mfx.aspectRatio = aspect;
+    g_mfx.deltaTime = (float)fmax(0.0001, interval);
+    g_mfx.shouldResetHistory = reset ? YES : NO;
+    [g_mfx encodeToCommandBuffer:cb];
+
+    static int logged_cam_motion;
+    if (!logged_cam_motion) {
+        logged_cam_motion = 1;
+        fprintf(stderr, "[apple-fg] MetalFX using real NiCamera motion + depth (%lux%lu, fov=%.1f deg, near=%.2f, far=%.0f)\n",
+                (unsigned long)g_w, (unsigned long)g_h, fov_deg, near_p, far_p);
+    }
+    static int logged_ui_sep;
+    if (use_ui && !logged_ui_sep) {
+        logged_ui_sep = 1;
+        fprintf(stderr, "[apple-fg] MetalFX native HUD separation active (uiTextureComposited=YES)\n");
+    }
+    atomic_store(&g_mfx_cam_active, 1);
+    atomic_store(&g_mfx_ui_active, use_ui);
+
+    double t0 = fg_now();
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        double spent = fg_now() - t0;
+        BOOL ok = (b.status == MTLCommandBufferStatusCompleted);
+        dispatch_async(g_fg_dq, ^{
+            if (!ok) {
+                atomic_store(&g_mfx_out_busy[out_index], 0);
+                fg_finish_inflight();
+                return;
+            }
+            g_mfx_samples++;
+            g_mfx_time = (g_mfx_samples == 1) ? spent : (g_mfx_time * 0.9 + spent * 0.1);
+            if (produces) fg_mfx_publish(g_mfx_out[out_index], out_index, prev_seq, curr_seq, prev_slot, curr_slot, epoch, use_ui);
             else atomic_store(&g_mfx_out_busy[out_index], 0);
             fg_finish_inflight();
         });
@@ -1507,8 +1763,26 @@ static void fg_mfx_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
     int epoch = g_epoch;
     id<MTLTexture> ring_prev = g_ring[prev_slot];
     id<MTLTexture> ring_curr = g_ring[curr_slot];
+    id<MTLTexture> scene_prev = g_ring_scene[prev_slot];
+    id<MTLTexture> scene_curr = g_ring_scene[curr_slot];
+    int prev_has_ui = g_ring_has_ui[prev_slot];
+    int curr_has_ui = g_ring_has_ui[curr_slot];
+    id<MTLTexture> depth_curr = g_ring_depth[curr_slot];
+    FGCameraSnap prev_cam = g_ring_cam[prev_slot];
+    FGCameraSnap curr_cam = g_ring_cam[curr_slot];
     os_unfair_lock_unlock(&g_lock);
     if (epoch != g_epoch || !ring_prev || !ring_curr) { atomic_store(&g_inflight, 0); return; }
+
+    // Fast path: when both frames have valid 3D NiCamera snapshots and real hardware scene depth,
+    // compute exact analytical pixel motion vectors on the GPU and skip VideoToolbox optical flow.
+    if (depth_curr && prev_cam.valid && curr_cam.valid && g_pso_cam_motion) {
+        fg_mfx_encode_camera(dev, ring_prev, ring_curr, scene_prev, scene_curr, prev_has_ui, curr_has_ui,
+                             depth_curr, &prev_cam, &curr_cam,
+                             prev_seq, curr_seq, prev_slot, curr_slot, interval, epoch);
+        return;
+    }
+    atomic_store(&g_mfx_cam_active, 0);
+    atomic_store(&g_mfx_ui_active, 0);
 
     if (!fg_me_ensure(dev, (int)g_w, (int)g_h, motion_rung)) {
         // A rung the Media Engine will not build for this frame is not asked for again.
@@ -1590,7 +1864,7 @@ static void fg_mfx_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
 // ---- Engine choice and pair launching -----------------------------------------------------------
 
 static int fg_choose_engine(void) {
-    int forced = fg_env_engine();
+    int forced = fg_preferred_engine();
     // Wait for ANE compilation (~0.5-1s) instead of allocating ~130 MB of MetalFX textures
     // on 8 GB Macs while ANE is still building.
     int ane_pending = g_ane_supported && forced != FG_ENGINE_METALFX &&
@@ -1663,7 +1937,7 @@ static void fg_after_capture(uint64_t prev_seq, uint64_t curr_seq, int prev_slot
     if (curr_seq != prev_seq + 1) fg_cut_reset();
     // A session that is not there yet (or was replaced by a resize) is built beside the frames
     // MetalFX carries.
-    if (g_ane_supported && fg_env_engine() != FG_ENGINE_METALFX && !atomic_load(&g_ane_ready) &&
+    if (g_ane_supported && fg_preferred_engine() != FG_ENGINE_METALFX && !atomic_load(&g_ane_ready) &&
         !atomic_load(&g_ane_building) && fg_now() >= atomic_load(&g_ane_disabled_until)) {
         fg_ane_build(g_dev, (int)g_w, (int)g_h, g_ane_next_rung);
     }
@@ -1708,10 +1982,12 @@ static void fg_after_capture(uint64_t prev_seq, uint64_t curr_seq, int prev_slot
 // ---- Presentation -------------------------------------------------------------------------------
 
 static void fg_encode_blend(id<MTLCommandBuffer> cmd, id<MTLTexture> gen_tex, id<MTLTexture> gen_luma,
-                            id<MTLTexture> gen_chroma, int prev_slot, int curr_slot, id<MTLTexture> drawable) {
+                            id<MTLTexture> gen_chroma, int prev_slot, int curr_slot,
+                            int ui_composited, id<MTLTexture> drawable) {
     // The Neural Engine's image is 4:2:0 and has to be turned into colour either way; only MetalFX's
-    // BGRA image can be shown without the blend.
-    int blend = fg_blend_enabled() || gen_luma != nil;
+    // BGRA image can be shown without the blend. When MetalFX already composited the HUD natively
+    // via uiTextureComposited=YES, copy it directly without heuristic diff-blending.
+    int blend = (ui_composited && gen_tex && !gen_luma) ? 0 : (fg_blend_enabled() || gen_luma != nil);
     if (blend) {
         float motion = (gen_luma != nil) ? 0.9f : 0.7f;
         id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
@@ -1768,6 +2044,7 @@ static void fg_pipeline_resync(void) {
     fg_release_ext_locked();
     fg_cut_reset();
     g_mfx_first = 1;
+    g_mfx_last_ui = 0;
     g_mfx_warmup = 0;
     g_mfx_last_curr = 0;
 }
@@ -1779,7 +2056,17 @@ static void fg_release_all(void) {
     fg_release_ext_locked();
     g_epoch++;
     g_ready = 0;
-    for (int i = 0; i < FG_RING_SLOTS; i++) g_ring[i] = nil;
+    for (int i = 0; i < FG_RING_SLOTS; i++) {
+        g_ring[i] = nil;
+        g_ring_depth[i] = nil;
+        g_ring_scene[i] = nil;
+        g_ring_has_ui[i] = 0;
+        memset(&g_ring_cam[i], 0, sizeof(g_ring_cam[i]));
+    }
+    atomic_store(&g_mfx_cam_active, 0);
+    atomic_store(&g_mfx_ui_active, 0);
+    g_mfx_last_ui = 0;
+    g_res_ui_composited = 0;
     for (int i = 0; i < 4; i++) g_cut_buf[i] = nil;
     g_weight_tex = nil;
     g_active = 0;
@@ -1866,7 +2153,7 @@ static int fg_setup_locked(id<MTLDevice> dev, NSUInteger w, NSUInteger h, MTLPix
     atomic_store(&g_mfx_ready, 0);
     // The Neural Engine session is for one size; a new frame size builds a new one.
     g_ane_next_rung = 0;
-    if (g_ane_supported && fg_env_engine() != FG_ENGINE_METALFX) {
+    if (g_ane_supported && fg_preferred_engine() != FG_ENGINE_METALFX) {
         FGSize ladder[4];
         int rungs = fg_ne_ladder((int)w, (int)h, ladder, 4);
         int keep = (rungs > 0 && g_ane_size_valid && g_ane_w == ladder[0].w && g_ane_h == ladder[0].h);
@@ -1885,10 +2172,12 @@ static int fg_setup_locked(id<MTLDevice> dev, NSUInteger w, NSUInteger h, MTLPix
 }
 
 static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> cmd, id<MTLTexture> currTex,
-                                        id<MTLTexture> drawableTex, double interval) FG_API;
+                                        id<MTLTexture> drawableTex, double interval,
+                                        const FNVAppleFGSceneData *scene) FG_API;
 
 static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> cmd, id<MTLTexture> currTex,
-                                        id<MTLTexture> drawableTex, double interval) {
+                                        id<MTLTexture> drawableTex, double interval,
+                                        const FNVAppleFGSceneData *scene) {
     FNVAppleFGOutput out = { FNVAppleFGInactive, nil, 0 };
     os_unfair_lock_lock(&g_lock);
     fg_release_ext_locked();
@@ -1907,7 +2196,7 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
 
     // 1. An image (or 3 images in 4x mode) for the pair ending at the last captured frame.
     int have = 0;
-    int res_engine = 0, res_count = 0, res_prev_slot = 0, res_curr_slot = 0;
+    int res_engine = 0, res_count = 0, res_prev_slot = 0, res_curr_slot = 0, res_ui_composited = 0;
     int res_out[3] = {-1, -1, -1};
     id<MTLTexture> gen_tex = nil;
     id<MTLTexture> gen_luma[3] = {nil, nil, nil};
@@ -1917,6 +2206,7 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
         have = 1;
         res_engine = g_res_engine;
         res_count = g_res_count;
+        res_ui_composited = g_res_ui_composited;
         res_prev_slot = g_res_prev_slot;
         res_curr_slot = g_res_curr_slot;
         gen_tex = g_res_tex;
@@ -1950,14 +2240,19 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
         int active_mult = (res_count == 3) ? 4 : 2;
         if (logged_active_mult != active_mult) {
             logged_active_mult = active_mult;
+            const char *eng_name = (res_engine == FG_ENGINE_ANE)
+                ? "ANE"
+                : (atomic_load(&g_mfx_cam_active)
+                    ? (atomic_load(&g_mfx_ui_active) ? "MetalFX-Cam+UI" : "MetalFX-Cam")
+                    : "MetalFX");
             fprintf(stderr, "[apple-fg] active: %s %dx%d %dx (avg %.1f ms)\n",
-                    res_engine == FG_ENGINE_ANE ? "ANE" : "MetalFX",
+                    eng_name,
                     res_engine == FG_ENGINE_ANE ? g_ane_w : (int)g_w,
                     res_engine == FG_ENGINE_ANE ? g_ane_h : (int)g_h,
                     active_mult,
                     (res_engine == FG_ENGINE_ANE ? g_ane_time : g_mfx_time) * 1000.0);
         }
-        fg_encode_blend(cmd, gen_tex, gen_luma[0], gen_chroma[0], res_prev_slot, res_curr_slot, drawableTex);
+        fg_encode_blend(cmd, gen_tex, gen_luma[0], gen_chroma[0], res_prev_slot, res_curr_slot, res_ui_composited, drawableTex);
         out.status = FNVAppleFGGenerated;
         out.realTex = g_ring[res_curr_slot];
         if (res_count > 1) {
@@ -2036,6 +2331,75 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
                       sourceSize:MTLSizeMake(g_w, g_h, 1)
                         toTexture:g_ring[slot] destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
             [blit endEncoding];
+        }
+        // Capture optional real 3D scene depth + NiCamera snapshot into the same ring slot.
+        g_ring_cam[slot].valid = 0;
+        if (captured && scene && scene->depthTex && scene->depthTex.sampleCount == 1 && g_pso_copy_depth) {
+            if (!g_ring_depth[slot]) {
+                g_ring_depth[slot] = fg_texture(dev, MTLPixelFormatR32Float, g_w, g_h,
+                                                MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+            }
+            if (g_ring_depth[slot]) {
+                id<MTLComputeCommandEncoder> dce = [cmd computeCommandEncoder];
+                if (dce) {
+                    [dce setComputePipelineState:g_pso_copy_depth];
+                    [dce setTexture:scene->depthTex atIndex:0];
+                    [dce setTexture:g_ring_depth[slot] atIndex:1];
+                    [dce dispatchThreadgroups:MTLSizeMake((g_w + 15) / 16, (g_h + 15) / 16, 1)
+                        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                    [dce endEncoding];
+                    if (scene->hasCamera) {
+                        g_ring_cam[slot].valid = 1;
+                        memcpy(g_ring_cam[slot].pos, scene->pos, sizeof(g_ring_cam[slot].pos));
+                        memcpy(g_ring_cam[slot].cam, scene->cam, sizeof(g_ring_cam[slot].cam));
+                    }
+                }
+            }
+        }
+        // Capture optional pre-HUD clean 3D scene color for native MTLFXFrameInterpolator uiTextureComposited=YES.
+        g_ring_has_ui[slot] = 0;
+        if (captured && scene && scene->sceneColorTex && scene->sceneColorTex.sampleCount == 1) {
+            id<MTLTexture> sc = scene->sceneColorTex;
+            if (sc.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB && (sc.usage & MTLTextureUsagePixelFormatView)) {
+                sc = [sc newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+            }
+            id<MTLTexture> raw_bb = scene->rawBackbufTex;
+            if (raw_bb && raw_bb.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB &&
+                (raw_bb.usage & MTLTextureUsagePixelFormatView)) {
+                raw_bb = [raw_bb newTextureViewWithPixelFormat:MTLPixelFormatBGRA8Unorm];
+            }
+            if (sc && sc.pixelFormat == MTLPixelFormatBGRA8Unorm) {
+                if (!g_ring_scene[slot]) {
+                    g_ring_scene[slot] = fg_texture(dev, MTLPixelFormatBGRA8Unorm, g_w, g_h,
+                                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
+                }
+                if (g_ring_scene[slot]) {
+                    if ((!raw_bb || raw_bb == currTex) && sc.width == g_w && sc.height == g_h) {
+                        id<MTLBlitCommandEncoder> sblit = [cmd blitCommandEncoder];
+                        if (sblit) {
+                            [sblit copyFromTexture:sc sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                                        sourceSize:MTLSizeMake(g_w, g_h, 1)
+                                         toTexture:g_ring_scene[slot] destinationSlice:0 destinationLevel:0
+                                 destinationOrigin:MTLOriginMake(0, 0, 0)];
+                            [sblit endEncoding];
+                            g_ring_has_ui[slot] = 1;
+                        }
+                    } else if (raw_bb && g_pso_prepare_scene) {
+                        id<MTLComputeCommandEncoder> sce = [cmd computeCommandEncoder];
+                        if (sce) {
+                            [sce setComputePipelineState:g_pso_prepare_scene];
+                            [sce setTexture:g_ring[slot] atIndex:0];
+                            [sce setTexture:raw_bb atIndex:1];
+                            [sce setTexture:sc atIndex:2];
+                            [sce setTexture:g_ring_scene[slot] atIndex:3];
+                            [sce dispatchThreadgroups:MTLSizeMake((g_w + 15) / 16, (g_h + 15) / 16, 1)
+                                threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                            [sce endEncoding];
+                            g_ring_has_ui[slot] = 1;
+                        }
+                    }
+                }
+            }
         }
     }
     if (captured) {
@@ -2130,7 +2494,7 @@ static BOOL fg_encode_extra_impl(id<MTLCommandBuffer> cmd, int extraIndex, id<MT
     g_ext_yuv[extraIndex] = NULL;
     g_ext_out_index[extraIndex] = -1;
 
-    fg_encode_blend(cmd, nil, luma, chroma, prev_slot, curr_slot, drawableTex);
+    fg_encode_blend(cmd, nil, luma, chroma, prev_slot, curr_slot, 0, drawableTex);
     if (out_index >= 0) {
         [cmd addCompletedHandler:^(id<MTLCommandBuffer> b) {
             (void)b;
@@ -2182,8 +2546,18 @@ void fnv_apple_fg_set_multiplier(int multiplier) {
     atomic_store(&g_multiplier, (multiplier >= 4) ? 4 : 2);
 }
 
+void fnv_apple_fg_set_prefer_metalfx(int prefer) {
+    atomic_store(&g_prefer_metalfx, prefer ? 1 : 0);
+}
+
 FNVAppleFGOutput fnv_apple_fg_present(id<MTLDevice> dev, id<MTLCommandBuffer> cmd, id<MTLTexture> currTex,
                                       id<MTLTexture> drawableTex, double interval) {
+    return fnv_apple_fg_present_with_scene(dev, cmd, currTex, drawableTex, interval, NULL);
+}
+
+FNVAppleFGOutput fnv_apple_fg_present_with_scene(id<MTLDevice> dev, id<MTLCommandBuffer> cmd, id<MTLTexture> currTex,
+                                                 id<MTLTexture> drawableTex, double interval,
+                                                 const FNVAppleFGSceneData *scene) {
     FNVAppleFGOutput none = { FNVAppleFGInactive, nil, 0 };
     if (!dev || !cmd || !currTex || !drawableTex) return none;
     if (!g_init_done) fg_init(dev);
@@ -2207,7 +2581,7 @@ FNVAppleFGOutput fnv_apple_fg_present(id<MTLDevice> dev, id<MTLCommandBuffer> cm
             return none;
         }
         if (atomic_load(&g_pipelines_failed)) return none;
-        return fg_present_impl(dev, cmd, currTex, drawableTex, interval);
+        return fg_present_impl(dev, cmd, currTex, drawableTex, interval, scene);
     }
     return none;
 }
@@ -2240,7 +2614,13 @@ const char *fnv_apple_fg_status(void) {
     static _Thread_local char line[64];
     int engine = atomic_load(&g_status_engine);
     int mult = (engine == FG_ENGINE_ANE && atomic_load(&g_multiplier) == 4) ? 4 : 2;
-    const char *name = engine == FG_ENGINE_ANE ? "ANE" : (engine == FG_ENGINE_METALFX ? "MetalFX" : "inactive");
+    const char *name = engine == FG_ENGINE_ANE
+        ? "ANE"
+        : (engine == FG_ENGINE_METALFX
+            ? (atomic_load(&g_mfx_cam_active)
+                ? (atomic_load(&g_mfx_ui_active) ? "MetalFX-Cam+UI" : "MetalFX-Cam")
+                : "MetalFX")
+            : "inactive");
     snprintf(line, sizeof(line), "%s %dx%d %dx", name, atomic_load(&g_status_w), atomic_load(&g_status_h), mult);
     return line;
 }

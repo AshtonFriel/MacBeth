@@ -588,6 +588,14 @@ void skyrim_havok_tick(void) {
 }
 #endif
 
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION)
+// Fallout 3 / FNV Tick Fix, driven once per rendered frame from present_guest(). rt_dispatch.c
+// supplies the real implementation; the weak no-op below is only a link stub for probe / standalone
+// test builds, because ld64 refuses a weakly-undefined reference.
+extern void rt_fallout_tickfix_present(void) __attribute__((weak));
+__attribute__((weak)) void rt_fallout_tickfix_present(void) {}
+#endif
+
 // Probe omits synchronization shims; the game supplies the strong implementation.
 __attribute__((weak)) void host_sync_diagnostics(CPU *c) { (void)c; }
 static void present_guest(CPU *c, unsigned arguments, const char *interface) {
@@ -599,7 +607,11 @@ static void present_guest(CPU *c, unsigned arguments, const char *interface) {
 #ifdef FNV_GAME_SKYRIM
     skyrim_havok_tick();
 #endif
-    d3d_backend_present(&g_d3d); reap(); RET(c, 0, arguments);
+    d3d_backend_present(&g_d3d); reap();
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION)
+    if (rt_fallout_tickfix_present) rt_fallout_tickfix_present();
+#endif
+    RET(c, 0, arguments);
     if (first) fprintf(stderr,"[checkpoint] first Present returned hresult=0 guest_return=%#x\n",caller);
 }
 static void Swap_Present(CPU *c) { present_guest(c, 6, "swapchain"); }

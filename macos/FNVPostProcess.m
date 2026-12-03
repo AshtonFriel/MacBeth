@@ -41,10 +41,26 @@ extern void fnv_reshade_draw_overlay(void *device, void *cmd_buf, void *target_t
 // libmtld3d.dylib builds and ABI < 3 bridges lack these entry points.
 extern void d3d9_mtld3d_set_depth_capture(int enabled) __attribute__((weak));
 extern void *d3d9_mtld3d_get_present_depth(void) __attribute__((weak));
+extern void d3d9_mtld3d_set_scene_color_capture(int enabled) __attribute__((weak));
+extern void *d3d9_mtld3d_get_present_scene_color(void) __attribute__((weak));
 extern int fnv_reshade_needs_depth(void) __attribute__((weak));
 extern int fnv_reshade_depth_preview(void) __attribute__((weak));
 extern void *fnv_reshade_apply_with_depth(void *device, void *cmd_buf, void *source_tex, void *depth_tex,
                                           double dt_seconds) __attribute__((weak));
+
+// Scene camera snapshots for Apple Frame Gen MetalFX Camera mode (Stage 1).
+// Mirrors Mtld3dSceneCamera layout in upstream/recomp/host/scene_camera.h; weak so probe builds link.
+typedef struct {
+    float view_proj[16];
+    double pos[3];
+    float cam[15];
+    uint32_t has_vp;
+    uint32_t has_cam;
+    uint32_t scene_w;
+    uint32_t scene_h;
+} PPSceneCamera;
+extern int macbeth_scene_camera_supported(void) __attribute__((weak));
+extern int macbeth_scene_camera_consume_present(PPSceneCamera *out) __attribute__((weak));
 
 // ---- Per-device cached pipelines & render targets (presenter thread only) ----------------------
 static id<MTLDevice> pp_dev;
@@ -78,14 +94,17 @@ static double pp_lsfg_ema_dt = 1.0 / 30.0;
 static int pp_logged_active;
 static uint64_t pp_reshade_last_ns;
 static uint64_t pp_overlay_last_ns;
-// Last scene depth capture state sent to mtld3d (-1: not sent since the device changed).
+// Last scene depth / pre-HUD scene color capture state sent to mtld3d (-1: not sent since device changed).
 static int pp_depth_capture_sent = -1;
+static int pp_scene_color_capture_sent = -1;
 
 static void pp_reset_device(id<MTLDevice> dev) {
     if (pp_dev == dev) return;
     pp_dev = dev;
     pp_depth_capture_sent = -1;
+    pp_scene_color_capture_sent = -1;
     if (d3d9_mtld3d_set_depth_capture) d3d9_mtld3d_set_depth_capture(0);
+    if (d3d9_mtld3d_set_scene_color_capture) d3d9_mtld3d_set_scene_color_capture(0);
     pp_blit_pso = nil;
     pp_nearest_samp = nil;
     pp_linear_samp = nil;
@@ -705,12 +724,18 @@ int fnv_mtld3d_present_hook(
         int scene_cas_ran = (d3d9_mtld3d_scene_cas_active && d3d9_mtld3d_scene_cas_active()) ? 1 : 0;
         int cas = (!scene_cas_ran && fnv_graphics_sharpness) ? fnv_graphics_sharpness() : 0;
         if (cas < 0 || cas > 3) cas = 0;
-        int lsfg_on = (fnv_lsfg_mode() > 0);
+        int lsfg_mode_now = fnv_lsfg_mode();
+        int lsfg_on = (lsfg_mode_now > 0);
         // ReShade: both entry points must be linked AND report an active preset
         // with effects toggled on. Weak-linked, so absent in probe builds.
         // The DisplayDepth preview is a ReShade output of its own: it runs with no effects active.
         int depth_preview = (fnv_reshade_depth_preview && fnv_reshade_depth_preview()) ? 1 : 0;
-        int want_depth = (fnv_reshade_needs_depth && fnv_reshade_needs_depth()) ? 1 : 0;
+        int reshade_want_depth = (fnv_reshade_needs_depth && fnv_reshade_needs_depth()) ? 1 : 0;
+        const char *fg_eng_env = getenv("FNV_APPLE_FG_ENGINE");
+        int fg_forces_mfx = (fg_eng_env && (!strcasecmp(fg_eng_env, "metalfx") || !strcasecmp(fg_eng_env, "mfx")));
+        int cam_supported = (macbeth_scene_camera_supported && macbeth_scene_camera_supported()) ? 1 : 0;
+        int fg_want_depth = cam_supported && (lsfg_mode_now == 5 || ((lsfg_mode_now == 3 || lsfg_mode_now == 4) && fg_forces_mfx));
+        int want_depth = (reshade_want_depth || fg_want_depth) ? 1 : 0;
         int reshade_on = 0;
         if (fnv_reshade_is_enabled && fnv_reshade_effects_toggled) {
             reshade_on = fnv_reshade_is_enabled() && fnv_reshade_effects_toggled();
@@ -729,6 +754,11 @@ int fnv_mtld3d_present_hook(
         if (want_depth != pp_depth_capture_sent && d3d9_mtld3d_set_depth_capture) {
             d3d9_mtld3d_set_depth_capture(want_depth);
             pp_depth_capture_sent = want_depth;
+        }
+        int want_scene_color = fg_want_depth ? 1 : 0;
+        if (want_scene_color != pp_scene_color_capture_sent && d3d9_mtld3d_set_scene_color_capture) {
+            d3d9_mtld3d_set_scene_color_capture(want_scene_color);
+            pp_scene_color_capture_sent = want_scene_color;
         }
 
         // Fast-path: nothing active -> let mtld3d run its own native present route.
@@ -848,11 +878,33 @@ int fnv_mtld3d_present_hook(
                 if (slot_dur > 1.0 / 30.0) slot_dur = 1.0 / 30.0;
             }
 
-            // Modes 3 (2x) and 4 (4x) prefer the native Apple engines on macOS 26+; the Vision path
-            // below stays the fallback for older systems and for FNV_APPLE_FG_ENGINE=vision.
-            if ((lsfg_mode == 3 || lsfg_mode == 4) && fnv_apple_fg_is_available(dev)) {
+            // Modes 3 (ANE 2x), 4 (ANE 4x) and 5 (MetalFX Camera 2x) use the native Apple engines on macOS 26+;
+            // the Vision path below stays the fallback for older systems and for FNV_APPLE_FG_ENGINE=vision.
+            if ((lsfg_mode == 3 || lsfg_mode == 4 || lsfg_mode == 5) && fnv_apple_fg_is_available(dev)) {
                 fnv_apple_fg_set_multiplier(fg_mult);
-                FNVAppleFGOutput fg = fnv_apple_fg_present(dev, cb, final_tex, drawable.texture, pp_lsfg_ema_dt);
+                fnv_apple_fg_set_prefer_metalfx(lsfg_mode == 5 ? 1 : 0);
+                FNVAppleFGSceneData fg_scene;
+                const FNVAppleFGSceneData *fg_scene_ptr = NULL;
+                if (fg_want_depth) {
+                    memset(&fg_scene, 0, sizeof(fg_scene));
+                    void *depth_p = d3d9_mtld3d_get_present_depth ? d3d9_mtld3d_get_present_depth() : NULL;
+                    void *scene_color_p = d3d9_mtld3d_get_present_scene_color ? d3d9_mtld3d_get_present_scene_color() : NULL;
+                    PPSceneCamera cam;
+                    int has_cam = (macbeth_scene_camera_consume_present && macbeth_scene_camera_consume_present(&cam)) ? 1 : 0;
+                    if (depth_p || scene_color_p) {
+                        fg_scene.depthTex = (__bridge id<MTLTexture>)depth_p;
+                        fg_scene.sceneColorTex = (__bridge id<MTLTexture>)scene_color_p;
+                        fg_scene.rawBackbufTex = src;
+                        fg_scene.hasCamera = has_cam;
+                        if (has_cam) {
+                            memcpy(fg_scene.pos, cam.pos, sizeof(fg_scene.pos));
+                            memcpy(fg_scene.cam, cam.cam, sizeof(fg_scene.cam));
+                        }
+                        fg_scene_ptr = &fg_scene;
+                    }
+                }
+                FNVAppleFGOutput fg = fnv_apple_fg_present_with_scene(dev, cb, final_tex, drawable.texture,
+                                                                      pp_lsfg_ema_dt, fg_scene_ptr);
                 if (fg.status == FNVAppleFGGenerated) {
                     // The engine drew the first generated image into the drawable and holds any
                     // extra 4x images plus the real frame for phase 1.

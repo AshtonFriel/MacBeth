@@ -8,6 +8,7 @@
 //   +0xdc  NiFrustum l, r, t, b, n, f; the orthographic byte at +0xf4
 // Fallout 3, Oblivion and Skyrim have no camera source yet and report none.
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include <string.h>
 #include "scene_camera.h"
@@ -21,7 +22,72 @@ void macbeth_scene_camera_set_scene_size(uint32_t w, uint32_t h) {
     __atomic_store_n(&g_scene_h, h, __ATOMIC_RELAXED);
 }
 
+// Per-frame camera FIFO handing world-camera snapshots from the guest render thread (Present)
+// to the Metal presenter thread (FNVPostProcess / FNVAppleFG) without racing frame N+1.
+#define CAM_PRESENT_RING 8
+static pthread_mutex_t g_cam_q_mu = PTHREAD_MUTEX_INITIALIZER;
+static Mtld3dSceneCamera g_cam_q[CAM_PRESENT_RING];
+static int g_cam_q_valid[CAM_PRESENT_RING];
+static int g_cam_q_head, g_cam_q_tail, g_cam_q_count;
+static Mtld3dSceneCamera g_world_cam_snap;
+static int g_have_world_cam_snap;
+
+void macbeth_scene_camera_note_clear(uint32_t clear_flags) {
+    // D3DCLEAR_ZBUFFER (2) without D3DCLEAR_TARGET (1): first-person depth clear over the world.
+    if ((clear_flags & 2u) == 0u || (clear_flags & 1u) != 0u) return;
+    if (g_have_world_cam_snap) return;
+    Mtld3dSceneCamera snap;
+    if (macbeth_scene_camera_query(&snap) && snap.has_cam) {
+        g_world_cam_snap = snap;
+        g_have_world_cam_snap = 1;
+    }
+}
+
+void macbeth_scene_camera_capture_present(void) {
+    Mtld3dSceneCamera snap;
+    int valid = 0;
+    if (g_have_world_cam_snap) {
+        snap = g_world_cam_snap;
+        valid = snap.has_cam ? 1 : 0;
+        g_have_world_cam_snap = 0;
+    } else {
+        valid = (macbeth_scene_camera_query(&snap) && snap.has_cam) ? 1 : 0;
+    }
+    pthread_mutex_lock(&g_cam_q_mu);
+    if (g_cam_q_count == CAM_PRESENT_RING) {
+        g_cam_q_head = (g_cam_q_head + 1) % CAM_PRESENT_RING;
+        g_cam_q_count--;
+    }
+    g_cam_q[g_cam_q_tail] = snap;
+    g_cam_q_valid[g_cam_q_tail] = valid;
+    g_cam_q_tail = (g_cam_q_tail + 1) % CAM_PRESENT_RING;
+    g_cam_q_count++;
+    pthread_mutex_unlock(&g_cam_q_mu);
+}
+
+int macbeth_scene_camera_consume_present(Mtld3dSceneCamera *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof *out);
+    int valid = 0;
+    pthread_mutex_lock(&g_cam_q_mu);
+    // If occluded presents were skipped, drop stale entries so camera stays locked to the latest pair.
+    while (g_cam_q_count > 2) {
+        g_cam_q_head = (g_cam_q_head + 1) % CAM_PRESENT_RING;
+        g_cam_q_count--;
+    }
+    if (g_cam_q_count > 0) {
+        *out = g_cam_q[g_cam_q_head];
+        valid = g_cam_q_valid[g_cam_q_head];
+        g_cam_q_head = (g_cam_q_head + 1) % CAM_PRESENT_RING;
+        g_cam_q_count--;
+    }
+    pthread_mutex_unlock(&g_cam_q_mu);
+    return valid && out->has_cam;
+}
+
 #if !defined(FNV_GAME_FALLOUT3) && !defined(FNV_GAME_OBLIVION) && !defined(FNV_GAME_SKYRIM)
+
+int macbeth_scene_camera_supported(void) { return 1; }
 
 #define FNV_SCENE_CAMERA_PTR 0x011f9684u
 
@@ -90,6 +156,8 @@ int macbeth_scene_camera_query(Mtld3dSceneCamera *out) {
 }
 
 #else
+
+int macbeth_scene_camera_supported(void) { return 0; }
 
 int macbeth_scene_camera_query(Mtld3dSceneCamera *out) {
     if (!out) return 0;

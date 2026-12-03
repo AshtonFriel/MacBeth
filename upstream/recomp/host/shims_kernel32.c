@@ -241,7 +241,17 @@ SHIM(GetCurrentProcess_) { RET(c, 0xFFFFFFFFu, 0); }
 SHIM(GetCurrentThread_) { RET(c, 0xFFFFFFFEu, 0); }
 SHIM(GetCurrentProcessId_) { RET(c, (uint32_t)getpid(), 0); }
 SHIM(GetCurrentThreadId_) { RET(c, G32(REG(c, 272) + 0x24) ? G32(REG(c, 272) + 0x24) : 1, 0); }
-SHIM(GetTickCount_) { RET(c, (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ull), 0); }
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION)
+// Secondary BSTimer::Update(GetTickCount()) hook defined in rt_dispatch.c; weak no-op for probes/tests.
+extern void rt_fallout_tickfix_before_gtc(CPU *c, uint32_t ra) __attribute__((weak));
+__attribute__((weak)) void rt_fallout_tickfix_before_gtc(CPU *c, uint32_t ra) { (void)c; (void)ra; }
+#endif
+SHIM(GetTickCount_) {
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION)
+    if (rt_fallout_tickfix_before_gtc) rt_fallout_tickfix_before_gtc(c, G32(REG(c, R_ESP)));
+#endif
+    RET(c, (uint32_t)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1000000ull), 0);
+}
 static pthread_once_t qpc_once = PTHREAD_ONCE_INIT;
 static uint64_t qpc_t0_ns;
 static void qpc_init(void) { qpc_t0_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }

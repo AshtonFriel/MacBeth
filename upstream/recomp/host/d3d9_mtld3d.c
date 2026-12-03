@@ -30,12 +30,19 @@
 __attribute__((weak)) void *fnv_host_view(void) { return NULL; }
 __attribute__((weak)) void fnv_wait_active(void) {}
 __attribute__((weak)) int fnv_display_max_fps(void) { return 0; }
+__attribute__((weak)) int fnv_display_vsync(void) { return -1; }
 __attribute__((weak)) void input_frame_draws(uint64_t n) { (void)n; }
 __attribute__((weak)) void input_script_tick(uint64_t f) { (void)f; }
 extern int fnv_mtld3d_present_hook(uint32_t, void *, void *, void *, void *, void *, void *, uint64_t, void *) __attribute__((weak));
 #ifdef FNV_GAME_SKYRIM
 // Defined in d3d9.c (same binary, except in the standalone mtld3d bridge test build).
 extern void skyrim_havok_tick(void) __attribute__((weak));
+#elif !defined(FNV_GAME_OBLIVION)
+// Fallout 3 / FNV Tick Fix, driven once per rendered frame from after_present_hooks() (defined in
+// rt_dispatch.c). The weak no-op is only a link stub for probe / standalone test builds: ld64
+// refuses a weakly-undefined reference, and a real definition overrides it.
+extern void rt_fallout_tickfix_present(void) __attribute__((weak));
+__attribute__((weak)) void rt_fallout_tickfix_present(void) {}
 #endif
 
 // ---- host dylib loader & MTLD3D_CONFIG ---------------------------------------------------------
@@ -54,9 +61,11 @@ static int g_mode_state = -1; // -1 = unknown, 0 = legacy, 1 = mtld3d
 static void *g_dylib;
 static Direct3DCreate9Fn g_host_create9;
 static Direct3DCreate9ExFn g_host_create9_ex;
-// Optional scene depth exports (NULL when the dylib predates them).
+// Optional scene depth & pre-HUD scene color exports (NULL when the dylib predates them).
 static MtlD3DSetDepthCaptureFn g_host_set_depth_capture;
 static MtlD3DGetPresentDepthFn g_host_get_present_depth;
+static MtlD3DSetDepthCaptureFn g_host_set_scene_color_capture;
+static MtlD3DGetPresentDepthFn g_host_get_present_scene_color;
 // Optional temporal exports (NULL when the dylib predates them).
 static MtlD3DSetTemporalConfigFn g_host_set_temporal_config;
 static MtlD3DSetCameraProviderFn g_host_set_camera_provider;
@@ -211,6 +220,8 @@ static int ensure_loaded(void) {
     }
     g_host_set_depth_capture = (MtlD3DSetDepthCaptureFn)dlsym(g_dylib, "mtld3d_set_depth_capture_enabled");
     g_host_get_present_depth = (MtlD3DGetPresentDepthFn)dlsym(g_dylib, "mtld3d_get_present_depth");
+    g_host_set_scene_color_capture = (MtlD3DSetDepthCaptureFn)dlsym(g_dylib, "mtld3d_set_scene_color_capture_enabled");
+    g_host_get_present_scene_color = (MtlD3DGetPresentDepthFn)dlsym(g_dylib, "mtld3d_get_present_scene_color");
     g_host_set_temporal_config = (MtlD3DSetTemporalConfigFn)dlsym(g_dylib, "mtld3d_set_temporal_config");
     g_host_set_camera_provider = (MtlD3DSetCameraProviderFn)dlsym(g_dylib, "mtld3d_set_camera_provider");
     g_host_get_scene_cas_active = (MtlD3DGetSceneCasActiveFn)dlsym(g_dylib, "mtld3d_get_scene_cas_active");
@@ -228,6 +239,16 @@ void d3d9_mtld3d_set_depth_capture(int enabled) {
 void *d3d9_mtld3d_get_present_depth(void) {
     if (!g_dylib || !g_host_get_present_depth) return NULL;
     return g_host_get_present_depth();
+}
+
+void d3d9_mtld3d_set_scene_color_capture(int enabled) {
+    if (!g_dylib || !g_host_set_scene_color_capture) return;
+    g_host_set_scene_color_capture(enabled != 0);
+}
+
+void *d3d9_mtld3d_get_present_scene_color(void) {
+    if (!g_dylib || !g_host_get_present_scene_color) return NULL;
+    return g_host_get_present_scene_color();
 }
 
 int d3d9_mtld3d_supports_temporal(void) {
@@ -479,6 +500,9 @@ static void pp_guest_to_host(uint32_t g, HostPresentParams *h, uint32_t *out_gue
     h->Flags                  = G32(g + 44);
     h->FullScreen_RefreshRateInHz = 0;
     h->PresentationInterval   = G32(g + 52);
+    int host_vsync = fnv_display_vsync();
+    if (host_vsync == 0) h->PresentationInterval = 0x80000000u; /* D3DPRESENT_INTERVAL_IMMEDIATE */
+    else if (host_vsync > 0 && h->PresentationInterval == 0x80000000u) h->PresentationInterval = 1u;
 }
 
 static void pp_host_to_guest(const HostPresentParams *h, uint32_t g, uint32_t saved_hwnd) {
@@ -848,12 +872,16 @@ static void after_present_hooks(void) {
 #endif
     if (input_script_tick) input_script_tick(g_present_frames);
     if (fnv_wait_active) fnv_wait_active();
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION)
+    if (rt_fallout_tickfix_present) rt_fallout_tickfix_present();
+#endif
 }
 
 static void M_Dev_Present(CPU *c) {
     void *host = unwrap_host(COM_THIS(c));
     if (!host) { RET(c, D3DERR_INVALIDCALL, 5); return; }
     uint32_t sr = ARG(c, 1), dr = ARG(c, 2);
+    macbeth_scene_camera_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *);
     int32_t hr = ((Fn)host_vtbl(host)[17])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL);
     after_present_hooks();
@@ -864,6 +892,7 @@ static void M_Dev_PresentEx(CPU *c) {
     void *host = unwrap_host(COM_THIS(c));
     if (!host) { RET(c, D3DERR_INVALIDCALL, 6); return; }
     uint32_t sr = ARG(c, 1), dr = ARG(c, 2), flags = ARG(c, 5);
+    macbeth_scene_camera_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *, uint32_t);
     int32_t hr = ((Fn)host_vtbl(host)[121])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL, flags);
     after_present_hooks();
@@ -874,6 +903,7 @@ static void M_Swap_Present(CPU *c) {
     void *host = unwrap_host(COM_THIS(c));
     if (!host) { RET(c, D3DERR_INVALIDCALL, 6); return; }
     uint32_t sr = ARG(c, 1), dr = ARG(c, 2), flags = ARG(c, 5);
+    macbeth_scene_camera_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *, uint32_t);
     int32_t hr = ((Fn)host_vtbl(host)[3])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL, flags);
     after_present_hooks();
@@ -896,6 +926,7 @@ static void M_Dev_Clear(CPU *c) {
     void *host = unwrap_host(COM_THIS(c));
     if (!host) { RET(c, D3DERR_INVALIDCALL, 7); return; }
     uint32_t count = ARG(c, 1), rects = ARG(c, 2), flags = ARG(c, 3), color = ARG(c, 4), zb = ARG(c, 5), stencil = ARG(c, 6);
+    macbeth_scene_camera_note_clear(flags);
     float z = 0.0f; memcpy(&z, &zb, 4);
     typedef int32_t (*Fn)(void *, uint32_t, const void *, uint32_t, uint32_t, float, uint32_t);
     int32_t hr = ((Fn)host_vtbl(host)[43])(host, count, rects ? MEM + rects : NULL, flags, color, z, stencil);

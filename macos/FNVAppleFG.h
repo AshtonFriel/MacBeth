@@ -47,6 +47,21 @@ BOOL fnv_apple_fg_is_available(id<MTLDevice> dev);
 // MetalFX always falls back to 2x if the Neural Engine is unavailable.
 void fnv_apple_fg_set_multiplier(int multiplier);
 
+// When non-zero (mode 5: MetalFX Camera), prefer MetalFX Frame Interpolator over the Neural Engine
+// unless overridden by FNV_APPLE_FG_ENGINE.
+void fnv_apple_fg_set_prefer_metalfx(int prefer);
+
+// Optional per-frame 3D scene data for MetalFX Frame Interpolator: real scene depth + NiCamera
+// basis/frustum so motion vectors are computed analytically on the GPU instead of via optical flow.
+typedef struct {
+    __unsafe_unretained id<MTLTexture> depthTex; // Depth32Float or Depth32Float_Stencil8 (sampleCount == 1)
+    __unsafe_unretained id<MTLTexture> sceneColorTex; // Optional clean 3D scene color before HUD (from mtld3d)
+    __unsafe_unretained id<MTLTexture> rawBackbufTex; // Pre-postprocess BackBuffer (scene + HUD, same size as sceneColorTex)
+    int hasCamera;
+    double pos[3]; // camera world position
+    float cam[15]; // dir (0..3), up (3..6), right (6..9), frustum l,r,t,b,n,f (9..15)
+} FNVAppleFGSceneData;
+
 // Encodes the presentation of one captured frame. `cmd` is the game's command buffer (not yet
 // committed); `drawableTex` is the texture the first generated frame is to be drawn into.
 // Must be called from the same thread for every frame, before `cmd` is committed.
@@ -55,6 +70,15 @@ FNVAppleFGOutput fnv_apple_fg_present(id<MTLDevice> dev,
                                       id<MTLTexture> currTex,
                                       id<MTLTexture> drawableTex,
                                       double frameIntervalSec);
+
+// Same as fnv_apple_fg_present(), with optional scene depth + camera data for analytical motion
+// vectors in MetalFX Frame Interpolator. Pass NULL for `scene` to use optical flow only.
+FNVAppleFGOutput fnv_apple_fg_present_with_scene(id<MTLDevice> dev,
+                                                 id<MTLCommandBuffer> cmd,
+                                                 id<MTLTexture> currTex,
+                                                 id<MTLTexture> drawableTex,
+                                                 double frameIntervalSec,
+                                                 const FNVAppleFGSceneData *scene);
 
 // Encodes an additional generated frame (`extraIndex` in 0 .. extraGenCount - 1) for 4x mode
 // into `drawableTex` on `cmd`. Releases that frame's output slot when `cmd` completes.

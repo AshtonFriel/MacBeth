@@ -1153,22 +1153,25 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.fpsPopup = mkPopup(300);
     [self.fpsPopup addItemWithTitle:@"60 FPS (Default)"]; self.fpsPopup.lastItem.tag = 60;
     [self.fpsPopup addItemWithTitle:@"80 FPS (ProMotion)"]; self.fpsPopup.lastItem.tag = 80;
-    [self.fpsPopup addItemWithTitle:@"90 FPS (Havok Fix)"]; self.fpsPopup.lastItem.tag = 90;
-    [self.fpsPopup addItemWithTitle:@"120 FPS (Havok Fix)"]; self.fpsPopup.lastItem.tag = 120;
-    [self.fpsPopup addItemWithTitle:@"Unlocked (Havok Fix)"]; self.fpsPopup.lastItem.tag = 0;
+    [self.fpsPopup addItemWithTitle:@"90 FPS"]; self.fpsPopup.lastItem.tag = 90;
+    [self.fpsPopup addItemWithTitle:@"120 FPS"]; self.fpsPopup.lastItem.tag = 120;
+    [self.fpsPopup addItemWithTitle:@"Unlocked"]; self.fpsPopup.lastItem.tag = 0;
     if (![self.fpsPopup selectItemWithTag:opts.maxFps]) [self.fpsPopup selectItemWithTag:60];
-    self.fpsPopup.toolTip = @"Above 60 FPS enables the dynamic Skyrim Havok Fix (adjusts fMaxTime and fMaxTimeComplex per frame; 120 FPS is the recommended safe maximum). 120 Hz Apple ProMotion panels only step at 60 / 80 / 120 Hz, so 90 FPS rounds down to 80 Hz: pick 80 FPS (ProMotion) for an exact cadence.";
+    self.fpsPopup.toolTip = @"Above 60 FPS automatically enables the dynamic Skyrim Havok Fix (adjusts fMaxTime and fMaxTimeComplex per frame; 120 FPS is the recommended safe maximum). 120 Hz Apple ProMotion panels only step at 60 / 80 / 120 Hz, so 90 FPS rounds down to 80 Hz: pick 80 FPS (ProMotion) for an exact cadence.";
 
     mkLabel(@"Frame Generation:", 271);
     self.lsfgPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 269, 192, 26) pullsDown:NO];
     [cv addSubview:self.lsfgPopup];
     [self.lsfgPopup addItemWithTitle:@"Off"]; self.lsfgPopup.lastItem.tag = 0;
+    [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 2x (Performance)"]; self.lsfgPopup.lastItem.tag = 3;
+    [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 4x (Performance)"]; self.lsfgPopup.lastItem.tag = 4;
+    NSMenuItem *fgSep = [NSMenuItem separatorItem];
+    fgSep.tag = -1;
+    [self.lsfgPopup.menu addItem:fgSep];
     [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Perf)"]; self.lsfgPopup.lastItem.tag = 1;
     [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Quality)"]; self.lsfgPopup.lastItem.tag = 2;
-    [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 2x (Free)"]; self.lsfgPopup.lastItem.tag = 3;
-    [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 4x (Free)"]; self.lsfgPopup.lastItem.tag = 4;
     if (![self.lsfgPopup selectItemWithTag:opts.lsfgMode]) [self.lsfgPopup selectItemWithTag:0];
-    self.lsfgPopup.toolTip = @"Apple Frame Gen 2x / 4x is built-in and free: on macOS 26 or newer it uses Apple's own frame interpolators (Neural Engine via VideoToolbox for 2x and 4x, with MetalFX + Media Engine 2x as a fallback), and on older macOS it falls back to Apple Vision 2x. LSFG 3.1 requires libLSFGBridge.dylib (lsfg-metal) and your own Lossless.dll from Steam (Lossless Scaling).";
+    self.lsfgPopup.toolTip = @"Apple Frame Gen (Performance) is built-in and runs off-GPU on the Neural Engine (macOS 26+, with Apple Vision 2x fallback on older macOS). LSFG 3.1 requires libLSFGBridge.dylib (lsfg-metal) and your own Lossless.dll from Steam (Lossless Scaling).";
 
     self.lsfgDllBtn = [NSButton buttonWithTitle:@"DLL…" target:self action:@selector(chooseLSFGDll:)];
     self.lsfgDllBtn.frame = NSMakeRect(392, 268, 64, 28);

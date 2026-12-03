@@ -316,7 +316,11 @@ static FalloutOptions loadFalloutOptions(void) {
     opts.maxFps = fpsObj ? (int)[fpsObj integerValue] : 60;
     if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 80 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
     id lsfgObj = [ud objectForKey:prefKey(@"LSFGMode")];
+#ifdef FNV_GAME_FALLOUT3
     opts.lsfgMode = lsfgObj ? clampInt((int)[lsfgObj integerValue], 0, 4) : 0;
+#else
+    opts.lsfgMode = lsfgObj ? clampInt((int)[lsfgObj integerValue], 0, 5) : 0;
+#endif
     NSString *savedDll = [ud stringForKey:@"FNVLSFGDllPath"];
     if (savedDll.length > 0) fnv_lsfg_set_dll_path(savedDll.fileSystemRepresentation);
 
@@ -1444,22 +1448,34 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     self.fpsPopup = mkPopup(310 + extraH);
     [self.fpsPopup addItemWithTitle:@"60 FPS (Default)"]; self.fpsPopup.lastItem.tag = 60;
     [self.fpsPopup addItemWithTitle:@"80 FPS (ProMotion)"]; self.fpsPopup.lastItem.tag = 80;
-    [self.fpsPopup addItemWithTitle:@"90 FPS (Physics Fix)"]; self.fpsPopup.lastItem.tag = 90;
-    [self.fpsPopup addItemWithTitle:@"120 FPS (Physics Fix)"]; self.fpsPopup.lastItem.tag = 120;
-    [self.fpsPopup addItemWithTitle:@"Unlocked (Physics Fix)"]; self.fpsPopup.lastItem.tag = 0;
+    [self.fpsPopup addItemWithTitle:@"90 FPS"]; self.fpsPopup.lastItem.tag = 90;
+    [self.fpsPopup addItemWithTitle:@"120 FPS"]; self.fpsPopup.lastItem.tag = 120;
+    [self.fpsPopup addItemWithTitle:@"Unlocked"]; self.fpsPopup.lastItem.tag = 0;
     if (![self.fpsPopup selectItemWithTag:opts.maxFps]) [self.fpsPopup selectItemWithTag:60];
-    self.fpsPopup.toolTip = @"Above 60 FPS enables the native Havok High FPS Physics Fix (120 FPS is the recommended safe maximum). 120 Hz Apple ProMotion panels only step at 60 / 80 / 120 Hz, so 90 FPS rounds down to 80 Hz: pick 80 FPS (ProMotion) for an exact cadence.";
+    self.fpsPopup.toolTip = @"Native Tick Fix & Havok Physics Fix keep physics and timing accurate at all frame rates (120 FPS is the recommended safe maximum). 120 Hz Apple ProMotion panels only step at 60 / 80 / 120 Hz, so 90 FPS rounds down to 80 Hz: pick 80 FPS (ProMotion) for an exact cadence.";
 
     mkLabel(@"Frame Generation:", 281 + extraH);
     self.lsfgPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 279 + extraH, 192, 26) pullsDown:NO];
     [cv addSubview:self.lsfgPopup];
     [self.lsfgPopup addItemWithTitle:@"Off"]; self.lsfgPopup.lastItem.tag = 0;
+    [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 2x (Performance)"]; self.lsfgPopup.lastItem.tag = 3;
+#ifndef FNV_GAME_FALLOUT3
+    if (isMtld3dBackend()) {
+        [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 2x (Quality · GPU)"]; self.lsfgPopup.lastItem.tag = 5;
+    }
+#endif
+    [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 4x (Performance)"]; self.lsfgPopup.lastItem.tag = 4;
+    NSMenuItem *fgSep = [NSMenuItem separatorItem];
+    fgSep.tag = -1;
+    [self.lsfgPopup.menu addItem:fgSep];
     [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Perf)"]; self.lsfgPopup.lastItem.tag = 1;
     [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Quality)"]; self.lsfgPopup.lastItem.tag = 2;
-    [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 2x (Free)"]; self.lsfgPopup.lastItem.tag = 3;
-    [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 4x (Free)"]; self.lsfgPopup.lastItem.tag = 4;
     if (![self.lsfgPopup selectItemWithTag:opts.lsfgMode]) [self.lsfgPopup selectItemWithTag:0];
-    self.lsfgPopup.toolTip = @"Apple Frame Gen 2x / 4x is built-in and free: on macOS 26 or newer it uses Apple's own frame interpolators (Neural Engine via VideoToolbox for 2x and 4x, with MetalFX + Media Engine 2x as a fallback), and on older macOS it falls back to Apple Vision 2x. LSFG 3.1 requires libLSFGBridge.dylib (lsfg-metal) and your own Lossless.dll from Steam (Lossless Scaling).";
+#ifdef FNV_GAME_FALLOUT3
+    self.lsfgPopup.toolTip = @"Apple Frame Gen (Performance) is built-in and runs off-GPU on the Neural Engine (macOS 26+). LSFG 3.1 requires libLSFGBridge.dylib and your own Lossless.dll from Steam (Lossless Scaling).";
+#else
+    self.lsfgPopup.toolTip = @"Apple Frame Gen (Performance) runs off-GPU on the Neural Engine (macOS 26+) — recommended for base M1/M2 Macs. Apple Frame Gen 2x (Quality · GPU) runs MetalFX Frame Interpolation on the GPU with real scene depth, camera motion vectors, and native HUD separation — best on stronger Apple Silicon GPUs. LSFG 3.1 requires libLSFGBridge.dylib and your own Lossless.dll from Steam (Lossless Scaling).";
+#endif
 
     self.lsfgDllBtn = [NSButton buttonWithTitle:@"DLL…" target:self action:@selector(chooseLSFGDll:)];
     self.lsfgDllBtn.frame = NSMakeRect(392, 278 + extraH, 64, 28);
@@ -1660,12 +1676,14 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
                 @"fforegroundmousebase":      @[@"fForegroundMouseBase",      @"0"],
                 @"fforegroundmousemult":      @[@"fForegroundMouseMult",      @"4"],
             };
+        NSMutableDictionary *mainDisplay = [@{
+            @"ipresentinterval": @[@"iPresentInterval", opts.vsync ? @1 : @0],
+        } mutableCopy];
         if (opts.fovPreset != 0) {
-            iniSettings[@"display"] = @{
-                @"fdefaultworldfov":     @[@"fDefaultWorldFOV",     [NSString stringWithFormat:@"%.4f", (double)opts.worldFov]],
-                @"fdefault1stpersonfov": @[@"fDefault1stPersonFOV", [NSString stringWithFormat:@"%.4f", (double)opts.firstPersonFov]],
-            };
+            mainDisplay[@"fdefaultworldfov"]     = @[@"fDefaultWorldFOV",     [NSString stringWithFormat:@"%.4f", (double)opts.worldFov]];
+            mainDisplay[@"fdefault1stpersonfov"] = @[@"fDefault1stPersonFOV", [NSString stringWithFormat:@"%.4f", (double)opts.firstPersonFov]];
         }
+        iniSettings[@"display"] = mainDisplay;
         FNVApplyIniSettings(iniLines, iniSettings);
         [[iniLines componentsJoinedByString:@"\n"] writeToFile:mainIni atomically:YES encoding:NSISOLatin1StringEncoding error:NULL];
     }

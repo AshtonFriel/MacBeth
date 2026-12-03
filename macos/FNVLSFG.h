@@ -16,6 +16,9 @@ extern "C" {
 //       MetalFX + the Media Engine, and to VNGenerateOpticalFlowRequest below macOS 26.
 //   4 = Apple Frame Gen 4x (Free). macOS 26+: Neural Engine 4x (3 generated frames per pair),
 //       falling back to 2x if the Neural Engine is unavailable.
+//   5 = Apple Frame Gen 2x (MetalFX Camera). macOS 26+: MetalFX Frame Interpolator fed directly
+//       by real scene depth + NiCamera reprojected motion vectors (falls back to Media Engine
+//       optical flow on menus/loading/games without a camera hook).
 void fnv_lsfg_set_mode(int mode);
 int fnv_lsfg_mode(void);
 void fnv_lsfg_set_dll_path(const char *path);
