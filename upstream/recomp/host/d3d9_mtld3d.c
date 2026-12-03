@@ -55,6 +55,7 @@ typedef void *(*MtlD3DGetPresentDepthFn)(void);
 typedef void (*MtlD3DSetTemporalConfigFn)(const Mtld3dTemporalConfig *);
 typedef void (*MtlD3DSetCameraProviderFn)(Mtld3dCameraProviderFn);
 typedef int (*MtlD3DGetSceneCasActiveFn)(void);
+typedef int (*MtlD3DGetPresentTemporalInfoFn)(Mtld3dPresentTemporalInfo *);
 
 static pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_mode_state = -1; // -1 = unknown, 0 = legacy, 1 = mtld3d
@@ -70,6 +71,7 @@ static MtlD3DGetPresentDepthFn g_host_get_present_scene_color;
 static MtlD3DSetTemporalConfigFn g_host_set_temporal_config;
 static MtlD3DSetCameraProviderFn g_host_set_camera_provider;
 static MtlD3DGetSceneCasActiveFn g_host_get_scene_cas_active;
+static MtlD3DGetPresentTemporalInfoFn g_host_get_present_temporal_info;
 static uint64_t g_present_frames;
 
 static const char *game_tag(void) {
@@ -225,6 +227,7 @@ static int ensure_loaded(void) {
     g_host_set_temporal_config = (MtlD3DSetTemporalConfigFn)dlsym(g_dylib, "mtld3d_set_temporal_config");
     g_host_set_camera_provider = (MtlD3DSetCameraProviderFn)dlsym(g_dylib, "mtld3d_set_camera_provider");
     g_host_get_scene_cas_active = (MtlD3DGetSceneCasActiveFn)dlsym(g_dylib, "mtld3d_get_scene_cas_active");
+    g_host_get_present_temporal_info = (MtlD3DGetPresentTemporalInfoFn)dlsym(g_dylib, "mtld3d_get_present_temporal_info");
     if (g_host_set_camera_provider) g_host_set_camera_provider(macbeth_scene_camera_query);
     push_temporal_config();
     pthread_mutex_unlock(&g_init_mu);
@@ -249,6 +252,13 @@ void d3d9_mtld3d_set_scene_color_capture(int enabled) {
 void *d3d9_mtld3d_get_present_scene_color(void) {
     if (!g_dylib || !g_host_get_present_scene_color) return NULL;
     return g_host_get_present_scene_color();
+}
+
+int d3d9_mtld3d_get_present_temporal_info(Mtld3dPresentTemporalInfo *out) {
+    if (!out) return 0;
+    memset(out, 0, sizeof *out);
+    if (!g_dylib || !g_host_get_present_temporal_info) return 0;
+    return g_host_get_present_temporal_info(out) != 0;
 }
 
 int d3d9_mtld3d_supports_temporal(void) {

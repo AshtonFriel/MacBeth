@@ -11,6 +11,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+static BOOL isMtld3dBackend(void) {
+    const char *r = getenv("FNV_RENDERER");
+    if (r && strcasecmp(r, "legacy") == 0) return NO;
+    const char *envDylib = getenv("FNV_MTLD3D_DYLIB");
+    if (envDylib && envDylib[0] && [NSFileManager.defaultManager fileExistsAtPath:@(envDylib)]) return YES;
+    NSString *fwPath = [NSBundle.mainBundle.privateFrameworksPath stringByAppendingPathComponent:@"libmtld3d.dylib"];
+    return (fwPath && [NSFileManager.defaultManager fileExistsAtPath:fwPath]);
+}
+
 static NSString *prefKey(NSString *suffix) {
     return [GAME_PREF_PREFIX stringByAppendingString:suffix];
 }
@@ -96,7 +105,8 @@ static OblivionOptions loadOblivionOptions(void) {
     if (opts.renderScale < 50u || opts.renderScale > 100u) opts.renderScale = 100u;
     id upObj = [ud objectForKey:prefKey(@"Upscaler")];
     opts.upscaler = upObj ? (int)[upObj integerValue] : 1;
-    if (opts.upscaler < 0 || opts.upscaler > 1) opts.upscaler = 1;
+    int maxUpscaler = isMtld3dBackend() ? 2 : 1;
+    if (opts.upscaler < 0 || opts.upscaler > maxUpscaler) opts.upscaler = 1;
     id shObj = [ud objectForKey:prefKey(@"Sharpness")];
     opts.sharpness = shObj ? clampInt((int)[shObj integerValue], 0, 3) : 0;
     id aaObj = [ud objectForKey:prefKey(@"AntiAliasing")];
@@ -118,7 +128,7 @@ static OblivionOptions loadOblivionOptions(void) {
     opts.maxFps = fpsObj ? (int)[fpsObj integerValue] : 60;
     if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 80 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
     id lsfgObj = [ud objectForKey:prefKey(@"LSFGMode")];
-    opts.lsfgMode = lsfgObj ? clampInt((int)[lsfgObj integerValue], 0, 4) : 0;
+    opts.lsfgMode = lsfgObj ? clampInt((int)[lsfgObj integerValue], 0, 5) : 0;
     NSString *savedDll = [ud stringForKey:@"FNVLSFGDllPath"];
     if (savedDll.length > 0) fnv_lsfg_set_dll_path(savedDll.fileSystemRepresentation);
 
@@ -168,7 +178,8 @@ static OblivionOptions loadOblivionOptions(void) {
     const char *envUp = getenv("FNV_UPSCALER");
     if (envUp && envUp[0]) {
         if (!strcasecmp(envUp, "bilinear") || !strcmp(envUp, "0")) opts.upscaler = 0;
-        else if (!strcasecmp(envUp, "metalfx") || !strcmp(envUp, "1")) opts.upscaler = 1;
+        else if (!strcasecmp(envUp, "metalfx") || !strcasecmp(envUp, "metalfx-spatial") || !strcmp(envUp, "1")) opts.upscaler = 1;
+        else if ((!strcasecmp(envUp, "temporal") || !strcasecmp(envUp, "metalfx-temporal") || !strcmp(envUp, "2")) && isMtld3dBackend()) opts.upscaler = 2;
     }
     const char *envSharp = getenv("FNV_SHARPNESS");
     if (envSharp && envSharp[0]) {
@@ -348,8 +359,15 @@ static void saveOblivionOptions(OblivionOptions opts) {
         if (rh < 480u) rh = 480u;
     }
     BOOL scaled = (rw != self.nativeW || rh != outH);
+    BOOL temporal = scaled && (self.upscalerPopup.selectedItem.tag == 2);
     self.upscalerPopup.enabled = scaled;
-    if (scaled) {
+    if (self.aaPopup) {
+        self.aaPopup.enabled = !temporal;
+    }
+    if (temporal) {
+        self.resPreviewLabel.stringValue = [NSString stringWithFormat:@"Scene: %ux%u → %ux%u (MetalFX Temporal · Native HUD)",
+                                            rw, rh, self.nativeW, outH];
+    } else if (scaled) {
         NSString *up = (self.upscalerPopup.selectedItem.tag == 1) ? @"MetalFX" : @"Bilinear";
         self.resPreviewLabel.stringValue = [NSString stringWithFormat:@"Render: %ux%u → %ux%u (%@)",
                                             rw, rh, self.nativeW, outH, up];
@@ -447,7 +465,8 @@ static void saveOblivionOptions(OblivionOptions opts) {
     const char *envUp = getenv("FNV_UPSCALER");
     if (envUp && envUp[0]) {
         if (!strcasecmp(envUp, "bilinear") || !strcmp(envUp, "0")) opts.upscaler = 0;
-        else if (!strcasecmp(envUp, "metalfx") || !strcmp(envUp, "1")) opts.upscaler = 1;
+        else if (!strcasecmp(envUp, "metalfx") || !strcasecmp(envUp, "metalfx-spatial") || !strcmp(envUp, "1")) opts.upscaler = 1;
+        else if ((!strcasecmp(envUp, "temporal") || !strcasecmp(envUp, "metalfx-temporal") || !strcmp(envUp, "2")) && isMtld3dBackend()) opts.upscaler = 2;
     }
     const char *envSharp = getenv("FNV_SHARPNESS");
     if (envSharp && envSharp[0]) {
@@ -623,9 +642,15 @@ static void saveOblivionOptions(OblivionOptions opts) {
 
     mkLabel(@"Upscaler:", 504 + casH + rsH);
     self.upscalerPopup = mkPopup(502 + casH + rsH);
+    if (isMtld3dBackend()) {
+        [self.upscalerPopup addItemWithTitle:@"MetalFX Temporal"]; self.upscalerPopup.lastItem.tag = 2;
+    }
     [self.upscalerPopup addItemWithTitle:@"MetalFX Spatial"]; self.upscalerPopup.lastItem.tag = 1;
     [self.upscalerPopup addItemWithTitle:@"Bilinear"]; self.upscalerPopup.lastItem.tag = 0;
-    [self.upscalerPopup selectItemWithTag:opts.upscaler];
+    if (![self.upscalerPopup selectItemWithTag:opts.upscaler]) [self.upscalerPopup selectItemWithTag:1];
+    self.upscalerPopup.toolTip = isMtld3dBackend()
+        ? @"MetalFX Temporal upscales the 3D scene with subpixel jitter while keeping the HUD at native resolution (replaces SMAA/FXAA). MetalFX Spatial upscales the final frame."
+        : @"MetalFX Spatial upscales the final frame; Bilinear uses simple linear filtering.";
     self.upscalerPopup.target = self;
     self.upscalerPopup.action = @selector(upscalerChanged:);
 
@@ -709,6 +734,9 @@ static void saveOblivionOptions(OblivionOptions opts) {
     [cv addSubview:self.lsfgPopup];
     [self.lsfgPopup addItemWithTitle:@"Off"]; self.lsfgPopup.lastItem.tag = 0;
     [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 2x (Performance)"]; self.lsfgPopup.lastItem.tag = 3;
+    if (isMtld3dBackend()) {
+        [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 2x (Quality · GPU)"]; self.lsfgPopup.lastItem.tag = 5;
+    }
     [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 4x (Performance)"]; self.lsfgPopup.lastItem.tag = 4;
     NSMenuItem *fgSep = [NSMenuItem separatorItem];
     fgSep.tag = -1;
@@ -716,7 +744,7 @@ static void saveOblivionOptions(OblivionOptions opts) {
     [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Perf)"]; self.lsfgPopup.lastItem.tag = 1;
     [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Quality)"]; self.lsfgPopup.lastItem.tag = 2;
     if (![self.lsfgPopup selectItemWithTag:opts.lsfgMode]) [self.lsfgPopup selectItemWithTag:0];
-    self.lsfgPopup.toolTip = @"Apple Frame Gen (Performance) is built-in and runs off-GPU on the Neural Engine (macOS 26+, with Apple Vision 2x fallback on older macOS). LSFG 3.1 requires libLSFGBridge.dylib (lsfg-metal) and your own Lossless.dll from Steam (Lossless Scaling).";
+    self.lsfgPopup.toolTip = @"Apple Frame Gen (Performance) runs off-GPU on the Neural Engine (macOS 26+) — recommended for base M1/M2 Macs. Apple Frame Gen 2x (Quality · GPU) runs MetalFX Frame Interpolation on the GPU with real scene depth, camera motion vectors, and native HUD separation — best on stronger Apple Silicon GPUs. LSFG 3.1 requires libLSFGBridge.dylib and your own Lossless.dll from Steam (Lossless Scaling).";
 
     self.lsfgDllBtn = [NSButton buttonWithTitle:@"DLL…" target:self action:@selector(chooseLSFGDll:)];
     self.lsfgDllBtn.frame = NSMakeRect(392, 269, 64, 28);

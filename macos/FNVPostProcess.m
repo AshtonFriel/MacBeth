@@ -43,6 +43,16 @@ extern void d3d9_mtld3d_set_depth_capture(int enabled) __attribute__((weak));
 extern void *d3d9_mtld3d_get_present_depth(void) __attribute__((weak));
 extern void d3d9_mtld3d_set_scene_color_capture(int enabled) __attribute__((weak));
 extern void *d3d9_mtld3d_get_present_scene_color(void) __attribute__((weak));
+typedef struct {
+    void *scaler;
+    uint32_t input_width;
+    uint32_t input_height;
+    uint32_t output_width;
+    uint32_t output_height;
+    float jitter_x;
+    float jitter_y;
+} PPPresentTemporalInfo;
+extern int d3d9_mtld3d_get_present_temporal_info(PPPresentTemporalInfo *out) __attribute__((weak));
 extern int fnv_reshade_needs_depth(void) __attribute__((weak));
 extern int fnv_reshade_depth_preview(void) __attribute__((weak));
 extern void *fnv_reshade_apply_with_depth(void *device, void *cmd_buf, void *source_tex, void *depth_tex,
@@ -889,12 +899,21 @@ int fnv_mtld3d_present_hook(
                     memset(&fg_scene, 0, sizeof(fg_scene));
                     void *depth_p = d3d9_mtld3d_get_present_depth ? d3d9_mtld3d_get_present_depth() : NULL;
                     void *scene_color_p = d3d9_mtld3d_get_present_scene_color ? d3d9_mtld3d_get_present_scene_color() : NULL;
+                    PPPresentTemporalInfo tinfo;
+                    int has_tinfo = (d3d9_mtld3d_get_present_temporal_info && d3d9_mtld3d_get_present_temporal_info(&tinfo)) ? 1 : 0;
                     PPSceneCamera cam;
                     int has_cam = (macbeth_scene_camera_consume_present && macbeth_scene_camera_consume_present(&cam)) ? 1 : 0;
                     if (depth_p || scene_color_p) {
                         fg_scene.depthTex = (__bridge id<MTLTexture>)depth_p;
                         fg_scene.sceneColorTex = (__bridge id<MTLTexture>)scene_color_p;
                         fg_scene.rawBackbufTex = src;
+                        if (has_tinfo && tinfo.scaler && tinfo.output_width == final_tex.width && tinfo.output_height == final_tex.height) {
+                            fg_scene.temporalScaler = (__bridge id)tinfo.scaler;
+                            fg_scene.temporalInputW = tinfo.input_width;
+                            fg_scene.temporalInputH = tinfo.input_height;
+                            fg_scene.jitterX = tinfo.jitter_x;
+                            fg_scene.jitterY = tinfo.jitter_y;
+                        }
                         fg_scene.hasCamera = has_cam;
                         if (has_cam) {
                             memcpy(fg_scene.pos, cam.pos, sizeof(fg_scene.pos));

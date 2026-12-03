@@ -6,7 +6,7 @@ on:
       release_tag:
         description: 'GitHub Release tag for libmtld3d-macos-arm64.dylib'
         required: false
-        default: 'mtld3d-v0.15.5-p3'
+        default: 'mtld3d-v0.15.5-p5'
   push:
     branches: [main]
     paths:
@@ -17,8 +17,10 @@ permissions:
   contents: write
 
 env:
-  MTLD3D_BASE_COMMIT: da3caadedf820f0286e3480a8bf37952f41b3e38
-  DEFAULT_RELEASE_TAG: mtld3d-v0.15.5-p3
+  MTLD3D_REPO: https://github.com/pedroh77/mtld3d.git
+  MTLD3D_BRANCH: feat/native-d3d-port
+  MTLD3D_COMMIT: 5acea85f7d05d3f1603fc1883c6b2ce0d9b9b4d2
+  DEFAULT_RELEASE_TAG: mtld3d-v0.15.5-p5
   # mtld3d's Cargo config pins 26.0 for the Wine .so; the native dylib does not
   # need Wine, and the port supports macOS 14, so build with a 14.0 floor.
   MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -41,19 +43,14 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: mtld3d-cargo-${{ runner.os }}-${{ hashFiles('patches/mtld3d/*.patch') }}
+          key: mtld3d-cargo-${{ runner.os }}-${{ env.MTLD3D_COMMIT }}
           restore-keys: |
             mtld3d-cargo-${{ runner.os }}-
 
-      - name: Clone athei/mtld3d PR #1276 and apply local patch series
+      - name: Clone pedroh77/mtld3d (feat/native-d3d-port)
         run: |
-          git clone https://github.com/athei/mtld3d.git mtld3d-src
-          cd mtld3d-src
-          git fetch origin pull/1276/head:feat/native-d3d
-          git checkout -b feat/native-d3d-port "${MTLD3D_BASE_COMMIT}"
-          git config user.name "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git am "${GITHUB_WORKSPACE}"/patches/mtld3d/*.patch
+          git clone --branch "${MTLD3D_BRANCH}" "${MTLD3D_REPO}" mtld3d-src
+          git -C mtld3d-src checkout "${MTLD3D_COMMIT}"
 
       - name: Build native arm64 libd3d9.dylib
         run: |
@@ -63,10 +60,12 @@ jobs:
         run: |
           DYLIB="mtld3d-src/windows/target/native/aarch64-apple-darwin/release/libd3d9.dylib"
           test -f "${DYLIB}"
-          nm -gU "${DYLIB}" | grep -E "Direct3DCreate9|mtld3d_set_present_hook"
+          nm -gU "${DYLIB}" | grep -E "Direct3DCreate9|mtld3d_set_present_hook|scene_color"
           nm -gU "${DYLIB}" | grep -q "_Direct3DCreate9$"
           nm -gU "${DYLIB}" | grep -q "_Direct3DCreate9Ex$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_set_present_hook$"
+          nm -gU "${DYLIB}" | grep -q "_mtld3d_set_scene_color_capture_enabled$"
+          nm -gU "${DYLIB}" | grep -q "_mtld3d_get_present_scene_color$"
           vtool -show-build "${DYLIB}" | grep -q "minos 14.0"
           mkdir -p dist
           cp "${DYLIB}" dist/libmtld3d-macos-arm64.dylib
@@ -87,7 +86,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag || env.DEFAULT_RELEASE_TAG }}
         run: |
-          NOTES="Prebuilt native macOS arm64 mtld3d D3D9->Metal library (athei/mtld3d PR #1276 @ ${MTLD3D_BASE_COMMIT} + patches/mtld3d/*.patch).
+          NOTES="Built from pedroh77/mtld3d@${MTLD3D_COMMIT:0:7} (${MTLD3D_BRANCH}): pre-HUD scene color capture for native MTLFXFrameInterpolator UI separation, mid-frame MetalFX Temporal upscaling, scene-only FidelityFX CAS, mixed-target depth detach, and native Steam Overlay bounds/prime fix.
 
           SHA-256:
           \`\`\`
@@ -103,6 +102,6 @@ jobs:
             gh release create "${TAG}" \
               dist/libmtld3d-macos-arm64.dylib \
               dist/libmtld3d-macos-arm64.dylib.sha256 \
-              --title "mtld3d Native macOS arm64 (${TAG})" \
+              --title "mtld3d v0.15.5-p5 (Pre-HUD Scene Capture + MetalFX Temporal + Scene CAS)" \
               --notes "${NOTES}"
           fi

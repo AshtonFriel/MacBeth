@@ -75,6 +75,9 @@ static id<MTLTexture> g_ring[FG_RING_SLOTS];
 static id<MTLTexture> g_ring_depth[FG_RING_SLOTS];
 static id<MTLTexture> g_ring_scene[FG_RING_SLOTS];
 static int g_ring_has_ui[FG_RING_SLOTS];
+static id g_ring_scaler[FG_RING_SLOTS];
+static NSUInteger g_ring_in_w[FG_RING_SLOTS], g_ring_in_h[FG_RING_SLOTS];
+static float g_ring_jitter_x[FG_RING_SLOTS], g_ring_jitter_y[FG_RING_SLOTS];
 static FGCameraSnap g_ring_cam[FG_RING_SLOTS];
 static int g_ring_head;
 static uint64_t g_cap_seq;
@@ -107,6 +110,7 @@ static _Atomic int g_multiplier = 2;
 static _Atomic int g_prefer_metalfx;
 static _Atomic int g_mfx_cam_active;
 static _Atomic int g_mfx_ui_active;
+static _Atomic int g_mfx_coupled_active;
 
 // Ready result, published by an engine and consumed by the next present.
 static int g_res_valid;
@@ -170,6 +174,8 @@ static _Atomic int g_ane_out_busy[FG_ANE_OUTPUTS];
 static _Atomic int g_mfx_ready;
 static _Atomic double g_mfx_disabled_until;
 static id<MTLFXFrameInterpolator> g_mfx FG_API;
+static id g_mfx_scaler; // strong id<MTLFXFrameInterpolatableScaler> coupled to g_mfx (nil when uncoupled)
+static NSUInteger g_mfx_in_w, g_mfx_in_h;
 static id<MTLTexture> g_mfx_out[FG_MFX_OUTPUTS];
 static _Atomic int g_mfx_out_busy[FG_MFX_OUTPUTS];
 static id<MTLTexture> g_mfx_depth, g_mfx_motion, g_mfx_raw, g_mfx_vectors, g_mfx_dense;
@@ -1416,9 +1422,18 @@ static int fg_me_ensure(id<MTLDevice> dev, int w, int h, int rung) {
     return 1;
 }
 
-static void fg_mfx_ensure_resources(id<MTLDevice> dev, NSUInteger w, NSUInteger h) {
-    if (g_mfx && g_mfx_size_valid) return;
+static void fg_mfx_ensure_resources(id<MTLDevice> dev, NSUInteger in_w, NSUInteger in_h,
+                                    NSUInteger out_w, NSUInteger out_h, id scaler) {
+    if (in_w < 64 || in_h < 64 || in_w > out_w || in_h > out_h) {
+        in_w = out_w;
+        in_h = out_h;
+        scaler = nil;
+    }
+    if (g_mfx && g_mfx_size_valid && g_mfx_in_w == in_w && g_mfx_in_h == in_h && g_mfx_scaler == scaler) return;
     g_mfx = nil;
+    g_mfx_scaler = nil;
+    g_mfx_in_w = 0;
+    g_mfx_in_h = 0;
     for (int i = 0; i < FG_MFX_OUTPUTS; i++) { g_mfx_out[i] = nil; atomic_store(&g_mfx_out_busy[i], 0); }
     MTLFXFrameInterpolatorDescriptor *d = [MTLFXFrameInterpolatorDescriptor new];
     d.colorTextureFormat = MTLPixelFormatBGRA8Unorm;
@@ -1426,25 +1441,36 @@ static void fg_mfx_ensure_resources(id<MTLDevice> dev, NSUInteger w, NSUInteger 
     d.depthTextureFormat = MTLPixelFormatR32Float;
     d.motionTextureFormat = MTLPixelFormatRG16Float;
     d.uiTextureFormat = MTLPixelFormatBGRA8Unorm;
-    d.inputWidth = w;
-    d.inputHeight = h;
-    d.outputWidth = w;
-    d.outputHeight = h;
+    d.inputWidth = in_w;
+    d.inputHeight = in_h;
+    d.outputWidth = out_w;
+    d.outputHeight = out_h;
+    if (scaler) d.scaler = (id<MTLFXFrameInterpolatableScaler>)scaler;
     g_mfx = [d newFrameInterpolatorWithDevice:dev];
+    if (!g_mfx && scaler) {
+        // Fallback cleanly to uncoupled interpolator if the coupled scaler was rejected.
+        scaler = nil;
+        in_w = out_w;
+        in_h = out_h;
+        d.scaler = nil;
+        d.inputWidth = in_w;
+        d.inputHeight = in_h;
+        g_mfx = [d newFrameInterpolatorWithDevice:dev];
+    }
     if (!g_mfx) {
         fprintf(stderr, "[apple-fg] MetalFX frame interpolator unavailable\n");
         atomic_store(&g_mfx_disabled_until, fg_now() + 1e9);
         return;
     }
     for (int i = 0; i < FG_MFX_OUTPUTS; i++) {
-        g_mfx_out[i] = fg_texture(dev, MTLPixelFormatBGRA8Unorm, w, h,
+        g_mfx_out[i] = fg_texture(dev, MTLPixelFormatBGRA8Unorm, out_w, out_h,
                                   MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
     }
-    g_mfx_depth = fg_texture(dev, MTLPixelFormatR32Float, w, h,
+    g_mfx_depth = fg_texture(dev, MTLPixelFormatR32Float, in_w, in_h,
                              MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
-    g_mfx_motion = fg_texture(dev, MTLPixelFormatRG16Float, w, h,
+    g_mfx_motion = fg_texture(dev, MTLPixelFormatRG16Float, in_w, in_h,
                               MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
-    g_mfx_dense = fg_texture(dev, MTLPixelFormatRG16Float, w, h,
+    g_mfx_dense = fg_texture(dev, MTLPixelFormatRG16Float, in_w, in_h,
                              MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
     if (!g_mfx_global) g_mfx_global = [dev newBufferWithLength:16 options:MTLResourceStorageModePrivate];
     g_mfx_raw = nil;
@@ -1455,12 +1481,21 @@ static void fg_mfx_ensure_resources(id<MTLDevice> dev, NSUInteger w, NSUInteger 
         atomic_store(&g_mfx_disabled_until, fg_now() + 1e9);
         return;
     }
+    g_mfx_scaler = scaler;
+    g_mfx_in_w = in_w;
+    g_mfx_in_h = in_h;
     g_mfx_first = 1;
+    g_mfx_last_ui = 0;
     g_mfx_warmup = 0;
     g_mfx_depth_clear = 1;
     atomic_store(&g_mfx_ready, 1);
     atomic_store(&g_mfx_disabled_until, 0.0);
-    fprintf(stderr, "[apple-fg] MetalFX ready (%lux%lu)\n", (unsigned long)w, (unsigned long)h);
+    if (scaler) {
+        fprintf(stderr, "[apple-fg] MetalFX ready (%lux%lu -> %lux%lu, coupled MTLFXTemporalScaler)\n",
+                (unsigned long)in_w, (unsigned long)in_h, (unsigned long)out_w, (unsigned long)out_h);
+    } else {
+        fprintf(stderr, "[apple-fg] MetalFX ready (%lux%lu)\n", (unsigned long)out_w, (unsigned long)out_h);
+    }
 }
 
 static int fg_mfx_available_now(void) {
@@ -1572,15 +1607,17 @@ static void fg_mfx_encode(id<MTLDevice> dev, CVPixelBufferRef vectors, uint64_t 
     [e setBytes:&frame_width length:4 atIndex:1];
     [e dispatchThreadgroups:MTLSizeMake(((NSUInteger)vec_w + 15) / 16, ((NSUInteger)vec_h + 15) / 16, 1)
      threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    // One vector per pixel, expanded from the block field.
+    // One vector per input pixel, expanded from the block field.
     float one = 1.0f;
     float full[2] = { 1.0f, 1.0f };
+    NSUInteger in_w = g_mfx_in_w ? g_mfx_in_w : g_w;
+    NSUInteger in_h = g_mfx_in_h ? g_mfx_in_h : g_h;
     [e setComputePipelineState:g_pso_copy_motion];
     [e setTexture:g_mfx_vectors atIndex:0];
     [e setTexture:g_mfx_dense atIndex:1];
     [e setBytes:&one length:4 atIndex:0];
     [e setBytes:full length:8 atIndex:1];
-    [e dispatchThreadgroups:MTLSizeMake((g_w + 15) / 16, (g_h + 15) / 16, 1)
+    [e dispatchThreadgroups:MTLSizeMake((in_w + 15) / 16, (in_h + 15) / 16, 1)
      threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     [e endEncoding];
 
@@ -1591,10 +1628,13 @@ static void fg_mfx_encode(id<MTLDevice> dev, CVPixelBufferRef vectors, uint64_t 
     g_mfx.motionTexture = g_mfx_dense;
     g_mfx.uiTexture = nil;
     g_mfx.uiTextureComposited = NO;
+    g_mfx.jitterOffsetX = 0.0f;
+    g_mfx.jitterOffsetY = 0.0f;
     g_mfx_last_ui = 0;
     atomic_store(&g_mfx_ui_active, 0);
-    g_mfx.motionVectorScaleX = 1;
-    g_mfx.motionVectorScaleY = 1;
+    atomic_store(&g_mfx_coupled_active, 0);
+    g_mfx.motionVectorScaleX = (float)in_w / (float)(g_w ? g_w : 1);
+    g_mfx.motionVectorScaleY = (float)in_h / (float)(g_h ? g_h : 1);
     g_mfx.depthReversed = NO;
     g_mfx.nearPlane = 0.1f;
     g_mfx.farPlane = 1000.0f;
@@ -1635,11 +1675,19 @@ typedef struct {
 static void fg_mfx_encode_camera(id<MTLDevice> dev, id<MTLTexture> ring_prev, id<MTLTexture> ring_curr,
                                  id<MTLTexture> scene_prev, id<MTLTexture> scene_curr,
                                  int prev_has_ui, int curr_has_ui,
+                                 float curr_jx, float curr_jy,
                                  id<MTLTexture> depth_curr, const FGCameraSnap *prev_cam, const FGCameraSnap *curr_cam,
                                  uint64_t prev_seq, uint64_t curr_seq, int prev_slot, int curr_slot,
                                  double interval, int epoch) {
     (void)dev;
     if (epoch != g_epoch || !g_mfx || !g_mfx_size_valid || !g_pso_cam_motion || !g_mfx_dense) {
+        atomic_store(&g_inflight, 0);
+        return;
+    }
+    NSUInteger in_w = g_mfx_in_w ? g_mfx_in_w : g_w;
+    NSUInteger in_h = g_mfx_in_h ? g_mfx_in_h : g_h;
+    if (depth_curr.width != in_w || depth_curr.height != in_h ||
+        g_mfx_dense.width != in_w || g_mfx_dense.height != in_h) {
         atomic_store(&g_inflight, 0);
         return;
     }
@@ -1694,7 +1742,7 @@ static void fg_mfx_encode_camera(id<MTLDevice> dev, id<MTLTexture> ring_prev, id
     [ce setTexture:depth_curr atIndex:0];
     [ce setTexture:g_mfx_dense atIndex:1];
     [ce setBytes:&u length:sizeof(u) atIndex:0];
-    [ce dispatchThreadgroups:MTLSizeMake((g_w + 15) / 16, (g_h + 15) / 16, 1)
+    [ce dispatchThreadgroups:MTLSizeMake((in_w + 15) / 16, (in_h + 15) / 16, 1)
        threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
     [ce endEncoding];
 
@@ -1709,6 +1757,9 @@ static void fg_mfx_encode_camera(id<MTLDevice> dev, id<MTLTexture> ring_prev, id
         g_mfx.uiTexture = nil;
         g_mfx.uiTextureComposited = NO;
     }
+    int coupled = (g_mfx_scaler != nil) ? 1 : 0;
+    g_mfx.jitterOffsetX = coupled ? curr_jx : 0.0f;
+    g_mfx.jitterOffsetY = coupled ? curr_jy : 0.0f;
     g_mfx.outputTexture = g_mfx_out[out_index];
     g_mfx.depthTexture = depth_curr;
     g_mfx.motionTexture = g_mfx_dense;
@@ -1726,8 +1777,8 @@ static void fg_mfx_encode_camera(id<MTLDevice> dev, id<MTLTexture> ring_prev, id
     static int logged_cam_motion;
     if (!logged_cam_motion) {
         logged_cam_motion = 1;
-        fprintf(stderr, "[apple-fg] MetalFX using real NiCamera motion + depth (%lux%lu, fov=%.1f deg, near=%.2f, far=%.0f)\n",
-                (unsigned long)g_w, (unsigned long)g_h, fov_deg, near_p, far_p);
+        fprintf(stderr, "[apple-fg] MetalFX using real NiCamera motion + depth (%lux%lu -> %lux%lu, fov=%.1f deg, near=%.2f, far=%.0f)\n",
+                (unsigned long)in_w, (unsigned long)in_h, (unsigned long)g_w, (unsigned long)g_h, fov_deg, near_p, far_p);
     }
     static int logged_ui_sep;
     if (use_ui && !logged_ui_sep) {
@@ -1736,6 +1787,7 @@ static void fg_mfx_encode_camera(id<MTLDevice> dev, id<MTLTexture> ring_prev, id
     }
     atomic_store(&g_mfx_cam_active, 1);
     atomic_store(&g_mfx_ui_active, use_ui);
+    atomic_store(&g_mfx_coupled_active, coupled);
 
     double t0 = fg_now();
     [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
@@ -1767,6 +1819,11 @@ static void fg_mfx_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
     id<MTLTexture> scene_curr = g_ring_scene[curr_slot];
     int prev_has_ui = g_ring_has_ui[prev_slot];
     int curr_has_ui = g_ring_has_ui[curr_slot];
+    id curr_scaler = g_ring_scaler[curr_slot];
+    NSUInteger curr_in_w = g_ring_in_w[curr_slot];
+    NSUInteger curr_in_h = g_ring_in_h[curr_slot];
+    float curr_jx = g_ring_jitter_x[curr_slot];
+    float curr_jy = g_ring_jitter_y[curr_slot];
     id<MTLTexture> depth_curr = g_ring_depth[curr_slot];
     FGCameraSnap prev_cam = g_ring_cam[prev_slot];
     FGCameraSnap curr_cam = g_ring_cam[curr_slot];
@@ -1776,13 +1833,19 @@ static void fg_mfx_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
     // Fast path: when both frames have valid 3D NiCamera snapshots and real hardware scene depth,
     // compute exact analytical pixel motion vectors on the GPU and skip VideoToolbox optical flow.
     if (depth_curr && prev_cam.valid && curr_cam.valid && g_pso_cam_motion) {
+        NSUInteger target_in_w = (curr_scaler && curr_in_w >= 64) ? curr_in_w : g_w;
+        NSUInteger target_in_h = (curr_scaler && curr_in_h >= 64) ? curr_in_h : g_h;
+        if (depth_curr.width == target_in_w && depth_curr.height == target_in_h) {
+            fg_mfx_ensure_resources(dev, target_in_w, target_in_h, g_w, g_h, curr_scaler);
+        }
         fg_mfx_encode_camera(dev, ring_prev, ring_curr, scene_prev, scene_curr, prev_has_ui, curr_has_ui,
-                             depth_curr, &prev_cam, &curr_cam,
+                             curr_jx, curr_jy, depth_curr, &prev_cam, &curr_cam,
                              prev_seq, curr_seq, prev_slot, curr_slot, interval, epoch);
         return;
     }
     atomic_store(&g_mfx_cam_active, 0);
     atomic_store(&g_mfx_ui_active, 0);
+    atomic_store(&g_mfx_coupled_active, 0);
 
     if (!fg_me_ensure(dev, (int)g_w, (int)g_h, motion_rung)) {
         // A rung the Media Engine will not build for this frame is not asked for again.
@@ -1874,7 +1937,7 @@ static int fg_choose_engine(void) {
                    (forced != -1 && !fg_ane_available_now() && !ane_pending);
     if (need_mfx && g_mfx_supported && !g_mfx_size_valid && g_w && g_h &&
         fg_now() >= atomic_load(&g_mfx_disabled_until)) {
-        fg_mfx_ensure_resources(g_dev, g_w, g_h);
+        fg_mfx_ensure_resources(g_dev, g_w, g_h, g_w, g_h, nil);
     }
     int result = FG_ENGINE_NONE;
     if (forced == -1) {
@@ -1905,7 +1968,7 @@ static void fg_launch_pair(int engine, uint64_t prev_seq, uint64_t curr_seq, int
     if (engine == FG_ENGINE_ANE) {
         fg_ane_submit(g_dev, prev_seq, curr_seq, prev_slot, curr_slot);
     } else if (engine == FG_ENGINE_METALFX) {
-        if (!g_mfx_size_valid) fg_mfx_ensure_resources(g_dev, g_w, g_h);
+        if (!g_mfx_size_valid) fg_mfx_ensure_resources(g_dev, g_w, g_h, g_w, g_h, nil);
         if (!g_mfx || !g_mfx_size_valid) { atomic_store(&g_inflight, 0); return; }
         fg_mfx_submit(g_dev, prev_seq, curr_seq, prev_slot, curr_slot, interval, motion_rung);
     } else {
@@ -2061,10 +2124,19 @@ static void fg_release_all(void) {
         g_ring_depth[i] = nil;
         g_ring_scene[i] = nil;
         g_ring_has_ui[i] = 0;
+        g_ring_scaler[i] = nil;
+        g_ring_in_w[i] = 0;
+        g_ring_in_h[i] = 0;
+        g_ring_jitter_x[i] = 0.0f;
+        g_ring_jitter_y[i] = 0.0f;
         memset(&g_ring_cam[i], 0, sizeof(g_ring_cam[i]));
     }
     atomic_store(&g_mfx_cam_active, 0);
     atomic_store(&g_mfx_ui_active, 0);
+    atomic_store(&g_mfx_coupled_active, 0);
+    g_mfx_scaler = nil;
+    g_mfx_in_w = 0;
+    g_mfx_in_h = 0;
     g_mfx_last_ui = 0;
     g_res_ui_composited = 0;
     for (int i = 0; i < 4; i++) g_cut_buf[i] = nil;
@@ -2243,7 +2315,9 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
             const char *eng_name = (res_engine == FG_ENGINE_ANE)
                 ? "ANE"
                 : (atomic_load(&g_mfx_cam_active)
-                    ? (atomic_load(&g_mfx_ui_active) ? "MetalFX-Cam+UI" : "MetalFX-Cam")
+                    ? (atomic_load(&g_mfx_coupled_active)
+                        ? (atomic_load(&g_mfx_ui_active) ? "MetalFX-Cam+TAA+UI" : "MetalFX-Cam+TAA")
+                        : (atomic_load(&g_mfx_ui_active) ? "MetalFX-Cam+UI" : "MetalFX-Cam"))
                     : "MetalFX");
             fprintf(stderr, "[apple-fg] active: %s %dx%d %dx (avg %.1f ms)\n",
                     eng_name,
@@ -2332,11 +2406,27 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
                         toTexture:g_ring[slot] destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
             [blit endEncoding];
         }
-        // Capture optional real 3D scene depth + NiCamera snapshot into the same ring slot.
+        // Capture optional real 3D scene depth + NiCamera + coupled MetalFX Temporal scaler metadata.
         g_ring_cam[slot].valid = 0;
+        g_ring_scaler[slot] = nil;
+        g_ring_in_w[slot] = g_w;
+        g_ring_in_h[slot] = g_h;
+        g_ring_jitter_x[slot] = 0.0f;
+        g_ring_jitter_y[slot] = 0.0f;
         if (captured && scene && scene->depthTex && scene->depthTex.sampleCount == 1 && g_pso_copy_depth) {
-            if (!g_ring_depth[slot]) {
-                g_ring_depth[slot] = fg_texture(dev, MTLPixelFormatR32Float, g_w, g_h,
+            NSUInteger dw = g_w, dh = g_h;
+            if (scene->temporalScaler && scene->temporalInputW >= 64 && scene->temporalInputH >= 64 &&
+                scene->temporalInputW <= g_w && scene->temporalInputH <= g_h) {
+                dw = scene->temporalInputW;
+                dh = scene->temporalInputH;
+                g_ring_scaler[slot] = scene->temporalScaler;
+                g_ring_in_w[slot] = dw;
+                g_ring_in_h[slot] = dh;
+                g_ring_jitter_x[slot] = scene->jitterX;
+                g_ring_jitter_y[slot] = scene->jitterY;
+            }
+            if (!g_ring_depth[slot] || g_ring_depth[slot].width != dw || g_ring_depth[slot].height != dh) {
+                g_ring_depth[slot] = fg_texture(dev, MTLPixelFormatR32Float, dw, dh,
                                                 MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
             }
             if (g_ring_depth[slot]) {
@@ -2345,7 +2435,7 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
                     [dce setComputePipelineState:g_pso_copy_depth];
                     [dce setTexture:scene->depthTex atIndex:0];
                     [dce setTexture:g_ring_depth[slot] atIndex:1];
-                    [dce dispatchThreadgroups:MTLSizeMake((g_w + 15) / 16, (g_h + 15) / 16, 1)
+                    [dce dispatchThreadgroups:MTLSizeMake((dw + 15) / 16, (dh + 15) / 16, 1)
                         threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
                     [dce endEncoding];
                     if (scene->hasCamera) {
@@ -2614,13 +2704,19 @@ const char *fnv_apple_fg_status(void) {
     static _Thread_local char line[64];
     int engine = atomic_load(&g_status_engine);
     int mult = (engine == FG_ENGINE_ANE && atomic_load(&g_multiplier) == 4) ? 4 : 2;
-    const char *name = engine == FG_ENGINE_ANE
-        ? "ANE"
-        : (engine == FG_ENGINE_METALFX
-            ? (atomic_load(&g_mfx_cam_active)
-                ? (atomic_load(&g_mfx_ui_active) ? "MetalFX-Cam+UI" : "MetalFX-Cam")
-                : "MetalFX")
-            : "inactive");
+    const char *name = "inactive";
+    if (engine == FG_ENGINE_ANE) {
+        name = "ANE";
+    } else if (engine == FG_ENGINE_METALFX) {
+        int cam = atomic_load(&g_mfx_cam_active);
+        int ui = atomic_load(&g_mfx_ui_active);
+        int taa = atomic_load(&g_mfx_coupled_active);
+        if (cam && taa && ui) name = "MetalFX-Cam+TAA+UI";
+        else if (cam && taa) name = "MetalFX-Cam+TAA";
+        else if (cam && ui) name = "MetalFX-Cam+UI";
+        else if (cam) name = "MetalFX-Cam";
+        else name = "MetalFX";
+    }
     snprintf(line, sizeof(line), "%s %dx%d %dx", name, atomic_load(&g_status_w), atomic_load(&g_status_h), mult);
     return line;
 }

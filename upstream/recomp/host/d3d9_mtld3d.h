@@ -18,6 +18,19 @@ void *d3d9_mtld3d_get_present_depth(void);
 void d3d9_mtld3d_set_scene_color_capture(int enabled);
 void *d3d9_mtld3d_get_present_scene_color(void);
 
+// Live MetalFX Temporal scaler metadata for the frame currently being presented (Stage 3).
+// Populated inside the phase-0 present hook when mtld3d ran MTLFXTemporalScaler on this frame.
+typedef struct {
+    void *scaler; // borrowed id<MTLFXTemporalScaler> (NULL when temporal did not run)
+    uint32_t input_width;
+    uint32_t input_height;
+    uint32_t output_width;
+    uint32_t output_height;
+    float jitter_x;
+    float jitter_y;
+} Mtld3dPresentTemporalInfo;
+int d3d9_mtld3d_get_present_temporal_info(Mtld3dPresentTemporalInfo *out);
+
 // Temporal upscaling (MetalFX Temporal). Optional: supports_temporal() is 0 when the dylib lacks the
 // temporal exports, and the other calls are then no-ops. set_temporal_config(NULL) restores the defaults.
 // The scene camera is reported to libmtld3d through macbeth_scene_camera_query (scene_camera.h).

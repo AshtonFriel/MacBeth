@@ -272,11 +272,7 @@ static void applyPresetDefaults(FalloutOptions *opts, int preset) {
 }
 
 static BOOL temporalUpscalerAvailable(void) {
-#if defined(FNV_GAME_FALLOUT3)
-    return NO;
-#else
     return isMtld3dBackend();
-#endif
 }
 
 static FalloutOptions loadFalloutOptions(void) {
@@ -316,11 +312,7 @@ static FalloutOptions loadFalloutOptions(void) {
     opts.maxFps = fpsObj ? (int)[fpsObj integerValue] : 60;
     if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 80 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
     id lsfgObj = [ud objectForKey:prefKey(@"LSFGMode")];
-#ifdef FNV_GAME_FALLOUT3
-    opts.lsfgMode = lsfgObj ? clampInt((int)[lsfgObj integerValue], 0, 4) : 0;
-#else
     opts.lsfgMode = lsfgObj ? clampInt((int)[lsfgObj integerValue], 0, 5) : 0;
-#endif
     NSString *savedDll = [ud stringForKey:@"FNVLSFGDllPath"];
     if (savedDll.length > 0) fnv_lsfg_set_dll_path(savedDll.fileSystemRepresentation);
 
@@ -1459,11 +1451,9 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     [cv addSubview:self.lsfgPopup];
     [self.lsfgPopup addItemWithTitle:@"Off"]; self.lsfgPopup.lastItem.tag = 0;
     [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 2x (Performance)"]; self.lsfgPopup.lastItem.tag = 3;
-#ifndef FNV_GAME_FALLOUT3
     if (isMtld3dBackend()) {
         [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 2x (Quality · GPU)"]; self.lsfgPopup.lastItem.tag = 5;
     }
-#endif
     [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 4x (Performance)"]; self.lsfgPopup.lastItem.tag = 4;
     NSMenuItem *fgSep = [NSMenuItem separatorItem];
     fgSep.tag = -1;
@@ -1471,11 +1461,7 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Perf)"]; self.lsfgPopup.lastItem.tag = 1;
     [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Quality)"]; self.lsfgPopup.lastItem.tag = 2;
     if (![self.lsfgPopup selectItemWithTag:opts.lsfgMode]) [self.lsfgPopup selectItemWithTag:0];
-#ifdef FNV_GAME_FALLOUT3
-    self.lsfgPopup.toolTip = @"Apple Frame Gen (Performance) is built-in and runs off-GPU on the Neural Engine (macOS 26+). LSFG 3.1 requires libLSFGBridge.dylib and your own Lossless.dll from Steam (Lossless Scaling).";
-#else
     self.lsfgPopup.toolTip = @"Apple Frame Gen (Performance) runs off-GPU on the Neural Engine (macOS 26+) — recommended for base M1/M2 Macs. Apple Frame Gen 2x (Quality · GPU) runs MetalFX Frame Interpolation on the GPU with real scene depth, camera motion vectors, and native HUD separation — best on stronger Apple Silicon GPUs. LSFG 3.1 requires libLSFGBridge.dylib and your own Lossless.dll from Steam (Lossless Scaling).";
-#endif
 
     self.lsfgDllBtn = [NSButton buttonWithTitle:@"DLL…" target:self action:@selector(chooseLSFGDll:)];
     self.lsfgDllBtn.frame = NSMakeRect(392, 278 + extraH, 64, 28);

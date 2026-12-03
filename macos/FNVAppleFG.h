@@ -57,6 +57,11 @@ typedef struct {
     __unsafe_unretained id<MTLTexture> depthTex; // Depth32Float or Depth32Float_Stencil8 (sampleCount == 1)
     __unsafe_unretained id<MTLTexture> sceneColorTex; // Optional clean 3D scene color before HUD (from mtld3d)
     __unsafe_unretained id<MTLTexture> rawBackbufTex; // Pre-postprocess BackBuffer (scene + HUD, same size as sceneColorTex)
+    __unsafe_unretained id temporalScaler; // Optional id<MTLFXFrameInterpolatableScaler> (MTLFXTemporalScaler from mtld3d)
+    uint32_t temporalInputW;
+    uint32_t temporalInputH;
+    float jitterX;
+    float jitterY;
     int hasCamera;
     double pos[3]; // camera world position
     float cam[15]; // dir (0..3), up (3..6), right (6..9), frustum l,r,t,b,n,f (9..15)
