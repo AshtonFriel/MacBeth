@@ -1655,7 +1655,34 @@ static BOOL FNVNxmTargetsOtherGame(FNVNxmLink *link) {
 
 #ifndef FNV_PROBE
 - (void)launchWithSettings:(FNVLaunchSettings)settings {
-    NSScreen *screen = NSScreen.mainScreen ?: NSScreen.screens.firstObject;
+    // Follow whichever monitor the launcher window is currently on so moving the
+    // launcher onto an external display uses that monitor's panel pixels, notch
+    // geometry, refresh rate, and backing scale instead of the startup screen's.
+    NSScreen *screen = (self.optionsWindow && self.optionsWindow.screen)
+        ? self.optionsWindow.screen
+        : (NSScreen.mainScreen ?: NSScreen.screens.firstObject);
+    if (screen) {
+        unsigned nw = 0, nh = 0, bw = 0, bh = 0;
+        detectPhysicalDisplayPixels(screen, &nw, &nh, &bw, &bh);
+        if (nw && nh) {
+            unsigned fullH = nh;
+            if (notchSafeWanted() && !outputSizeOverridden()) {
+                CGFloat points = notchTopInsetPoints(screen);
+                unsigned adjustedH = FNVNotchAdjustedPanelHeight(nh, screen.frame.size.height, points);
+                if (adjustedH < nh) nh = adjustedH;
+            }
+            self.nativeW = nw;
+            self.nativeH = nh;
+            self.fullPanelH = fullH;
+        }
+        if (screen.backingScaleFactor > 0) {
+            self.screenScale = screen.backingScaleFactor;
+        }
+        int hz = [screen respondsToSelector:@selector(maximumFramesPerSecond)]
+            ? (int)screen.maximumFramesPerSecond
+            : 60;
+        if (hz > 0) fnv_display_set_refresh(hz);
+    }
     CGFloat scale = self.screenScale ?: 2.0;
 
     unsigned targetH = (settings.displayMode == FNVDisplayModeBorderlessFullscreen && self.fullPanelH > 0)

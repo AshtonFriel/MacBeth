@@ -113,12 +113,14 @@ int main(void) {
         printf("PASS GetDeviceCaps: MaxTextureWidth=%u\n", G32(caps + 84));
 
         // 4. Render Scale: display-mode enumeration must synthesize the configured render
-        //    resolution as mode 0, otherwise Bethesda's startup check aborts with
-        //    "Your display doesn't support the selected resolution".
+        //    resolution as mode 0 with a consistent refresh rate across EnumAdapterModes and
+        //    GetAdapterDisplayMode (important on external 4K/high-Hz monitors).
         unsigned saved_w = fnv_display_width(), saved_h = fnv_display_height();
-        fnv_display_configure(1714, 1072);
-        CHECK(fnv_display_width() == 1714 && fnv_display_height() == 1072,
-              "fnv_display_configure(1714,1072) applied");
+        int saved_hz = fnv_display_refresh();
+        fnv_display_set_refresh(144);
+        fnv_display_configure_scaled(3840, 2160, 85); // 3264x1836 (non-standard 4K 85% mode)
+        CHECK(fnv_display_width() == 3264 && fnv_display_height() == 1836,
+              "fnv_display_configure_scaled(3840,2160,85) -> 3264x1836");
         uint32_t a_mc[2] = { 0, 22 }; // adapter 0, D3DFMT_X8R8G8B8
         uint32_t nmode = call_com(d3d, 6, a_mc, 2);
         CHECK(nmode > 0, "GetAdapterModeCount(0, D3DFMT_X8R8G8B8) > 0 with scaled render resolution");
@@ -127,10 +129,10 @@ int main(void) {
         uint32_t a_enum0[4] = { 0, 22, 0, dmode };
         hr = call_com(d3d, 7, a_enum0, 4);
         CHECK(hr == 0, "EnumAdapterModes(0, 22, 0) returned D3D_OK");
-        CHECK(G32(dmode) == 1714 && G32(dmode + 4) == 1072,
-              "EnumAdapterModes mode 0 reports the scaled render resolution 1714x1072");
-        CHECK(G32(dmode + 8) > 0 && G32(dmode + 12) == 22,
-              "EnumAdapterModes mode 0 has a refresh rate and X8R8G8B8 format");
+        CHECK(G32(dmode) == 3264 && G32(dmode + 4) == 1836,
+              "EnumAdapterModes mode 0 reports the scaled render resolution 3264x1836");
+        CHECK(G32(dmode + 8) == 144 && G32(dmode + 12) == 22,
+              "EnumAdapterModes mode 0 reports 144Hz refresh and X8R8G8B8 format");
         if (nmode > 1) {
             memset(MEM + dmode, 0, 16);
             uint32_t a_enum1[4] = { 0, 22, 1, dmode };
@@ -141,10 +143,11 @@ int main(void) {
         uint32_t a_dm[2] = { 0, dmode };
         hr = call_com(d3d, 8, a_dm, 2);
         CHECK(hr == 0, "GetAdapterDisplayMode(0) returned D3D_OK");
-        CHECK(G32(dmode) == 1714 && G32(dmode + 4) == 1072,
-              "GetAdapterDisplayMode reports the scaled render resolution 1714x1072");
-        printf("PASS GetAdapterModeCount=%u, EnumAdapterModes[0]=1714x1072, GetAdapterDisplayMode=1714x1072\n",
+        CHECK(G32(dmode) == 3264 && G32(dmode + 4) == 1836 && G32(dmode + 8) == 144,
+              "GetAdapterDisplayMode reports matching 3264x1836@144Hz");
+        printf("PASS GetAdapterModeCount=%u, EnumAdapterModes[0]=3264x1836@144Hz, GetAdapterDisplayMode=3264x1836@144Hz\n",
                nmode);
+        fnv_display_set_refresh(saved_hz);
         fnv_display_configure(saved_w, saved_h);
 
         // 4b. CreateDevice (slot 16) with Windowed=FALSE (0) -> bridge rewrites to TRUE

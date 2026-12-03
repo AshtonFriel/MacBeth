@@ -652,7 +652,7 @@ static void M_D3D_GetAdapterDisplayMode(CPU *c) {
     if (hr >= 0 && adapter == 0 && fnv_display_width() && fnv_display_height()) {
         P32(out_g + 0, fnv_display_width());
         P32(out_g + 4, fnv_display_height());
-        if (!G32(out_g + 8)) P32(out_g + 8, display_mode_refresh());
+        P32(out_g + 8, display_mode_refresh());
         if (!G32(out_g + 12)) P32(out_g + 12, 22u);
     }
     RET(c, (uint32_t)hr, 3);
@@ -705,6 +705,7 @@ static void M_D3D_GetAdapterDisplayModeEx(CPU *c) {
     if (hr >= 0 && adapter == 0 && fnv_display_width() && fnv_display_height()) {
         P32(out_g + 4, fnv_display_width());
         P32(out_g + 8, fnv_display_height());
+        P32(out_g + 12, display_mode_refresh());
     }
     RET(c, (uint32_t)hr, 4);
 }
@@ -765,6 +766,7 @@ static void M_Dev_GetDisplayMode(CPU *c) {
     if (hr >= 0 && swap == 0 && fnv_display_width() && fnv_display_height()) {
         P32(out_g + 0, fnv_display_width());
         P32(out_g + 4, fnv_display_height());
+        P32(out_g + 8, display_mode_refresh());
     }
     RET(c, (uint32_t)hr, 3);
 }
