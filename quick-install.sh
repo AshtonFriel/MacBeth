@@ -7,7 +7,7 @@
 # macOS bundle ("Fallout New Vegas.app", "Fallout 3.app", "Skyrim.app", or
 # "Oblivion.app").
 #
-# Usage: quick-install.sh [--game fnv|fallout3|skyrim|oblivion] [--download|--download-steam|--download-gog] [--lang <code|name>] [--dmg] [--keep-cache] [--keep-ghidra] [--unpack-drm] [--no-steam] [--with-steam] [-h|--help] [game_path]
+# Usage: quick-install.sh [--game fnv|fallout3|skyrim|oblivion] [--download|--download-steam|--download-gog] [--lang <code|name>] [--dmg] [--keep-cache] [--keep-ghidra] [--unpack-drm] [--no-steam] [--with-steam] [--steam-cloud] [-h|--help] [game_path]
 #   --game <id>       select game explicitly: fnv, fallout3, skyrim, or oblivion
 #                     (default: auto-detect; a numbered menu appears when several are found)
 #   --download        download your Windows copy interactively from Steam or GOG
@@ -21,6 +21,7 @@
 #   --unpack-drm      unattended: allow downloading Steamless + Mono to strip SteamStub DRM
 #   --no-steam        keep Steam builds in offline mode (skip Steam launcher, overlay & libsteam_api.dylib; already default for Fallout 3 and Oblivion)
 #   --with-steam      opt into Steam launcher & Overlay for Fallout 3 / Oblivion Steam builds (off by default)
+#   --steam-cloud     opt into native Steam Cloud via Steam Play (auto-creates appmanifest; enables --with-steam for Oblivion; requires Bridgeplay/NotProton)
 #   -h, --help        show help text and exit
 #   game_path         optional GOG installer (.exe), folder containing FalloutNV.exe,
 #                     Fallout3.exe, TESV.exe, or Oblivion.exe + Data/, or an existing app bundle.
@@ -242,6 +243,9 @@ Options:
   --unpack-drm                  Unattended: strip SteamStub DRM with Steamless + Mono
   --no-steam                    Keep Steam builds offline (skip launcher & overlay)
   --with-steam                  Enable Steam launcher & Overlay for Fallout 3 / Oblivion Steam
+  --steam-cloud                 Opt into native Steam Cloud via Steam Play (creates stub
+                                  appmanifest; enables --with-steam for Oblivion; requires
+                                  an external Steam Play unlocker such as Bridgeplay/NotProton)
   --mtld3d-dylib <path>         Use a local prebuilt libmtld3d.dylib instead of downloading
   --no-mtld3d                   Skip bundling mtld3d (build with legacy Metal backend only)
   -h, --help                    Show this help message and exit
@@ -271,6 +275,8 @@ KEEP_GHIDRA=no
 UNPACK_DRM=no
 NO_STEAM=no
 WITH_STEAM=no
+STEAM_CLOUD=no
+FALLOUT3_CLOUD_WARNED=no
 GAME_ID=""
 GAME_ARG=""
 LANG_RAW=""
@@ -298,6 +304,7 @@ while [ $# -gt 0 ]; do
 		--unpack-drm) UNPACK_DRM=yes ;;
 		--no-steam) NO_STEAM=yes ;;
 		--with-steam) WITH_STEAM=yes ;;
+		--steam-cloud) STEAM_CLOUD=yes ;;
 		--no-mtld3d) NO_MTLD3D=yes ;;
 		--mtld3d-dylib)
 			shift
@@ -457,6 +464,27 @@ if [ "$DOWNLOAD_MODE" = steam ] && [ "$GAME_ID" = oblivion ]; then
 fi
 if [ "$DOWNLOAD_MODE" = steam ] && [ "$GAME_ID" = fnv ] && [ "$LANG_CODE" = ja ]; then
 	validate_download_language steam fnv 22380
+fi
+warn_fallout3_no_steam_cloud() {
+	[ "$FALLOUT3_CLOUD_WARNED" = yes ] && return 0
+	FALLOUT3_CLOUD_WARNED=yes
+	STEAM_CLOUD=no
+	if [ "$WITH_STEAM" = yes ]; then
+		warn "Fallout 3 does not support Steam Cloud on Steam; ignoring --steam-cloud."
+	else
+		warn "Fallout 3 does not support Steam Cloud on Steam; ignoring --steam-cloud (pass --with-steam if you want Steam Overlay & playtime tracking)."
+	fi
+}
+
+if [ "$STEAM_CLOUD" = yes ] && [ "$NO_STEAM" = yes ]; then
+	die "Cannot combine --steam-cloud with --no-steam (Steam Cloud requires Steam integration)."
+fi
+if [ "$STEAM_CLOUD" = yes ] && [ "$DOWNLOAD_MODE" = gog ]; then
+	warn "--steam-cloud only applies to Steam builds; ignoring it for --download-gog."
+	STEAM_CLOUD=no
+fi
+if [ "$STEAM_CLOUD" = yes ] && [ "$GAME_ID" = fallout3 ]; then
+	warn_fallout3_no_steam_cloud
 fi
 if [ -n "$DOWNLOAD_MODE" ] && [ ! -t 0 ]; then
 	die "--download requires an interactive terminal (Steam/GOG login requires interactive prompts)."
@@ -905,6 +933,9 @@ select_steam_download_target() {
 download_game_via_steamcmd() {
 	select_steam_download_target
 	validate_download_language steam "$STEAM_DL_GAME" "$STEAM_DL_APPID"
+	if [ "$STEAM_CLOUD" = yes ] && [ "$STEAM_DL_GAME" = fallout3 ]; then
+		warn_fallout3_no_steam_cloud
+	fi
 
 	ensure_brew_in_path
 	if ! command -v steamcmd >/dev/null 2>&1; then
@@ -1809,6 +1840,9 @@ else
 fi
 
 ok "Found $GAME_LABEL game files at: $ASSET_SRC"
+if [ "$STEAM_CLOUD" = yes ] && [ "$GAME_ID" = fallout3 ]; then
+	warn_fallout3_no_steam_cloud
+fi
 
 EXE_PATH="$ASSET_SRC/$GAME_EXE_NAME"
 
@@ -2164,7 +2198,7 @@ else
 	fi
 	if [ -n "$SYM_DIR" ] && [ -f "$SYM_DIR/functions.tsv" ]; then
 		ok "Using precomputed function & jump-table metadata ($SYM_DIR)"
-		rm -rf "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.gpr" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.rep"
+		rm -rf "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.gpr" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.rep" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.lock" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.lock~"
 		run_logged_task "Disassembling & exporting P-code (~1 min, no Ghidra auto-analysis)" "$TRANS_WORK/ghidra-console.log" \
 			env XDG_CONFIG_HOME="$GHIDRA_CONFIG" GHIDRA_HEADLESS_MAXMEM=4G "$HEADLESS" "$GHIDRA_PROJ" "$GHIDRA_PROJ_NAME" \
 			-import "$EXE_PATH" -noanalysis \
@@ -2190,7 +2224,7 @@ else
 		fi
 
 		if [ ! -f "$GHIDRA_PROJ/ghidra.done" ]; then
-			rm -rf "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.gpr" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.rep"
+			rm -rf "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.gpr" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.rep" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.lock" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.lock~"
 			printf '  %sRunning Ghidra import & auto-analysis (heap %s, first run only)...%s\n' "$DIM" "$GHIDRA_HEADLESS_MAXMEM" "$RESET"
 			run_logged_task "Ghidra import & analysis ($EXE_NAME)" "$TRANS_WORK/ghidra-console.log" \
 				env XDG_CONFIG_HOME="$GHIDRA_CONFIG" "$HEADLESS" "$GHIDRA_PROJ" "$GHIDRA_PROJ_NAME" -import "$EXE_PATH" \
@@ -2287,8 +2321,9 @@ elif [ "$GAME_ID" = skyrim ]; then
 	fi
 elif [ "$GAME_ID" = oblivion ]; then
 	STEAM_DEFAULT_APPID="22330"
-	# Oblivion has no Steam achievements and Steam Auto-Cloud does not sync standalone macOS bundles;
-	# build standalone offline by default (pass --with-steam for Steam Overlay & playtime tracking).
+	# Oblivion has no Steam achievements and Steam Auto-Cloud requires Steam Play (--steam-cloud);
+	# build standalone offline by default unless --with-steam or --steam-cloud is passed.
+	[ "$STEAM_CLOUD" = yes ] && WITH_STEAM=yes
 	[ "$WITH_STEAM" = yes ] && [ "$NO_STEAM" != yes ] && WANT_STEAM=yes
 	if [ "$WANT_STEAM" = yes ] && { [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ] || [ "$(game_channel "$ASSET_SRC")" = Steam ]; }; then
 		STEAM_ELIGIBLE=yes
@@ -2353,6 +2388,10 @@ elif [ "$GAME_ID" = fallout3 ] && [ "$NO_STEAM" != yes ] && [ "$ACTUAL_SHA" = "$
 	ok "Building Fallout 3 standalone offline (default; pass --with-steam for Steam Overlay)"
 elif [ "$GAME_ID" = oblivion ] && [ "$NO_STEAM" != yes ] && { [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ] || [ "$(game_channel "$ASSET_SRC")" = Steam ]; }; then
 	ok "Building Oblivion standalone offline (default; pass --with-steam for Steam Overlay)"
+fi
+if [ "$STEAM_CLOUD" = yes ] && [ "$STEAM_ELIGIBLE" != yes ]; then
+	warn "--steam-cloud only applies to Steam builds (this copy is not a Steam build); ignoring --steam-cloud."
+	STEAM_CLOUD=no
 fi
 
 MTLD3D_BUILD_ARGS=()
@@ -2633,6 +2672,81 @@ print_post_install_notes() {
 	printf '\n'
 }
 
+STEAM_CLOUD_CONFIGURED=no
+STEAM_CLOUD_SAVES_LINKED=no
+STEAM_PLAY_UNLOCKER_FOUND=no
+
+detect_steam_play_unlocker() {
+	local app_cand
+	for app_cand in \
+		"/Applications/NotProton.app" "$HOME/Applications/NotProton.app" \
+		"/Applications/Bridgeplay.app" "$HOME/Applications/Bridgeplay.app" \
+		"/Applications/Protium.app" "$HOME/Applications/Protium.app"; do
+		if [ -d "$app_cand" ]; then
+			STEAM_PLAY_UNLOCKER_FOUND=yes
+			return 0
+		fi
+	done
+	local compat_log="$HOME/Library/Application Support/Steam/logs/compat_log.txt"
+	if [ -f "$compat_log" ]; then
+		local last_state
+		last_state="$(grep -E 'Disabling compatibility layer|Registered compatibility tool|SessionPlay' "$compat_log" 2>/dev/null | tail -n 1 || true)"
+		if [ -n "$last_state" ] && [[ "$last_state" != *"Disabling compatibility layer"* ]]; then
+			STEAM_PLAY_UNLOCKER_FOUND=yes
+			return 0
+		fi
+	fi
+	return 1
+}
+
+setup_steam_cloud() {
+	[ "$STEAM_CLOUD" = yes ] && [ "$STEAM_ELIGIBLE" = yes ] && [ -n "${STEAM_APPID:-}" ] || return 0
+	local steam_play_py="$SCRIPT_DIR/tools/steam_play.py"
+	[ -f "$steam_play_py" ] || { warn "tools/steam_play.py not found; skipping --steam-cloud setup."; return 0; }
+	if python3 "$steam_play_py" add "$GAME_ID" \
+		--app "$DEST_DIR/$APP_NAME.app" \
+		--appid "$STEAM_APPID" \
+		--create-manifest \
+		--language "$STEAM_LANG" \
+		--force; then
+		STEAM_CLOUD_CONFIGURED=yes
+		ok "Configured Steam Play tool (macbeth_proton) & stub appmanifest_${STEAM_APPID}.acf"
+		if [ -d "$HOME/Library/Application Support/Steam/steamapps/compatdata/$STEAM_APPID/pfx" ]; then
+			if python3 "$steam_play_py" link-saves "$GAME_ID" --appid "$STEAM_APPID"; then
+				STEAM_CLOUD_SAVES_LINKED=yes
+			fi
+		fi
+	else
+		warn "Could not finish Steam Cloud setup (ensure Steam has been opened once while logged in so appinfo.vdf exists)."
+		printf '    You can retry later with:\n'
+		printf '      python3 "%s" add %s --app "%s" --appid %s --create-manifest\n' \
+			"$steam_play_py" "$GAME_ID" "$DEST_DIR/$APP_NAME.app" "$STEAM_APPID"
+	fi
+	detect_steam_play_unlocker || true
+}
+
+print_steam_cloud_notes() {
+	[ "$STEAM_CLOUD_CONFIGURED" = yes ] || return 0
+	printf '\n  %sSteam Cloud (Steam Play — opt-in):%s\n' "$BOLD" "$RESET"
+	if [ "$STEAM_PLAY_UNLOCKER_FOUND" != yes ]; then
+		warn "No macOS Steam Play unlocker detected."
+		printf '    Steam for macOS hides Steam Play compatibility tools by default, so native\n'
+		printf '    Steam Cloud requires an external Steam Play unlocker such as:\n'
+		printf '      • Bridgeplay (free, no CrossOver needed): https://github.com/raymondchins/Bridgeplay\n'
+		printf '      • NotProton (or CrossOver Steam Play patch)\n'
+	fi
+	printf '    1. Quit Steam completely and reopen it so it loads appmanifest_%s.acf and macbeth_proton.\n' "$STEAM_APPID"
+	printf '    2. In Steam → %s → Properties → Compatibility → check Force specific Steam Play\n' "$APP_NAME"
+	printf '       compatibility tool and select "MacBeth (Native Apple Silicon)".\n'
+	if [ "$STEAM_CLOUD_SAVES_LINKED" = yes ]; then
+		printf '    3. Saves are already symlinked to Steam compatdata — launch from Steam to sync.\n'
+	else
+		printf '    3. Launch once from Steam so Steam creates compatdata & downloads existing cloud saves,\n'
+		printf '       then link your saves folder:\n'
+		printf '         python3 "%s/tools/steam_play.py" link-saves %s --appid %s\n' "$SCRIPT_DIR" "$GAME_ID" "$STEAM_APPID"
+	fi
+}
+
 mkdir -p "$DEST_DIR"
 if [ "$WANT_DMG" = no ]; then
 	rm -rf "$DEST_DIR/$APP_NAME.app"
@@ -2642,10 +2756,12 @@ if [ "$WANT_DMG" = no ]; then
 	[ -x "$LSREG" ] && "$LSREG" -f "$DEST_DIR/$APP_NAME.app" >/dev/null 2>&1 || true
 	cleanup_source_leftovers
 	cleanup_build_cache
+	setup_steam_cloud
 	ok "Placed $APP_NAME.app in $DEST_DIR"
 	printf '\n%s✔ Done!%s %s is ready.\n' "$GREEN$BOLD" "$RESET" "$DEST_DIR/$APP_NAME.app"
 	printf '  Double-click it in Applications (or Launchpad/Spotlight) to play.\n'
 	printf '  Saves & INIs live in ~/Library/Application Support/%s/\n' "$GAME_SUPPORT_DIR"
+	print_steam_cloud_notes
 	print_post_install_notes
 	open -R "$DEST_DIR/$APP_NAME.app" 2>/dev/null || true
 	exit 0
@@ -2666,6 +2782,10 @@ GDATA=""
 cleanup_source_leftovers
 cleanup_build_cache
 ok "Created $DEST_DIR/$APP_NAME.dmg"
+if [ "$STEAM_CLOUD" = yes ] && [ "$STEAM_ELIGIBLE" = yes ] && [ -n "${STEAM_APPID:-}" ]; then
+	printf '  Note (--steam-cloud + --dmg): after copying %s.app to ~/Applications, run:\n' "$APP_NAME"
+	printf '    python3 "%s/tools/steam_play.py" add %s --appid %s --create-manifest\n' "$SCRIPT_DIR" "$GAME_ID" "$STEAM_APPID"
+fi
 print_post_install_notes
 open -R "$DEST_DIR/$APP_NAME.dmg" 2>/dev/null || true
 }

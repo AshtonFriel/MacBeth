@@ -194,12 +194,13 @@ def find_ffmpeg():
     return None
 
 
-def _macho_deps_and_rpaths(path):
-    """Return (install_id, deps, rpaths) parsed from otool for a Mach-O binary."""
-    id_lines = subprocess.check_output(['otool', '-D', str(path)], text=True).splitlines()
+def _macho_deps_and_rpaths(path, arch='arm64'):
+    """Return (install_id, deps, rpaths) parsed from otool for the target Mach-O slice."""
+    arch_args = ['-arch', arch] if arch else []
+    id_lines = subprocess.check_output(['otool', *arch_args, '-D', str(path)], text=True).splitlines()
     install_id = id_lines[1].strip() if len(id_lines) > 1 else None
 
-    l_lines = subprocess.check_output(['otool', '-L', str(path)], text=True).splitlines()
+    l_lines = subprocess.check_output(['otool', *arch_args, '-L', str(path)], text=True).splitlines()
     deps = []
     skipped_self = False
     for line in l_lines[1:]:
@@ -211,7 +212,7 @@ def _macho_deps_and_rpaths(path):
             continue
         deps.append(dep)
 
-    cmd_lines = subprocess.check_output(['otool', '-l', str(path)], text=True).splitlines()
+    cmd_lines = subprocess.check_output(['otool', *arch_args, '-l', str(path)], text=True).splitlines()
     rpaths = []
     for i, line in enumerate(cmd_lines):
         if 'cmd LC_RPATH' in line:
@@ -329,7 +330,15 @@ def bundle_dylibs(exe_path, frameworks_dir, extra_search_dirs=()):
     bundled = []
     for src_real, bundled_name in sorted(by_real.items(), key=lambda item: item[1]):
         dst = frameworks_dir / bundled_name
-        shutil.copy2(src_real, dst)
+        archs = []
+        try:
+            archs = subprocess.check_output(['lipo', '-archs', str(src_real)], text=True).split()
+        except (OSError, subprocess.CalledProcessError):
+            pass
+        if len(archs) > 1 and 'arm64' in archs:
+            run_quiet(['lipo', '-thin', 'arm64', str(src_real), '-output', str(dst)])
+        else:
+            shutil.copy2(src_real, dst)
         os.chmod(dst, 0o755)
         cmd = ['install_name_tool', '-id', f'@rpath/{bundled_name}']
         seen_changes = set()

@@ -29,7 +29,7 @@ typedef struct {
     unsigned renderScale;   // 50..100 (default 100 = Native)
     int upscaler;           // 0=Bilinear, 1=MetalFX Spatial
     int sharpness;          // 0=Off, 1=Light, 2=Balanced, 3=Strong (CAS)
-    int antiAliasing;       // 0=Off, 1=SMAA, 2=FXAA (Metal post-process)
+    int antiAliasing;       // 0=Off, 1=SMAA, 2=FXAA, 3=MSAA 2x, 4=MSAA 4x, 5=MSAA 8x (mtld3d, non-HDR)
     int screenEffects;      // 0=None, 1=Bloom, 2=HDR
     BOOL distantLandscape;  // [LOD] bDisplayLODLand
     BOOL distantBuildings;  // [LOD] bDisplayLODBuildings (requires distantLandscape)
@@ -111,7 +111,8 @@ static OblivionOptions loadOblivionOptions(void) {
     opts.sharpness = shObj ? clampInt((int)[shObj integerValue], 0, 3) : 0;
     id aaObj = [ud objectForKey:prefKey(@"AntiAliasing")];
     opts.antiAliasing = aaObj ? (int)[aaObj integerValue] : 0;
-    if (opts.antiAliasing < 0 || opts.antiAliasing > 2) opts.antiAliasing = 0;
+    int maxAA = isMtld3dBackend() ? 5 : 2;
+    if (opts.antiAliasing < 0 || opts.antiAliasing > maxAA) opts.antiAliasing = 0;
 
     id eObj = [ud objectForKey:prefKey(@"ScreenEffectsV2")];
     if (eObj) opts.screenEffects = clampInt((int)[eObj integerValue], 0, 2);
@@ -193,6 +194,9 @@ static OblivionOptions loadOblivionOptions(void) {
         if (!strcasecmp(envAA, "off") || !strcasecmp(envAA, "none") || !strcmp(envAA, "0")) opts.antiAliasing = 0;
         else if (!strcasecmp(envAA, "smaa") || !strcmp(envAA, "1")) opts.antiAliasing = 1;
         else if (!strcasecmp(envAA, "fxaa") || !strcmp(envAA, "2")) opts.antiAliasing = 2;
+        else if ((!strcasecmp(envAA, "msaa2x") || !strcasecmp(envAA, "msaa2") || !strcmp(envAA, "3")) && isMtld3dBackend()) opts.antiAliasing = 3;
+        else if ((!strcasecmp(envAA, "msaa4x") || !strcasecmp(envAA, "msaa4") || !strcmp(envAA, "4")) && isMtld3dBackend()) opts.antiAliasing = 4;
+        else if ((!strcasecmp(envAA, "msaa8x") || !strcasecmp(envAA, "msaa8") || !strcmp(envAA, "5")) && isMtld3dBackend()) opts.antiAliasing = 5;
     }
     const char *envFov = getenv("FNV_FOV");
     if (envFov && envFov[0]) {
@@ -315,6 +319,28 @@ static void saveOblivionOptions(OblivionOptions opts) {
                                opts.maxFps, opts.vsync, opts.lsfgMode, opts.sharpness};
 }
 
+- (void)updateAntiAliasingForEffects {
+    if (!self.aaPopup) return;
+    BOOL hdrActive = (self.presetPopup.selectedItem.tag != 0 && self.effectsPopup.selectedItem.tag == 2);
+    self.aaPopup.autoenablesItems = NO;
+    for (NSMenuItem *item in self.aaPopup.itemArray) {
+        if (item.tag >= 3) {
+            item.enabled = !hdrActive;
+            item.toolTip = hdrActive
+                ? @"Hardware MSAA is incompatible with Oblivion's HDR mode. Switch Screen Effects to Bloom or None to enable MSAA."
+                : nil;
+        }
+    }
+    if (hdrActive && self.aaPopup.selectedItem.tag >= 3) {
+        [self.aaPopup selectItemWithTag:0];
+    }
+}
+
+- (void)effectsChanged:(id)sender {
+    (void)sender;
+    [self updateAntiAliasingForEffects];
+}
+
 - (void)updateDetailControlsEnabled {
     BOOL enable = (self.presetPopup.selectedItem.tag != 0);
     self.effectsPopup.enabled = enable;
@@ -322,6 +348,7 @@ static void saveOblivionOptions(OblivionOptions opts) {
     BOOL distSub = enable && (self.distantLandCheck.state == NSControlStateValueOn);
     self.distantBuildingsCheck.enabled = distSub;
     self.distantTreesCheck.enabled = distSub;
+    [self updateAntiAliasingForEffects];
 }
 
 - (void)distantLandChanged:(id)sender {
@@ -480,6 +507,9 @@ static void saveOblivionOptions(OblivionOptions opts) {
         if (!strcasecmp(envAA, "off") || !strcasecmp(envAA, "none") || !strcmp(envAA, "0")) opts.antiAliasing = 0;
         else if (!strcasecmp(envAA, "smaa") || !strcmp(envAA, "1")) opts.antiAliasing = 1;
         else if (!strcasecmp(envAA, "fxaa") || !strcmp(envAA, "2")) opts.antiAliasing = 2;
+        else if ((!strcasecmp(envAA, "msaa2x") || !strcasecmp(envAA, "msaa2") || !strcmp(envAA, "3")) && isMtld3dBackend()) opts.antiAliasing = 3;
+        else if ((!strcasecmp(envAA, "msaa4x") || !strcasecmp(envAA, "msaa4") || !strcmp(envAA, "4")) && isMtld3dBackend()) opts.antiAliasing = 4;
+        else if ((!strcasecmp(envAA, "msaa8x") || !strcasecmp(envAA, "msaa8") || !strcmp(envAA, "5")) && isMtld3dBackend()) opts.antiAliasing = 5;
     }
     const char *envFov = getenv("FNV_FOV");
     if (envFov && envFov[0]) {
@@ -649,7 +679,7 @@ static void saveOblivionOptions(OblivionOptions opts) {
     [self.upscalerPopup addItemWithTitle:@"Bilinear"]; self.upscalerPopup.lastItem.tag = 0;
     if (![self.upscalerPopup selectItemWithTag:opts.upscaler]) [self.upscalerPopup selectItemWithTag:1];
     self.upscalerPopup.toolTip = isMtld3dBackend()
-        ? @"MetalFX Temporal upscales the 3D scene with subpixel jitter while keeping the HUD at native resolution (replaces SMAA/FXAA). MetalFX Spatial upscales the final frame."
+        ? @"MetalFX Temporal upscales the 3D scene with subpixel jitter while keeping the HUD at native resolution (replaces SMAA/FXAA/MSAA). MetalFX Spatial upscales the final frame."
         : @"MetalFX Spatial upscales the final frame; Bilinear uses simple linear filtering.";
     self.upscalerPopup.target = self;
     self.upscalerPopup.action = @selector(upscalerChanged:);
@@ -681,7 +711,12 @@ static void saveOblivionOptions(OblivionOptions opts) {
     [self.aaPopup addItemWithTitle:@"Off"]; self.aaPopup.lastItem.tag = 0;
     [self.aaPopup addItemWithTitle:@"SMAA 1x (Post-Process)"]; self.aaPopup.lastItem.tag = 1;
     [self.aaPopup addItemWithTitle:@"FXAA (Post-Process)"]; self.aaPopup.lastItem.tag = 2;
-    [self.aaPopup selectItemWithTag:opts.antiAliasing];
+    if (isMtld3dBackend()) {
+        [self.aaPopup addItemWithTitle:@"MSAA 2x (Hardware)"]; self.aaPopup.lastItem.tag = 3;
+        [self.aaPopup addItemWithTitle:@"MSAA 4x (Hardware)"]; self.aaPopup.lastItem.tag = 4;
+        [self.aaPopup addItemWithTitle:@"MSAA 8x (Hardware)"]; self.aaPopup.lastItem.tag = 5;
+    }
+    if (![self.aaPopup selectItemWithTag:opts.antiAliasing]) [self.aaPopup selectItemWithTag:0];
 
     mkLabel(@"Screen Effects:", 442);
     self.effectsPopup = mkPopup(440);
@@ -689,6 +724,8 @@ static void saveOblivionOptions(OblivionOptions opts) {
     [self.effectsPopup addItemWithTitle:@"Bloom"]; self.effectsPopup.lastItem.tag = 1;
     [self.effectsPopup addItemWithTitle:@"None"]; self.effectsPopup.lastItem.tag = 0;
     [self.effectsPopup selectItemWithTag:opts.screenEffects];
+    self.effectsPopup.target = self;
+    self.effectsPopup.action = @selector(effectsChanged:);
 
     mkLabel(@"Distant Rendering:", 411);
     self.distantLandCheck = [NSButton checkboxWithTitle:@"Distant Landscape" target:self action:@selector(distantLandChanged:)];
@@ -907,12 +944,20 @@ static void saveOblivionOptions(OblivionOptions opts) {
             [fm copyItemAtPath:mainIni toPath:[mainIni stringByAppendingString:@".before-native-display"] error:NULL];
         }
 
+        BOOL temporalActive = isMtld3dBackend() && opts.upscaler == 2 && opts.renderScale < 100u;
+        BOOL hdrActive = (opts.preset > 0 && opts.screenEffects == 2);
+        int msaaSamples = 0;
+        if (isMtld3dBackend() && !temporalActive && !hdrActive) {
+            if (opts.antiAliasing == 3) msaaSamples = 2;
+            else if (opts.antiAliasing == 4) msaaSamples = 4;
+            else if (opts.antiAliasing == 5) msaaSamples = 8;
+        }
         NSMutableDictionary *display = [@{
             @"isize w": @[@"iSize W", @(fnv_display_width())],
             @"isize h": @[@"iSize H", @(fnv_display_height())],
             @"bfull screen": @[@"bFull Screen", (opts.displayMode == FNVDisplayModeWindowed) ? @0 : @1],
             @"ipresentinterval": @[@"iPresentInterval", opts.vsync ? @1 : @0],
-            @"imultisample": @[@"iMultiSample", @0],
+            @"imultisample": @[@"iMultiSample", @(msaaSamples)],
             @"iadapter": @[@"iAdapter", @0],
         } mutableCopy];
         if (opts.fovPreset != 0) {
@@ -994,8 +1039,8 @@ static void saveOblivionOptions(OblivionOptions opts) {
         NSString *fovLog = (opts.fovPreset == 0) ? @"keep" : [NSString stringWithFormat:@"%d", opts.worldFov];
         fprintf(stderr, "[display] render %ux%u -> output %ux%u (scale=%u%% upscaler=%s aa=%s); preset=%d fx=%d lod=%d/%d/%d fov=%s vsync=%d fps=%d lsfg=%d; user=%s; ini=%s\n",
                 fnv_display_width(), fnv_display_height(), outW, outH,
-                opts.renderScale, opts.upscaler == 1 ? "metalfx" : "bilinear",
-                opts.antiAliasing == 1 ? "smaa" : (opts.antiAliasing == 2 ? "fxaa" : "off"),
+                opts.renderScale, opts.upscaler == 2 ? "metalfx-temporal" : (opts.upscaler == 1 ? "metalfx-spatial" : "bilinear"),
+                opts.antiAliasing == 1 ? "smaa" : (opts.antiAliasing == 2 ? "fxaa" : (opts.antiAliasing == 3 ? "msaa2x" : (opts.antiAliasing == 4 ? "msaa4x" : (opts.antiAliasing == 5 ? "msaa8x" : "off")))),
                 opts.preset, opts.screenEffects,
                 opts.distantLandscape ? 1 : 0,
                 (opts.distantLandscape && opts.distantBuildings) ? 1 : 0,

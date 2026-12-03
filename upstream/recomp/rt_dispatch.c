@@ -1,7 +1,9 @@
 // Guest-address -> host-function dispatch, plus the platform pieces generated code calls.
 #include <mach/mach_time.h>
 #include <os/lock.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "rt.h"
 
 extern const uint32_t rt_fn_addr[];
@@ -675,7 +677,49 @@ static void rt_oblivion_tickfix_update(void) {
 #endif
 #endif
 
+#ifdef FNV_GAME_SKYRIM
+// Sheson / SKSE Memory Patch equivalent for TESV.exe 1.9.32.0.8:
+// Vanilla 32-bit Skyrim caps the first "Default Heap" block at 256 MB (0x00687E87: add edi, 0x200
+// after subtracting 0x100), which causes Infinite Loading Screens (ILS) on exterior saves when
+// HighResTexturePack01-03.bsa or texture mods are active. AbstractHeap::Init (0x00a4f070) calls
+// MemoryHeap::Reserve (0x00a4de80) via an indirect vtable call (ra = 0x00a4f084), so bumping
+// heap->maxSize ([this+0x20]) and arg1 ([esp+4]) to 512 MB right before Reserve() fixes ILS
+// without modifying TESV.exe or re-translating. Set SKYRIM_DEFAULT_HEAP_MB=256..1024 (0=off).
+static void rt_skyrim_default_heap_patch(CPU *c) {
+    static int done = 0;
+    if (done) return;
+    uint32_t esp = (uint32_t)LD(c->r + 16, 4);
+    if ((uint32_t)LDM(esp, 4) != 0x00a4f084u) return;
+    uint32_t heap = (uint32_t)LD(c->r + 4, 4); // ECX = MemoryHeap*
+    if (heap < 0x10000u || heap >= 0xF0000000u) return;
+    uint32_t name_va = (uint32_t)LDM(heap + 0x10u, 4);
+    if (name_va < 0x00400000u || name_va >= 0x02000000u) return;
+    if (memcmp(MEM + name_va, "Default Heap", 13) != 0) return;
+    done = 1;
+    uint32_t target_mb = 512u;
+    const char *env = getenv("SKYRIM_DEFAULT_HEAP_MB");
+    if (env && env[0]) {
+        long v = strtol(env, NULL, 10);
+        if (v <= 0) return;
+        if (v < 256) v = 256;
+        if (v > 1024) v = 1024;
+        target_mb = (uint32_t)v;
+    }
+    uint32_t cur_bytes = (uint32_t)LDM(esp + 4u, 4);
+    uint32_t target_bytes = target_mb << 20;
+    if (target_bytes > cur_bytes) {
+        STM(heap + 0x20u, target_bytes, 4);
+        STM(esp + 4u, target_bytes, 4);
+        fprintf(stderr, "[skyrim-mempatch] Default Heap initial block: %u MB -> %u MB (Sheson ILS fix)\n",
+                cur_bytes >> 20, target_bytes >> 20);
+    }
+}
+#endif
+
 void rt_call(CPU *c, uint32_t a) {
+#ifdef FNV_GAME_SKYRIM
+    if (__builtin_expect(a == 0x00a4de80u, 0)) rt_skyrim_default_heap_patch(c);
+#endif
     if (a >= 0xFEE00000u && a < 0xFEE10000u) {
 #ifdef FNV_GAME_OBLIVION
         if (rt_tickfix_enabled()) {

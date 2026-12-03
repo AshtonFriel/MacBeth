@@ -56,7 +56,7 @@ typedef struct {
     unsigned renderScale;        // 50..100
     int upscaler;                // 0=Bilinear, 1=MetalFX Spatial
     int sharpness;               // 0=Off, 1=Light, 2=Balanced, 3=Strong (CAS)
-    int antiAliasing;            // 0=Off, 1=SMAA, 2=FXAA (Metal post-process)
+    int antiAliasing;            // 0=Off, 1=SMAA, 2=FXAA, 3=MSAA 2x, 4=MSAA 4x, 5=MSAA 8x (mtld3d)
 
     // Advanced -> Detail
     int textureQuality;          // 0=High (skip 0), 1=Medium (skip 1), 2=Low (skip 2)
@@ -239,7 +239,8 @@ static SkyrimOptions loadSkyrimOptions(unsigned nativeW) {
     id sharpObj = [ud objectForKey:kPrefSharpness];
     opts.sharpness = sharpObj ? clampInt((int)[sharpObj integerValue], 0, 3) : 0;
     id aObj = [ud objectForKey:kPrefAntiAliasing];
-    opts.antiAliasing = aObj ? clampInt((int)[aObj integerValue], 0, 2) : 0;
+    int maxAA = isMtld3dBackend() ? 5 : 2;
+    opts.antiAliasing = aObj ? clampInt((int)[aObj integerValue], 0, maxAA) : 0;
 
     // Advanced -> Detail
     id tObj = [ud objectForKey:kPrefTextureQuality];
@@ -333,6 +334,9 @@ static SkyrimOptions loadSkyrimOptions(unsigned nativeW) {
     if (envAA && envAA[0]) {
         if (!strcasecmp(envAA, "smaa") || !strcmp(envAA, "1")) opts.antiAliasing = 1;
         else if (!strcasecmp(envAA, "fxaa") || !strcmp(envAA, "2")) opts.antiAliasing = 2;
+        else if ((!strcasecmp(envAA, "msaa2x") || !strcasecmp(envAA, "msaa2") || !strcmp(envAA, "3")) && isMtld3dBackend()) opts.antiAliasing = 3;
+        else if ((!strcasecmp(envAA, "msaa4x") || !strcasecmp(envAA, "msaa4") || !strcmp(envAA, "4")) && isMtld3dBackend()) opts.antiAliasing = 4;
+        else if ((!strcasecmp(envAA, "msaa8x") || !strcasecmp(envAA, "msaa8") || !strcmp(envAA, "5")) && isMtld3dBackend()) opts.antiAliasing = 5;
         else if (!strcasecmp(envAA, "off") || !strcasecmp(envAA, "none") || !strcmp(envAA, "0")) opts.antiAliasing = 0;
     }
     const char *envSh = getenv("SKYRIM_SHADOWS");
@@ -925,6 +929,9 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     if (envAA && envAA[0]) {
         if (!strcasecmp(envAA, "smaa") || !strcmp(envAA, "1")) launchOpts.antiAliasing = 1;
         else if (!strcasecmp(envAA, "fxaa") || !strcmp(envAA, "2")) launchOpts.antiAliasing = 2;
+        else if ((!strcasecmp(envAA, "msaa2x") || !strcasecmp(envAA, "msaa2") || !strcmp(envAA, "3")) && isMtld3dBackend()) launchOpts.antiAliasing = 3;
+        else if ((!strcasecmp(envAA, "msaa4x") || !strcasecmp(envAA, "msaa4") || !strcmp(envAA, "4")) && isMtld3dBackend()) launchOpts.antiAliasing = 4;
+        else if ((!strcasecmp(envAA, "msaa8x") || !strcasecmp(envAA, "msaa8") || !strcmp(envAA, "5")) && isMtld3dBackend()) launchOpts.antiAliasing = 5;
         else if (!strcasecmp(envAA, "off") || !strcasecmp(envAA, "none") || !strcmp(envAA, "0")) launchOpts.antiAliasing = 0;
     }
     const char *envSh = getenv("SKYRIM_SHADOWS");
@@ -1118,7 +1125,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.upscalerPopup.target = self;
     self.upscalerPopup.action = @selector(scaleChanged:);
     self.upscalerPopup.toolTip = isMtld3dBackend()
-        ? @"MetalFX Temporal upscales the 3D scene with subpixel jitter while keeping the HUD at native resolution (replaces SMAA/FXAA). MetalFX Spatial upscales the final frame."
+        ? @"MetalFX Temporal upscales the 3D scene with subpixel jitter while keeping the HUD at native resolution (replaces SMAA/FXAA/MSAA). MetalFX Spatial upscales the final frame."
         : @"MetalFX Spatial upscales the final frame; Bilinear uses simple linear filtering.";
 
     mkLabel(@"Sharpness (CAS):", 364 + fpsH + rsH);
@@ -1148,7 +1155,12 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     [self.aaPopup addItemWithTitle:@"Off"]; self.aaPopup.lastItem.tag = 0;
     [self.aaPopup addItemWithTitle:@"SMAA (Post-Process)"]; self.aaPopup.lastItem.tag = 1;
     [self.aaPopup addItemWithTitle:@"FXAA (Fast, Post-Process)"]; self.aaPopup.lastItem.tag = 2;
-    [self.aaPopup selectItemWithTag:opts.antiAliasing];
+    if (isMtld3dBackend()) {
+        [self.aaPopup addItemWithTitle:@"MSAA 2x (Hardware)"]; self.aaPopup.lastItem.tag = 3;
+        [self.aaPopup addItemWithTitle:@"MSAA 4x (Hardware)"]; self.aaPopup.lastItem.tag = 4;
+        [self.aaPopup addItemWithTitle:@"MSAA 8x (Hardware)"]; self.aaPopup.lastItem.tag = 5;
+    }
+    if (![self.aaPopup selectItemWithTag:opts.antiAliasing]) [self.aaPopup selectItemWithTag:0];
 
     mkLabel(@"Anisotropic Filtering:", 302 + fpsH);
     self.anisoPopup = mkPopup(300 + fpsH);
@@ -1377,11 +1389,19 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
         [fm copyItemAtPath:prefs toPath:[prefs stringByAppendingString:@".before-native-display"] error:NULL];
     }
     NSMutableArray<NSString *> *lines = [[text componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet] mutableCopy];
+    BOOL temporalActive = isMtld3dBackend() && opts.upscaler == 2 && opts.renderScale < 100u;
+    int msaaSamples = 0;
+    if (isMtld3dBackend() && !temporalActive) {
+        if (opts.antiAliasing == 3) msaaSamples = 2;
+        else if (opts.antiAliasing == 4) msaaSamples = 4;
+        else if (opts.antiAliasing == 5) msaaSamples = 8;
+    }
     NSMutableDictionary *displaySettings = [@{
         @"isize w": @[@"iSize W", @(fnv_display_width())],
         @"isize h": @[@"iSize H", @(fnv_display_height())],
         @"bfull screen": @[@"bFull Screen", @1],
         @"sd3ddevice": @[@"sD3DDevice", @(fnv_display_adapter_description())],
+        @"imultisample": @[@"iMultiSample", @(msaaSamples)],
     } mutableCopy];
     if (opts.shadowQuality == 1) {
         displaySettings[@"ishadowmapresolution"] = @[@"iShadowMapResolution", @512];
@@ -1537,8 +1557,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     NSString *fovLog = (opts.fovPreset == 0) ? @"keep" : [NSString stringWithFormat:@"%d/%d", opts.worldFov, opts.firstPersonFov];
     fprintf(stderr, "[display] render %ux%u -> output %ux%u (%u%%) @ %dHz; upscaler=%s; aa=%s; preset=%d tex=%d aniso=%d shadow=%d decals=%d distant=%d fov=%s; mouse_accel=%d; user=%s; preferences=%s\n",
             fnv_display_width(), fnv_display_height(), outW, outH, opts.renderScale, self.refreshHz,
-            opts.upscaler == 1 ? "metalfx" : "bilinear",
-            opts.antiAliasing == 1 ? "smaa" : (opts.antiAliasing == 2 ? "fxaa" : "off"),
+            opts.upscaler == 2 ? "metalfx-temporal" : (opts.upscaler == 1 ? "metalfx-spatial" : "bilinear"),
+            opts.antiAliasing == 1 ? "smaa" : (opts.antiAliasing == 2 ? "fxaa" : (opts.antiAliasing == 3 ? "msaa2x" : (opts.antiAliasing == 4 ? "msaa4x" : (opts.antiAliasing == 5 ? "msaa8x" : "off")))),
             opts.preset, opts.textureQuality, opts.anisotropy, opts.shadowQuality,
             opts.decalQuantity, opts.distantObjectDetail, fovLog.UTF8String,
             opts.mouseAcceleration ? 1 : 0,

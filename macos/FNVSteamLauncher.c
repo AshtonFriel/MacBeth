@@ -220,8 +220,12 @@ int main(int argc, char **argv) {
 
     if (!is_flag_set("FNV_STEAM_DISABLE") && !is_flag_set("SKYRIM_STEAM_DISABLE") && !is_flag_set("FNV_HEADLESS")) {
         const char *home = getenv("HOME");
-        ensure_steam_running(real, home);
-        if (is_proc_running("steam_osx")) {
+        const char *compat_data = getenv("STEAM_COMPAT_DATA_PATH");
+        int launched_by_steam_play = (compat_data && *compat_data) || is_flag_set("MACBETH_STEAM_PLAY");
+        if (!launched_by_steam_play) {
+            ensure_steam_running(real, home);
+        }
+        if (launched_by_steam_play || is_proc_running("steam_osx")) {
             char appid[32];
             read_appid(real, appid, sizeof(appid));
             setenv("SteamAppId", appid, 0);
