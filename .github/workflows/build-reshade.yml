@@ -2,6 +2,11 @@ name: Build Native ReShade Compiler (macOS arm64)
 
 on:
   workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag for libmacbeth_reshade-macos-arm64.dylib'
+        required: false
+        default: 'reshade-v1'
   push:
     branches: [main]
     paths:
@@ -10,11 +15,13 @@ on:
       - '.github/workflows/build-reshade.yml'
 
 permissions:
-  contents: read
+  contents: write
 
 env:
   RESHADE_CACHE_DIR: ${{ github.workspace }}/.reshade-cache
   DYLIB_NAME: libmacbeth_reshade.dylib
+  RELEASE_ASSET_NAME: libmacbeth_reshade-macos-arm64.dylib
+  DEFAULT_RELEASE_TAG: reshade-v1
 
 jobs:
   build-native-reshade:
@@ -64,11 +71,14 @@ jobs:
         run: |
           python3 tests/reshade_compiler_test.py --dylib "dist/${DYLIB_NAME}"
 
-      - name: Compute SHA-256
+      - name: Package release asset & compute SHA-256
         run: |
           cd dist
+          cp "${DYLIB_NAME}" "${RELEASE_ASSET_NAME}"
+          chmod 755 "${RELEASE_ASSET_NAME}"
           shasum -a 256 "${DYLIB_NAME}" > "${DYLIB_NAME}.sha256"
-          cat "${DYLIB_NAME}.sha256"
+          shasum -a 256 "${RELEASE_ASSET_NAME}" > "${RELEASE_ASSET_NAME}.sha256"
+          cat "${RELEASE_ASSET_NAME}.sha256"
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
@@ -77,3 +87,30 @@ jobs:
           path: |
             dist/libmacbeth_reshade.dylib
             dist/libmacbeth_reshade.dylib.sha256
+            dist/libmacbeth_reshade-macos-arm64.dylib
+            dist/libmacbeth_reshade-macos-arm64.dylib.sha256
+
+      - name: Publish GitHub Release asset
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || env.DEFAULT_RELEASE_TAG }}
+        run: |
+          NOTES="Native macOS arm64 ReShade FX → Metal compiler & ImGui overlay bridge built from MacBeth@${GITHUB_SHA:0:7}.
+
+          SHA-256:
+          \`\`\`
+          $(cat dist/${RELEASE_ASSET_NAME}.sha256)
+          \`\`\`"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              "dist/${RELEASE_ASSET_NAME}" \
+              "dist/${RELEASE_ASSET_NAME}.sha256" \
+              --clobber
+            gh release edit "${TAG}" --notes "${NOTES}"
+          else
+            gh release create "${TAG}" \
+              "dist/${RELEASE_ASSET_NAME}" \
+              "dist/${RELEASE_ASSET_NAME}.sha256" \
+              --title "Native ReShade Compiler (${TAG})" \
+              --notes "${NOTES}"
+          fi

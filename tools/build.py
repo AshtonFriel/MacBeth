@@ -651,7 +651,8 @@ def main():
         if not probe and not args.no_reshade:
             reshade_dylib = args.reshade_dylib
             if reshade_dylib is None:
-                for rel in ('Library/Caches/MacBeth/reshade/libmacbeth_reshade.dylib',
+                for rel in ('Library/Application Support/MacBeth/ReShade/libmacbeth_reshade.dylib',
+                            'Library/Caches/MacBeth/reshade/libmacbeth_reshade.dylib',
                             'Library/Caches/fnv-macos/reshade/libmacbeth_reshade.dylib'):
                     cached = Path.home() / rel
                     if cached.is_file():

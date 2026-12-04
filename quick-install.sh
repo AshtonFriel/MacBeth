@@ -50,6 +50,9 @@ GOGDL_SHA256="af167d29ca822f495ff677d03c40bb9d6dc5535dac1f30d71775c91fe844149c"
 MTLD3D_RELEASE_TAG="mtld3d-v0.15.5-p5"
 MTLD3D_URL="https://github.com/pedroh77/MacBeth/releases/download/${MTLD3D_RELEASE_TAG}/libmtld3d-macos-arm64.dylib"
 MTLD3D_SHA256_URL="${MTLD3D_URL}.sha256"
+RESHADE_RELEASE_TAG="reshade-v1"
+RESHADE_URL="https://github.com/pedroh77/MacBeth/releases/download/${RESHADE_RELEASE_TAG}/libmacbeth_reshade-macos-arm64.dylib"
+RESHADE_SHA256_URL="${RESHADE_URL}.sha256"
 GOG_AUTH_URL="https://auth.gog.com/auth?client_id=46899977096215655&redirect_uri=https%3A%2F%2Fembed.gog.com%2Fon_login_success%3Forigin%3Dclient&response_type=code&layout=client2"
 GOG_FNV_ID="1454587428"
 GOG_FO3_ID="1454315831"
@@ -248,6 +251,8 @@ Options:
                                   an external Steam Play unlocker such as Bridgeplay/NotProton)
   --mtld3d-dylib <path>         Use a local prebuilt libmtld3d.dylib instead of downloading
   --no-mtld3d                   Skip bundling mtld3d (build with legacy Metal backend only)
+  --reshade-dylib <path>        Use a local prebuilt libmacbeth_reshade.dylib instead of downloading
+  --no-reshade                  Skip bundling the native ReShade FX compiler
   -h, --help                    Show this help message and exit
 
 Arguments:
@@ -312,6 +317,13 @@ while [ $# -gt 0 ]; do
 			MTLD3D_LOCAL_DYLIB="$1"
 			;;
 		--mtld3d-dylib=*) MTLD3D_LOCAL_DYLIB="${1#--mtld3d-dylib=}" ;;
+		--no-reshade) NO_RESHADE=yes ;;
+		--reshade-dylib)
+			shift
+			[ $# -gt 0 ] || die "--reshade-dylib requires a file path."
+			RESHADE_LOCAL_DYLIB="$1"
+			;;
+		--reshade-dylib=*) RESHADE_LOCAL_DYLIB="${1#--reshade-dylib=}" ;;
 		--game)
 			shift
 			[ $# -gt 0 ] || die "--game requires an argument (fnv, fallout3, skyrim, or oblivion)."
@@ -2441,6 +2453,57 @@ else
 	ok "Skipping mtld3d (--no-mtld3d); using legacy Metal backend"
 fi
 
+RESHADE_BUILD_ARGS=()
+if [ "${NO_RESHADE:-no}" != yes ]; then
+	RESHADE_DYLIB=""
+	RESHADE_SUPPORT_DYLIB="$HOME/Library/Application Support/MacBeth/ReShade/libmacbeth_reshade.dylib"
+	if [ -n "${RESHADE_LOCAL_DYLIB:-}" ] && [ -f "$RESHADE_LOCAL_DYLIB" ]; then
+		RESHADE_DYLIB="$RESHADE_LOCAL_DYLIB"
+	elif [ -n "${FNV_RESHADE_DYLIB:-}" ] && [ -f "$FNV_RESHADE_DYLIB" ]; then
+		RESHADE_DYLIB="$FNV_RESHADE_DYLIB"
+	elif [ -f "$RESHADE_SUPPORT_DYLIB" ]; then
+		RESHADE_DYLIB="$RESHADE_SUPPORT_DYLIB"
+	else
+		RESHADE_CACHE_DIR="$CACHE_ROOT/reshade/$RESHADE_RELEASE_TAG"
+		RESHADE_CACHED="$RESHADE_CACHE_DIR/libmacbeth_reshade-macos-arm64.dylib"
+		mkdir -p "$RESHADE_CACHE_DIR"
+		if [ ! -f "$RESHADE_CACHED" ]; then
+			printf '  %sDownloading native ReShade FX compiler (%s)...%s\n' "$DIM" "$RESHADE_RELEASE_TAG" "$RESET"
+			RESHADE_TMP="$RESHADE_CACHED.tmp.$$"
+			RESHADE_SHA_TMP="$RESHADE_CACHED.sha256.tmp.$$"
+			if curl -fsSL --retry 3 -o "$RESHADE_TMP" "$RESHADE_URL"; then
+				RESHADE_OK=yes
+				if curl -fsSL --retry 2 -o "$RESHADE_SHA_TMP" "$RESHADE_SHA256_URL" 2>/dev/null; then
+					EXPECTED_RESHADE_SHA="$(awk '{print $1}' "$RESHADE_SHA_TMP")"
+					ACTUAL_RESHADE_SHA="$(shasum -a 256 "$RESHADE_TMP" | awk '{print $1}')"
+					if [ -n "$EXPECTED_RESHADE_SHA" ] && [ "$ACTUAL_RESHADE_SHA" != "$EXPECTED_RESHADE_SHA" ]; then
+						warn "ReShade dylib SHA-256 mismatch (expected $EXPECTED_RESHADE_SHA, got $ACTUAL_RESHADE_SHA); skipping ReShade"
+						RESHADE_OK=no
+					fi
+				fi
+				rm -f "$RESHADE_SHA_TMP"
+				if [ "$RESHADE_OK" = yes ]; then
+					mv -f "$RESHADE_TMP" "$RESHADE_CACHED"
+					chmod 755 "$RESHADE_CACHED"
+				else
+					rm -f "$RESHADE_TMP"
+				fi
+			else
+				rm -f "$RESHADE_TMP" "$RESHADE_SHA_TMP"
+				warn "Could not download libmacbeth_reshade-macos-arm64.dylib; continuing without native ReShade"
+			fi
+		fi
+		[ -f "$RESHADE_CACHED" ] && RESHADE_DYLIB="$RESHADE_CACHED"
+	fi
+	if [ -n "$RESHADE_DYLIB" ]; then
+		RESHADE_BUILD_ARGS=(--reshade-dylib "$RESHADE_DYLIB")
+		ok "Bundling native ReShade FX compiler"
+	fi
+else
+	RESHADE_BUILD_ARGS=(--no-reshade)
+	ok "Skipping native ReShade compiler (--no-reshade)"
+fi
+
 printf '  %sCompiling translation units with Apple Clang (cached incrementally)...%s\n' "$DIM" "$RESET"
 python3 "$SCRIPT_DIR/tools/build.py" game \
 	--game "$GAME_ID" \
@@ -2453,6 +2516,7 @@ python3 "$SCRIPT_DIR/tools/build.py" game \
 	--app-name "$APP_NAME" \
 	${STEAM_BUILD_ARGS[@]+"${STEAM_BUILD_ARGS[@]}"} \
 	${MTLD3D_BUILD_ARGS[@]+"${MTLD3D_BUILD_ARGS[@]}"} \
+	${RESHADE_BUILD_ARGS[@]+"${RESHADE_BUILD_ARGS[@]}"} \
 	--no-call-trace
 
 APP="$BUILD_OUT/$APP_NAME.app"
