@@ -108,6 +108,26 @@ static BOOL fnv_map_overlay_mouse(NSWindow *win, NSView *targetView, NSEvent *ev
 static CGSize lockedDrawableSize;
 static BOOL g_user_wanted_hud;
 
+static BOOL userWantedMetalHud(void) {
+    const char *envHud = getenv("MTL_HUD_ENABLED");
+    if (envHud && envHud[0]) {
+        return envHud[0] != '0';
+    }
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    if ([ud boolForKey:@"MetalForceHudEnabled"] ||
+        [ud boolForKey:@"MetalHudEnabled"] ||
+        [ud boolForKey:@"MetalHUDEnabled"] ||
+        [ud boolForKey:@"MetalHUDForceEnabled"]) {
+        return YES;
+    }
+    NSDictionary *info = NSBundle.mainBundle.infoDictionary;
+    if ([info[@"MetalHudEnabled"] boolValue] ||
+        [info[@"MetalHUDEnabled"] boolValue]) {
+        return YES;
+    }
+    return NO;
+}
+
 static void applyHudMode(CAMetalLayer *layer, NSString *mode) {
     if (!layer || ![layer respondsToSelector:@selector(setDeveloperHUDProperties:)]) return;
     NSDictionary *cur = layer.developerHUDProperties;
@@ -152,8 +172,15 @@ extern void fnv_graphics_configure(int upscaler, int aa);
 }
 - (void)didAddSubview:(NSView *)subview {
     [super didAddSubview:subview];
-    if (!g_user_wanted_hud && [subview.layer isKindOfClass:[CAMetalLayer class]]) {
-        applyHudMode((CAMetalLayer *)subview.layer, @"disabled");
+    if ([subview.layer isKindOfClass:[CAMetalLayer class]]) {
+        // mtld3d presents on this subview's CAMetalLayer; keep the underlying idle
+        // backing layer out of the Metal HUD so only the active layer is tracked.
+        if ([self.layer isKindOfClass:[CAMetalLayer class]]) {
+            applyHudMode((CAMetalLayer *)self.layer, @"disabled");
+        }
+        if (!g_user_wanted_hud) {
+            applyHudMode((CAMetalLayer *)subview.layer, @"disabled");
+        }
     }
 }
 @end
@@ -1965,11 +1992,11 @@ static BOOL FNVNxmTargetsOtherGame(FNVNxmLink *link) {
 int main(int argc, char **argv) {
     (void)argc; (void)argv;
     const char *envHud = getenv("MTL_HUD_ENABLED");
-    g_user_wanted_hud = (envHud && envHud[0] && envHud[0] != '0');
-    // Enable libMTLHud loading so Shift+F9 can toggle the Metal Performance HUD at runtime
-    // (layers start with mode="disabled" unless MTL_HUD_ENABLED=1 was set by the user).
-    if (!envHud) setenv("MTL_HUD_ENABLED", "1", 0);
     @autoreleasepool {
+        g_user_wanted_hud = userWantedMetalHud();
+        // Enable libMTLHud loading so Shift+F9 can toggle the Metal Performance HUD at runtime
+        // (layers start with mode="disabled" unless the user enabled the HUD via env/defaults/Info.plist).
+        if (!envHud) setenv("MTL_HUD_ENABLED", "1", 0);
         [NSUserDefaults.standardUserDefaults setBool:YES forKey:@"ApplePersistenceIgnoreState"];
         [NSApplication sharedApplication];
         const char *headless = getenv("FNV_HEADLESS");
