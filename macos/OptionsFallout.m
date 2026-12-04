@@ -1668,6 +1668,12 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
         if (opts.fovPreset != 0) {
             mainDisplay[@"fdefaultworldfov"]     = @[@"fDefaultWorldFOV",     [NSString stringWithFormat:@"%.4f", (double)opts.worldFov]];
             mainDisplay[@"fdefault1stpersonfov"] = @[@"fDefault1stPersonFOV", [NSString stringWithFormat:@"%.4f", (double)opts.firstPersonFov]];
+            // Scale terminal FOV on ultrawide displays (>16:9) so the 3D terminal Exit/Power button
+            // is not cropped vertically off the bottom of the screen (Gamebryo default 0.15 assumes <=16:9).
+            double aspect = (outH > 0) ? ((double)outW / (double)outH) : (16.0 / 9.0);
+            double termFov = (aspect > (16.0 / 9.0) + 0.02) ? (0.15 * aspect / (16.0 / 9.0)) : 0.15;
+            if (termFov > 0.45) termFov = 0.45;
+            mainDisplay[@"frenderedterminalfov"] = @[@"fRenderedTerminalFOV", [NSString stringWithFormat:@"%.4f", termFov]];
         }
         iniSettings[@"display"] = mainDisplay;
         FNVApplyIniSettings(iniLines, iniSettings);
