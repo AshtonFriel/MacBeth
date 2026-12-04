@@ -6,6 +6,18 @@
 > Wine; o dylib nativo sai com `minos 14.0`). As seções abaixo descrevem a Etapa 3 e
 > podem estar defasadas nesses pontos.
 
+> **Atualização 2026-12-04:** o `mtld3d` é o padrão **dos quatro jogos** (Fallout 3,
+> Fallout: New Vegas, Skyrim e Oblivion) sempre que `libmtld3d.dylib` está no bundle — a
+> seleção é **global, sem gate por jogo**: `FNV_RENDERER` ausente/`mtld3d` → mtld3d,
+> `FNV_RENDERER=legacy` → fallback, em `upstream/recomp/host/d3d9_mtld3d.c`
+> (`d3d9_mtld3d_active()`); o `quick-install.sh` embute a dylib por padrão para qualquer
+> `--game`, e os três launchers (`OptionsFallout.m`, `OptionsSkyrim.m`,
+> `OptionsOblivion.m`) só checam a dylib, nunca o jogo. Assim, a frase da §1 ("ativada por
+> opt-in … o backend `legacy` continua sendo o padrão") está superada: o legacy só entra com
+> `--no-mtld3d`, `FNV_RENDERER=legacy` ou falha de download/carregamento da dylib. Isso não
+> muda o status de **validação** por jogo (ver §14.4 da análise comparativa): default
+> técnico ≠ jogo validado em gameplay.
+
 Data: 2026-11-29 · Branch: `feat/mtld3d-backend` · Status: **Etapas 1, 2 e 3 (bring-up Fallout 3) concluídas e verificadas**
 
 ## 1. Resumo da decisão arquitetural

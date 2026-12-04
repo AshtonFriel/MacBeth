@@ -1,6 +1,6 @@
 # Análise comparativa: pipelines de recompilação estática e arquitetura de shims
 
-Data: 2026-11-29 · atualizado em 2026-12-01 (§14) · Escopo: 9 repositórios em `~/git` + `mtld3d` · Autor: análise técnica (agente)
+Data: 2026-11-29 · atualizado em 2026-12-04 (§15) · Escopo: 9 repositórios em `~/git` + `mtld3d` · Autor: análise técnica (agente)
 
 Este documento compara o nosso port (`MacBeth`, antigo `Fallout-ElderScrolls-macOS-Port`) com os projetos
 `source-recomp`, `DOOM-Recomp`, `RE1-Remake-Recomp`, `macIV`, `macMirror`,
@@ -1407,3 +1407,31 @@ jogo individualmente, não para decidir se o backend entra.
    pré-compilado**, com a dylib construída no CI — nem fork duro, nem cópia congelada.
 5. **Áudio (§12.7):** o DSFX ParamEq+Distortion e o DS3D mínimo foram implementados no
    nosso mixer, como recomendado, sem trazer o stack do SwARc.
+
+## 15. Atualização 2026-12-04: default global, sem gate por jogo
+
+O estado real em `main` é o mesmo descrito na §14, mas a §12 e a §14.5 ainda dão a
+entender que haveria promoção jogo a jogo. Não há: a seleção de backend é **global**.
+
+- `upstream/recomp/host/d3d9_mtld3d.c` — `d3d9_mtld3d_active()` usa mtld3d sempre que a
+  dylib carrega (`FNV_RENDERER` ausente ou `mtld3d`); `FNV_RENDERER=legacy` é opt-in.
+  Não há condicional por jogo.
+- `quick-install.sh` — baixa e embute a dylib por padrão para **qualquer** `--game`;
+  `--no-mtld3d` remove o backend nativo do bundle.
+- `macos/OptionsFallout.m`, `OptionsSkyrim.m` e `OptionsOblivion.m` — `isMtld3dBackend()`
+  é idêntico nos três e só checa `FNV_RENDERER` + existência da dylib.
+
+Consequências para o texto anterior:
+
+1. **§12.1** (“default `legacy` até o gate do jogo passar”) e **§12.8** (“mantendo `legacy`
+   como padrão”) estão superadas.
+2. **§14.5**, linha “Oblivion (hang documentado) … gate §12.4 antes de promover”: o runtime
+   **já promove** mtld3d para Oblivion. O gate da §12.4 continua válido como checklist de
+   **validação/qualidade** (§14.4), não como condição para o default.
+3. O fallback `legacy` ocorre apenas com `--no-mtld3d`, `FNV_RENDERER=legacy` ou falha no
+   download/carregamento da dylib — e nesse caso vale para todos os jogos igualmente.
+
+Em resumo: **default técnico ≠ jogo validado**. Os quatro jogos saem com mtld3d por
+padrão; o status de validação em gameplay segue o da §14.4 (Fallout 3 PASS; FNV, Skyrim e
+Oblivion pendentes de A/B).
+
