@@ -87,6 +87,9 @@ static int pp_fxaa_failed;
 
 static id<MTLRenderPipelineState> pp_cas_pso;
 static id<MTLTexture> pp_cas_out;
+static id<MTLFunction> pp_cas_vs_fn, pp_cas_fs_fn;
+static id<MTLRenderPipelineState> pp_cas_direct_pso;   // CAS straight into the drawable
+static MTLPixelFormat pp_cas_direct_fmt;
 static int pp_cas_failed;
 
 static id<MTLFXSpatialScaler> pp_mfx_scaler;
@@ -123,6 +126,7 @@ static void pp_reset_device(id<MTLDevice> dev) {
     pp_smaa_failed = 0;
     pp_fxaa_pso = nil; pp_fxaa_out = nil; pp_fxaa_failed = 0;
     pp_cas_pso = nil; pp_cas_out = nil; pp_cas_failed = 0;
+    pp_cas_vs_fn = nil; pp_cas_fs_fn = nil; pp_cas_direct_pso = nil; pp_cas_direct_fmt = MTLPixelFormatInvalid;
     pp_mfx_scaler = nil; pp_mfx_out = nil;
     pp_mfx_in_w = pp_mfx_in_h = pp_mfx_out_w = pp_mfx_out_h = 0;
     pp_lsfg_real_tex = nil;
@@ -586,8 +590,10 @@ static int pp_cas_ensure(id<MTLDevice> dev) {
         return 0;
     }
     MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
-    d.vertexFunction = [lib newFunctionWithName:@"cas_vs"];
-    d.fragmentFunction = [lib newFunctionWithName:@"cas_fs"];
+    pp_cas_vs_fn = [lib newFunctionWithName:@"cas_vs"];
+    pp_cas_fs_fn = [lib newFunctionWithName:@"cas_fs"];
+    d.vertexFunction = pp_cas_vs_fn;
+    d.fragmentFunction = pp_cas_fs_fn;
     d.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
     pp_cas_pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
     if (!pp_cas_pso) {
@@ -618,6 +624,41 @@ static id<MTLTexture> pp_run_cas(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<
     [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
     [e endEncoding];
     return pp_cas_out;
+}
+
+// CAS as the last pass, written straight into dst (the drawable) instead of into pp_cas_out and
+// then copied: one full-resolution pass less per frame. src and dst must be the same size.
+static int pp_cas_into(id<MTLDevice> dev, id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, int level) {
+    if (level <= 0 || level > 3 || !src || !dst || src.pixelFormat != MTLPixelFormatBGRA8Unorm) return 0;
+    if (src.width != dst.width || src.height != dst.height || !pp_cas_ensure(dev)) return 0;
+    if (!pp_cas_direct_pso || pp_cas_direct_fmt != dst.pixelFormat) {
+        MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
+        d.vertexFunction = pp_cas_vs_fn;
+        d.fragmentFunction = pp_cas_fs_fn;
+        d.colorAttachments[0].pixelFormat = dst.pixelFormat;
+        NSError *err = nil;
+        pp_cas_direct_pso = [dev newRenderPipelineStateWithDescriptor:d error:&err];
+        pp_cas_direct_fmt = dst.pixelFormat;
+        if (!pp_cas_direct_pso) {
+            fprintf(stderr, "[mtld3d-pp] CAS direct PSO error: %s\n", err.localizedDescription.UTF8String);
+            pp_cas_direct_fmt = MTLPixelFormatInvalid;
+            return 0;
+        }
+    }
+    static const float kStrength[4] = { 0.0f, 0.50f, 0.75f, 1.00f };
+    float sharp = kStrength[level];
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = dst;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> e = [cb renderCommandEncoderWithDescriptor:rp];
+    if (!e) return 0;
+    [e setRenderPipelineState:pp_cas_direct_pso];
+    [e setFragmentTexture:src atIndex:0];
+    [e setFragmentBytes:&sharp length:sizeof(sharp) atIndex:0];
+    [e drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [e endEncoding];
+    return 1;
 }
 
 // ---- MetalFX Spatial ---------------------------------------------------------------------------
@@ -805,7 +846,12 @@ int fnv_mtld3d_present_hook(
             id<MTLTexture> up = pp_run_metalfx(dev, cb, final_tex, outW, outH);
             if (up) final_tex = up;
         }
-        if (cas > 0) final_tex = pp_run_cas(dev, cb, final_tex, cas) ?: final_tex;
+        // When CAS is the last step before the plain present copy, run it into the drawable
+        // directly (see pp_cas_into); Frame Gen, ReShade and the recorder still need its output.
+        int fuse_cas = (cas > 0 && !(lsfg_on && !overlay_visible) && !reshade_on && !want_rec &&
+                        final_tex.width == outW && final_tex.height == outH &&
+                        final_tex.pixelFormat == MTLPixelFormatBGRA8Unorm);
+        if (cas > 0 && !fuse_cas) final_tex = pp_run_cas(dev, cb, final_tex, cas) ?: final_tex;
         if (reshade_on && (fnv_reshade_apply_with_depth || fnv_reshade_apply)) {
             // Frame delta for the ReShade dynamic uniforms (frametime/timer).
             uint64_t rs_now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -1010,7 +1056,10 @@ int fnv_mtld3d_present_hook(
         }
 
         if (pp_lsfg_last_ns) { pp_lsfg_last_ns = 0; fnv_lsfg_reset(); fnv_apple_fg_reset(); }
-        pp_blit(cb, final_tex, drawable.texture, 1);
+        if (!(fuse_cas && pp_cas_into(dev, cb, final_tex, drawable.texture, cas))) {
+            if (fuse_cas) final_tex = pp_run_cas(dev, cb, final_tex, cas) ?: final_tex;
+            pp_blit(cb, final_tex, drawable.texture, 1);
+        }
         drawOverlayIfNeeded();
         if (present_dur > 0.0) {
             [cb presentDrawable:drawable afterMinimumDuration:present_dur];

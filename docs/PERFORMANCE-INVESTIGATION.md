@@ -104,3 +104,26 @@ Read one stable outdoor window:
 
 Two settings-only checks: drop the render scale to 50 % (unchanged fps means not GPU-bound), and
 run with VSync off and the limit Unlocked (a jump above 40 fps means pacing was holding frames).
+
+## GPU cost at high resolution: render scale, upscaler and Frame Gen
+
+Measured on an M3 Pro (3456x2234 panel), Fallout 3 outdoors, Metal HUD:
+
+| Setup | GPU per frame | FPS shown |
+|---|---|---|
+| 100% render, Apple Frame Gen 2x (Quality · GPU) | 26.8 ms | 49 |
+| 75% render, MetalFX Spatial, Frame Gen off | 12.4 ms | 67 |
+
+The scenes differ, so treat the gap as approximate. The causes found in code:
+
+- At 100% the back buffer and the drawable differed by two rows (2170 vs 2168), and that ran a
+  full-resolution MetalFX Spatial pass every frame. It now takes the plain copy instead.
+- `MTLFXFrameInterpolator` only works from the low-resolution scene when it is coupled to MetalFX
+  Temporal (`fg_mfx_ensure_resources`). With Spatial, or at 100%, it interpolates two full-size
+  frames plus depth and motion.
+- On a panel 2560 pixels wide or more, a first run of Fallout and Oblivion now defaults to 75% with
+  MetalFX Temporal (mtld3d) or Spatial. Choosing Apple Frame Gen 2x (Quality · GPU) in the
+  options window switches the upscaler to Temporal and a 100% render scale to 75%. Saved settings
+  are not changed until the user picks Frame Gen again.
+- When CAS sharpening is the last post-process step, it writes into the drawable directly instead
+  of to an intermediate texture that is then copied.

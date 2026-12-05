@@ -546,6 +546,15 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
 }
 
 - (void)displayModeChanged:(id)sender { (void)sender; [self updateOptionsPreview]; }
+// Apple Frame Gen (Quality · GPU) interpolates full-size frames unless paired with MetalFX Temporal.
+// On a high-resolution panel, choosing it moves to Temporal and from native to 75%; both stay editable.
+- (void)lsfgChanged:(id)sender {
+    (void)sender;
+    if (self.lsfgPopup.selectedItem.tag != 5 || self.nativeW < 2560u || !isMtld3dBackend()) return;
+    if (self.scalePopup.selectedItem.tag >= 100) [self.scalePopup selectItemWithTag:75];
+    [self.upscalerPopup selectItemWithTag:2];
+    [self updateOptionsPreview];
+}
 
 - (void)updateSkyrimDetailControlsEnabled {
     BOOL enable = (self.presetPopup.selectedItem.tag != 0);
@@ -1210,6 +1219,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Perf)"]; self.lsfgPopup.lastItem.tag = 1;
     [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Quality)"]; self.lsfgPopup.lastItem.tag = 2;
     if (![self.lsfgPopup selectItemWithTag:opts.lsfgMode]) [self.lsfgPopup selectItemWithTag:0];
+    self.lsfgPopup.target = self;
+    self.lsfgPopup.action = @selector(lsfgChanged:);
     self.lsfgPopup.toolTip = @"Apple Frame Gen (Performance) runs off-GPU on the Neural Engine (macOS 26+) — recommended for base M1/M2 Macs. Apple Frame Gen 2x (Quality · GPU) runs MetalFX Frame Interpolation on the GPU with real scene depth, camera motion vectors, and native HUD separation — best on stronger Apple Silicon GPUs. LSFG 3.1 requires libLSFGBridge.dylib and your own Lossless.dll from Steam (Lossless Scaling).";
 
     self.lsfgDllBtn = [NSButton buttonWithTitle:@"DLL…" target:self action:@selector(chooseLSFGDll:)];

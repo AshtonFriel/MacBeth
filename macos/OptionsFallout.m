@@ -275,6 +275,13 @@ static BOOL temporalUpscalerAvailable(void) {
     return isMtld3dBackend();
 }
 
+// Main display width in pixels, for first-run defaults (the launcher reads options before it has a window).
+static unsigned mainScreenPixelWidth(void) {
+    NSScreen *scr = NSScreen.mainScreen;
+    if (!scr) return 0;
+    return (unsigned)(scr.frame.size.width * scr.backingScaleFactor);
+}
+
 static FalloutOptions loadFalloutOptions(void) {
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     FalloutOptions opts = {0};
@@ -284,10 +291,15 @@ static FalloutOptions loadFalloutOptions(void) {
     applyPresetDefaults(&opts, opts.preset > 0 ? opts.preset : 4);
 
     id rsObj = [ud objectForKey:prefKey(@"RenderScale")];
-    opts.renderScale = rsObj ? (unsigned)[rsObj integerValue] : 100u;
+    // First run on a high-resolution panel (1440p class and up): render at 75% and upscale.
+    // Native 3456x2234 on an M3 Pro measured ~27 ms GPU per frame outdoors; 75% + MetalFX ~12 ms.
+    // MetalFX Temporal is the default upscaler where mtld3d offers it, because Apple Frame Gen
+    // couples to it and interpolates from the low-resolution scene instead of full-size frames.
+    BOOL hiRes = mainScreenPixelWidth() >= 2560u;
+    opts.renderScale = rsObj ? (unsigned)[rsObj integerValue] : (hiRes ? 75u : 100u);
     if (opts.renderScale < 50u || opts.renderScale > 100u) opts.renderScale = 100u;
     id upObj = [ud objectForKey:prefKey(@"Upscaler")];
-    opts.upscaler = upObj ? (int)[upObj integerValue] : 1;
+    opts.upscaler = upObj ? (int)[upObj integerValue] : ((hiRes && temporalUpscalerAvailable()) ? 2 : 1);
     int maxUpscaler = temporalUpscalerAvailable() ? 2 : 1;
     if (opts.upscaler < 0 || opts.upscaler > maxUpscaler) opts.upscaler = 1;
     id sharpObj = [ud objectForKey:prefKey(@"Sharpness")];
@@ -730,6 +742,16 @@ static void saveFalloutOptions(FalloutOptions opts) {
 
 - (void)scaleChanged:(id)sender { (void)sender; [self updateResolutionPreview]; }
 - (void)upscalerChanged:(id)sender { (void)sender; [self updateResolutionPreview]; }
+// Apple Frame Gen (Quality · GPU) interpolates full-size frames unless it is paired with MetalFX
+// Temporal, which hands it the low-resolution scene. On a high-resolution panel, choosing it
+// switches the upscaler to Temporal and a native render scale to 75%; both stay editable.
+- (void)lsfgChanged:(id)sender {
+    (void)sender;
+    if (self.lsfgPopup.selectedItem.tag != 5 || self.nativeW < 2560u || !temporalUpscalerAvailable()) return;
+    if (self.scalePopup.selectedItem.tag >= 100) [self.scalePopup selectItemWithTag:75];
+    [self.upscalerPopup selectItemWithTag:2];
+    [self updateResolutionPreview];
+}
 - (void)displayModeChanged:(id)sender { (void)sender; [self updateResolutionPreview]; }
 
 - (void)updateFovUI {
@@ -1461,7 +1483,9 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Perf)"]; self.lsfgPopup.lastItem.tag = 1;
     [self.lsfgPopup addItemWithTitle:@"LSFG 3.1 2x (Quality)"]; self.lsfgPopup.lastItem.tag = 2;
     if (![self.lsfgPopup selectItemWithTag:opts.lsfgMode]) [self.lsfgPopup selectItemWithTag:0];
-    self.lsfgPopup.toolTip = @"Apple Frame Gen (Performance) runs off-GPU on the Neural Engine (macOS 26+) — recommended for base M1/M2 Macs. Apple Frame Gen 2x (Quality · GPU) runs MetalFX Frame Interpolation on the GPU with real scene depth, camera motion vectors, and native HUD separation — best on stronger Apple Silicon GPUs. LSFG 3.1 requires libLSFGBridge.dylib and your own Lossless.dll from Steam (Lossless Scaling).";
+    self.lsfgPopup.target = self;
+    self.lsfgPopup.action = @selector(lsfgChanged:);
+    self.lsfgPopup.toolTip = @"Apple Frame Gen (Performance) runs off-GPU on the Neural Engine (macOS 26+) — recommended for base M1/M2 Macs. Apple Frame Gen 2x (Quality · GPU) runs MetalFX Frame Interpolation on the GPU with real scene depth, camera motion vectors, and native HUD separation — best on stronger Apple Silicon GPUs, and cheapest with MetalFX Temporal below 100% render scale. LSFG 3.1 requires libLSFGBridge.dylib and your own Lossless.dll from Steam (Lossless Scaling).";
 
     self.lsfgDllBtn = [NSButton buttonWithTitle:@"DLL…" target:self action:@selector(chooseLSFGDll:)];
     self.lsfgDllBtn.frame = NSMakeRect(392, 278 + extraH, 64, 28);
