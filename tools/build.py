@@ -466,6 +466,13 @@ def main():
     p.add_argument('--reshade-dylib', type=Path, help='optional libmacbeth_reshade.dylib to bundle in Frameworks/')
     p.add_argument('--no-reshade', action='store_true', help='skip bundling libmacbeth_reshade.dylib even if found in the default cache')
     p.add_argument('--no-call-trace', action='store_true', help='omit per-function diagnostic ring writes')
+    p.add_argument('--opt-level', choices=['O1', 'O2', 'O3', 'Os'],
+                   default=os.environ.get('MACBETH_OPT_LEVEL') or 'O2',
+                   help='clang optimization level for every source (default: O2, or $MACBETH_OPT_LEVEL)')
+    p.add_argument('--no-fixed-mem', action='store_true',
+                   default=os.environ.get('MACBETH_NO_FIXED_MEM') == '1',
+                   help='address guest memory through the MEM pointer instead of the fixed RT_MEM_BASE '
+                        '(also $MACBETH_NO_FIXED_MEM=1)')
     p.add_argument('--deployment-target', default=None, help='macOS deployment target (default: host major.0, min 14.0)')
     p.add_argument('--version', default=None, help='positive numeric app build version')
     args = p.parse_args()
@@ -479,6 +486,9 @@ def main():
     matched_probes = set()
     probe = args.target == 'probe'
     host_check = args.target == 'host-check'
+    if args.opt_level not in ('O1', 'O2', 'O3', 'Os'):
+        p.error(f'unsupported optimization level {args.opt_level!r} (MACBETH_OPT_LEVEL); use O1, O2, O3 or Os')
+    fixed_mem = not probe and not host_check and not args.no_fixed_mem
     exe_sha = digest(args.exe) if (not probe and args.exe and args.exe.is_file()) else None
     script_ext_active = bool(
         args.game == 'fnv' and not probe and not host_check and exe_sha and script_ext_patches.is_supported(exe_sha)
@@ -569,7 +579,12 @@ def main():
             if patched or matched:
                 compiled_source = tmp / ('patched-' + source.name)
                 compiled_source.write_bytes(content)
-            flags = ['-O1', '-I', str(H), '-I', str(R), '-I', str(M)]
+            flags = ['-' + args.opt_level, '-I', str(H), '-I', str(R), '-I', str(M)]
+            if fixed_mem:
+                # Generated code folds the guest base into its addresses; the host keeps the MEM
+                # pointer and must then obtain exactly that mapping (FNVGuestMemory.h).
+                generated_tu = bool(args.generated) and source.parent.resolve() == args.generated.resolve()
+                flags.append('-DRT_FIXED_MEM' if generated_tu else '-DFNV_REQUIRE_FIXED_MEM')
             if profile['define']:
                 flags.append(profile['define'])
             if script_ext_active and source.name == 'script_ext.c':
@@ -748,7 +763,8 @@ def main():
                 'CFBundleURLSchemes': ['nxm'],
             }]
         info['FNVGuestCallTraceEnabled'] = bool(not probe and not args.no_call_trace)
-        info['FNVOptimizationLevel'] = 'O1'
+        info['FNVOptimizationLevel'] = args.opt_level
+        info['FNVGuestFixedMem'] = fixed_mem
         icon_source = M / 'Assets' / profile['icon']
         info.update(compile_icon(tmp, resources_dir, icon_source))
         try:

@@ -17,6 +17,7 @@
 #include "../rt.h"
 #include "host.h"
 #include "script_ext.h"
+_Static_assert(FNV_GUEST_FIXED_BASE == RT_MEM_BASE, "guest base must match generated code");
 int host_run_guest(CPU *c, uint32_t entry);
 
 uint8_t *MEM;
@@ -219,7 +220,15 @@ int fnv_run_game(int argc, char **argv) {
     if (argc < 2) { fprintf(stderr, "usage: %s game.exe [args]\n", argv[0]); return 2; }
     install_fault_handler();
     void *p = fnv_reserve_guest();
-    if (p == MAP_FAILED) { perror("reserve 4 GiB guest address space"); return 1; }
+    if (p == MAP_FAILED) {
+        perror("reserve 4 GiB guest address space");
+#ifdef FNV_REQUIRE_FIXED_MEM
+        fprintf(stderr, "[host] this build needs guest memory at %#llx; rebuild with MACBETH_NO_FIXED_MEM=1 "
+                        "(tools/build.py --no-fixed-mem) if that address is unavailable\n",
+                (unsigned long long)FNV_GUEST_FIXED_BASE);
+#endif
+        return 1;
+    }
     MEM = p;
     // the game's main thread runs the frame: keep it on performance cores ahead of the game's workers
     // (a CLI process otherwise starts at default QoS and can land on efficiency cores)

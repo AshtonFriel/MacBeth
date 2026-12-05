@@ -37,3 +37,27 @@ all bounded state probes, trap reporting, graphics and user settings. Only the
 per-function `RT_ENTER` ring writes are omitted. The IPA records the selected
 mode in `FNVGuestCallTraceEnabled`. This is a candidate until a matched phone
 comparison measures its effect; the thermal state must be considered separately.
+
+## Build-level candidates: optimization level and fixed guest base
+
+Two build switches are candidates until a matched benchmark on a Mac confirms them.
+Both are recorded in the bundle's `Info.plist` (`FNVOptimizationLevel`,
+`FNVGuestFixedMem`) so a `[perf]` log can be tied to the build that produced it.
+
+| Switch | Default | Baseline for comparison |
+| --- | --- | --- |
+| `tools/build.py --opt-level O1\|O2\|O3\|Os` or `MACBETH_OPT_LEVEL` | `O2` | `MACBETH_OPT_LEVEL=O1` (the previous hardcoded level) |
+| `tools/build.py --no-fixed-mem` or `MACBETH_NO_FIXED_MEM=1` | fixed base on | `MACBETH_NO_FIXED_MEM=1` (the previous pointer-relative code) |
+
+With the fixed base, generated translation units are compiled with `-DRT_FIXED_MEM`
+and address guest memory relative to the constant `RT_MEM_BASE` instead of
+reloading the `MEM` pointer after byte stores that could alias it. The host
+requests the 4 GiB reservation at that address as a hint (never `MAP_FIXED`) and
+refuses to start if the kernel places it elsewhere. Host sources keep using the
+`MEM` pointer. The probe and `host-check` targets are unaffected.
+
+The environment variables are read by `tools/build.py`, so they also apply to
+`quick-install.sh`. Changing either switch changes the object cache key: the
+first build after a change recompiles every translation unit, and `-O2` takes
+longer than `-O1`. Compare `main_cpu_ms` over the same benchmark window, at the
+same thermal state, across the four combinations before keeping the defaults.
