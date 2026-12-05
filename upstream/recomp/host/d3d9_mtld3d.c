@@ -1719,9 +1719,34 @@ int d3d9_mtld3d_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch,
     uint32_t desc[8] = {0};
     typedef int32_t (*DescFn)(void *, void *);
     if (((DescFn)host_vtbl(hs)[12])(hs, desc) < 0) return 0;
-    HostLockedRect hlr = {0, NULL};
+
     typedef int32_t (*LockFn)(void *, HostLockedRect *, const void *, uint32_t);
-    if (((LockFn)host_vtbl(hs)[13])(hs, &hlr, NULL, 0) < 0 || !hlr.pBits) return 0;
+    typedef int32_t (*UnlockFn)(void *);
+    HostLockedRect hlr = {0, NULL};
+    void *hdev = NULL, *tmp_sys = NULL;
+    void *target = hs;
+    if (((LockFn)host_vtbl(hs)[13])(hs, &hlr, NULL, 0) < 0 || !hlr.pBits) {
+        // Non-dynamic D3DPOOL_DEFAULT texture surfaces cannot be locked directly in D3D9 / mtld3d
+        // (e.g. Scaleform gradient textures loaded via D3DXLoadSurfaceFromMemory). Stage through
+        // a temporary D3DPOOL_SYSTEMMEM offscreen-plain surface and upload via UpdateSurface.
+        typedef int32_t (*GetDevFn)(void *, void **);
+        typedef int32_t (*PlainFn)(void *, uint32_t, uint32_t, uint32_t, uint32_t, void **, void **);
+        typedef uint32_t (*RelFn)(void *);
+        if (((GetDevFn)host_vtbl(hs)[3])(hs, &hdev) < 0 || !hdev) return 0;
+        uint32_t dw = desc[6] ? desc[6] : 1, dh = desc[7] ? desc[7] : 1;
+        if (((PlainFn)host_vtbl(hdev)[36])(hdev, dw, dh, desc[0], 2 /* D3DPOOL_SYSTEMMEM */, &tmp_sys, NULL) < 0 || !tmp_sys) {
+            ((RelFn)host_vtbl(hdev)[2])(hdev);
+            return 0;
+        }
+        hlr.Pitch = 0;
+        hlr.pBits = NULL;
+        if (((LockFn)host_vtbl(tmp_sys)[13])(tmp_sys, &hlr, NULL, 0) < 0 || !hlr.pBits) {
+            ((RelFn)host_vtbl(tmp_sys)[2])(tmp_sys);
+            ((RelFn)host_vtbl(hdev)[2])(hdev);
+            return 0;
+        }
+        target = tmp_sys;
+    }
 
     int blk = d3d_fmt_block(desc[0]);
     uint32_t dst_h = desc[7] ? desc[7] : 1;
@@ -1733,9 +1758,16 @@ int d3d9_mtld3d_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch,
     for (uint32_t r = 0; r < rows; r++)
         memcpy((uint8_t *)hlr.pBits + (size_t)r * dst_pitch, src + (size_t)r * src_pitch, row_bytes);
 
-    typedef int32_t (*UnlockFn)(void *);
-    ((UnlockFn)host_vtbl(hs)[14])(hs);
-    return 1;
+    ((UnlockFn)host_vtbl(target)[14])(target);
+    int ok = 1;
+    if (tmp_sys) {
+        typedef int32_t (*UpdateFn)(void *, void *, const void *, void *, const void *);
+        typedef uint32_t (*RelFn)(void *);
+        ok = ((UpdateFn)host_vtbl(hdev)[30])(hdev, tmp_sys, NULL, hs, NULL) >= 0;
+        ((RelFn)host_vtbl(tmp_sys)[2])(tmp_sys);
+        ((RelFn)host_vtbl(hdev)[2])(hdev);
+    }
+    return ok;
 }
 
 // ---- CPU helpers for the general (readback / convert / resize / compress) copy path -------------
