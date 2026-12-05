@@ -212,6 +212,13 @@ static _Atomic int g_status_w, g_status_h;
 
 // ---- Helpers ------------------------------------------------------------------------------------
 
+// GPU time of the engine's own command buffers, reported in the [perf] line as fg_gpu_ms
+// (FNVPostProcess.m; weak so builds without the mtld3d present hook still link).
+extern void fnv_perf_track_gpu(void *cb, int kind) __attribute__((weak));
+static inline void fg_track_gpu(id<MTLCommandBuffer> cb) {
+    if (cb && fnv_perf_track_gpu) fnv_perf_track_gpu((__bridge void *)cb, 1);
+}
+
 static double fg_now(void) {
     return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
 }
@@ -1223,6 +1230,7 @@ static void fg_ane_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
     id<MTLCommandBuffer> cb = nil;
     if (processor && w > 0 && h > 0 && in_pb0 && in_pb1 && outs_ok && ring_prev && ring_curr) {
         cb = [g_cmd_queue commandBuffer];
+        fg_track_gpu(cb);
     }
     if (!cb) {
         if (in_pb0) CVPixelBufferRelease(in_pb0);
@@ -1576,6 +1584,7 @@ static void fg_mfx_encode(id<MTLDevice> dev, CVPixelBufferRef vectors, uint64_t 
     if (!produces) g_mfx_warmup--;
 
     id<MTLCommandBuffer> cb = [g_cmd_queue commandBuffer];
+    fg_track_gpu(cb);
     if (!cb) { CVPixelBufferRelease(vectors); atomic_store(&g_mfx_out_busy[out_index], 0); atomic_store(&g_inflight, 0); return; }
     if (g_mfx_depth_clear) {
         // Captured content has no depth: a plane at the far plane is the honest answer, and MetalFX
@@ -1727,6 +1736,7 @@ static void fg_mfx_encode_camera(id<MTLDevice> dev, id<MTLTexture> ring_prev, id
     if (!produces) g_mfx_warmup--;
 
     id<MTLCommandBuffer> cb = [g_cmd_queue commandBuffer];
+    fg_track_gpu(cb);
     if (!cb) {
         atomic_store(&g_mfx_out_busy[out_index], 0);
         atomic_store(&g_inflight, 0);
@@ -1863,6 +1873,7 @@ static void fg_mfx_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
     id<MTLTexture> luma_curr = g_me_luma[1];
     if (!luma_prev || !luma_curr) { atomic_store(&g_inflight, 0); return; }
     id<MTLCommandBuffer> cb = [g_cmd_queue commandBuffer];
+    fg_track_gpu(cb);
     if (!cb) { atomic_store(&g_inflight, 0); return; }
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     [e setComputePipelineState:g_pso_luma];

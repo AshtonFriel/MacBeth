@@ -145,6 +145,30 @@ static id<MTLTexture> pp_make_rt(id<MTLDevice> dev, MTLPixelFormat pf, NSUIntege
     return [dev newTextureWithDescriptor:td];
 }
 
+// ---- GPU timing for the [perf] line ------------------------------------------------------------
+// kind 0: the frame's present command buffer (mtld3d hands it to the hook before committing it);
+// kind 1: Frame Gen's own command buffers. Sums are taken every ~2 s by d3d9_mtld3d.c.
+#include <stdatomic.h>
+static _Atomic uint64_t pp_gpu_ns[2], pp_gpu_n[2];
+void fnv_perf_track_gpu(void *cb_p, int kind) {
+    if (!cb_p || kind < 0 || kind > 1) return;
+    id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cb_p;
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        if (b.status != MTLCommandBufferStatusCompleted) return;
+        double dt = b.GPUEndTime - b.GPUStartTime;
+        if (dt > 0.0 && dt < 1.0) {
+            atomic_fetch_add_explicit(&pp_gpu_ns[kind], (uint64_t)(dt * 1e9), memory_order_relaxed);
+            atomic_fetch_add_explicit(&pp_gpu_n[kind], 1, memory_order_relaxed);
+        }
+    }];
+}
+void fnv_perf_take_gpu(uint64_t ns[2], uint64_t n[2]) {
+    for (int i = 0; i < 2; i++) {
+        ns[i] = atomic_exchange_explicit(&pp_gpu_ns[i], 0, memory_order_relaxed);
+        n[i] = atomic_exchange_explicit(&pp_gpu_n[i], 0, memory_order_relaxed);
+    }
+}
+
 static int pp_ensure_common(id<MTLDevice> dev, MTLPixelFormat dstFmt) {
     if (!pp_nearest_samp) {
         MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
@@ -765,6 +789,7 @@ int fnv_mtld3d_present_hook(
         CAMetalLayer *layer = layer_p ? (__bridge CAMetalLayer *)layer_p : nil;
         id<CAMetalDrawable> drawable = (__bridge id<CAMetalDrawable>)drawable_p;
         id<MTLTexture> src = (__bridge id<MTLTexture>)source_p;
+        fnv_perf_track_gpu(cb_p, 0);
 
         int upscaler = fnv_graphics_upscaler();
         int temporal_on = (upscaler == 2 && (!fnv_display_scale_percent || fnv_display_scale_percent() < 100u));

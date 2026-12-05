@@ -21,3 +21,10 @@ int fnv_mtld3d_present_hook(
     void *source_tex,
     uint64_t seq,
     void *userdata);
+
+// GPU timing for the [perf] line. fnv_perf_track_gpu adds a completion handler to an
+// id<MTLCommandBuffer> that has not been committed yet (kind 0: the frame's present command
+// buffer, kind 1: Frame Gen's own). fnv_perf_take_gpu returns and clears the summed GPU
+// nanoseconds and the number of completed buffers per kind.
+void fnv_perf_track_gpu(void *cmd_buf, int kind);
+void fnv_perf_take_gpu(uint64_t ns[2], uint64_t n[2]);
