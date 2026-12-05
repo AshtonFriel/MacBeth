@@ -13,7 +13,9 @@ All four titles share one unified recompiler, Metal backend, and `quick-install.
    - **The Elder Scrolls V: Skyrim 32-bit LE (Steam AppID `72850`, patch `1.9.32.0.8`):** Windows-only on Steam — *Special Edition* and *Anniversary Edition* are not supported. No manual pre-download needed (`--download` or `--download-steam` installs `steamcmd` and fetches it for you).
    - **The Elder Scrolls IV: Oblivion GOTY / Deluxe (Steam AppID `22330`, GOG `1458058109`/`2038522517`, patch `1.2.0416`):** Steam or GOG. Both Steam GOTY variants install through AppID `22330` (Deluxe owners automatically receive Depot `22333` with all 8 additional plug-ins). On GOG, the **Deluxe** product is English and includes all DLC, while the standard **GOTY** product is localized (en/fr/de/es/it). `--download` / `--download-steam` / `--download-gog` fetch it for you.
 
-**Build & install:**
+**Recommended — Graphical installer:** download [`MacBeth-Installer.dmg`](https://github.com/pedroh77/MacBeth/releases) from the [Releases](https://github.com/pedroh77/MacBeth/releases) page, open it, and drag **MacBeth Installer.app** to `/Applications`. Because the app is ad-hoc signed, macOS may block it on first launch; use right-click → **Open**, or allow it in **System Settings → Privacy & Security → Open Anyway**.
+
+**Alternative — Terminal script:**
 
 ```sh
 ./quick-install.sh
