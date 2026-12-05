@@ -7,7 +7,7 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 12
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: bash tests/run.sh
       - run: python3 tools/build.py probe
       - run: python3 tools/verify_ipa.py build/FNVShimProbe.ipa --target probe --receipt build/probe-validation.json
@@ -19,7 +19,7 @@ jobs:
           xcrun vtool -show-build "$bin" | grep -E 'platform IOS$'
           xcrun otool -L "$bin" | grep 'UIKit.framework'
           if xcrun otool -L "$bin" | grep -q 'AppKit.framework'; then exit 1; fi
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: FNVShimProbe-iPhone
           path: build/FNVShimProbe.ipa

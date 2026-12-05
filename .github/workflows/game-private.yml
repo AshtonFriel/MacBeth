@@ -75,7 +75,7 @@ jobs:
       BUILD_VERSION: ${{ inputs.build_version }}
       CALL_TRACE: ${{ inputs.call_trace && '1' || '0' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Require private repository
         run: test '${{ github.event.repository.private }}' = true
       - name: Download and validate approved inputs
@@ -97,14 +97,14 @@ jobs:
           python3 tools/build.py game --generated "$RUNNER_TEMP/fnv-private/generated" --exe "$RUNNER_TEMP/fnv-private/FalloutNV.exe" --jobs 2 --cache build/ios-objects --state-probes "$STATE_PROBES" --codec-prefix build/codecs-ios --hybrid-input "$HYBRID_INPUT" --version "${BUILD_VERSION:-$GITHUB_RUN_NUMBER}" "${trace_args[@]}"
       - name: Verify game IPA
         run: python3 tools/verify_ipa.py build/FNVGame.ipa --target game --receipt build/game-validation.json
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: FNVGame-private-arm64
           path: |
             build/FNVGame.ipa
             build/game-validation.json
           retention-days: 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         continue-on-error: true
         with:

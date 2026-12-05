@@ -10,9 +10,9 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: python3 tools/build_codecs.py '${{ matrix.platform }}' --out build/codecs
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: FNV-public-codecs-${{ matrix.platform }}
           path: build/codecs/prefix

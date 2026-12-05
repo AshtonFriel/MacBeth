@@ -52,7 +52,7 @@ jobs:
       SNAPSHOT_RUN_ID: ${{ inputs.snapshot_run_id }}
       REFERENCE_FILES_COMMIT: ${{ inputs.reference_files_commit }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - name: Verify startup failure gate
@@ -140,13 +140,13 @@ jobs:
       - name: Compare repaired filesystem on the same case-sensitive fixture
         if: always() && inputs.input_tag != '' && inputs.reference_files_commit != '' && steps.native_build.outcome == 'success'
         run: python3 tools/run_startup.py build/startup/fnv-startup "$RUNNER_TEMP/fnv-private/FalloutNV.exe" --out build/diagnostics --label synthetic-bsa-sensitive --case-sensitive
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && inputs.input_tag != ''
         with:
           name: FNV-startup-diagnostics-private
           path: build/diagnostics
           retention-days: 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && inputs.input_tag != ''
         with:
           name: FNV-native-objects-private

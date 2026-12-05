@@ -264,13 +264,13 @@ if [[ -f "${RESHADE_PIN_STAMP}" ]]; then
   fi
 fi
 for candidate in "${RESHADE_TAG}" "${RESHADE_FALLBACK_TAG}"; do
-  if [[ " ${PIN_CANDIDATES[*]} " != *" ${candidate} "* ]]; then
+  if [[ " ${PIN_CANDIDATES[*]-} " != *" ${candidate} "* ]]; then
     PIN_CANDIDATES+=("${candidate}")
   fi
 done
 
 RESHADE_BUILT=0
-for candidate in "${PIN_CANDIDATES[@]}"; do
+for candidate in ${PIN_CANDIDATES[@]+"${PIN_CANDIDATES[@]}"}; do
   log "Trying ReShade ${candidate}"
   if build_with_reshade_tag "${candidate}"; then
     RESHADE_BUILT=1
@@ -292,7 +292,7 @@ done
 
 if [[ "${RESHADE_BUILT}" != "1" ]]; then
   rm -f "${RESHADE_PIN_STAMP}"
-  die "build failed for every ReShade pin (${PIN_CANDIDATES[*]})"
+  die "build failed for every ReShade pin (${PIN_CANDIDATES[*]-})"
 fi
 
 [[ -f "${BUILT_DYLIB}" ]] || die "build did not produce ${BUILT_DYLIB}"

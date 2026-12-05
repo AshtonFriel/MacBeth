@@ -28,7 +28,7 @@ jobs:
     runs-on: macos-15
     steps:
       - name: Checkout port repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install cmake if needed
         run: |
@@ -38,7 +38,7 @@ jobs:
           cmake --version
 
       - name: Cache pinned ReShade / SPIRV-Cross sources and build tree
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ${{ github.workspace }}/.reshade-cache/src
@@ -81,7 +81,7 @@ jobs:
           cat "${RELEASE_ASSET_NAME}.sha256"
 
       - name: Upload workflow artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: libmacbeth_reshade-macos-arm64
           path: |

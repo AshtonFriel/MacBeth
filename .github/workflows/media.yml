@@ -24,7 +24,7 @@ jobs:
     env:
       GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
       - run: python3 tests/dshow_source_test.py --reference
@@ -36,7 +36,7 @@ jobs:
       - run: python3 tests/movie_draw_test.py
       - run: python3 tests/touch_settings_test.py
       - run: python3 tests/touch_overlay_test.py
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: FNV-touch-overlay-checks
