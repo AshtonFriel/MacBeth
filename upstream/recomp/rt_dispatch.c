@@ -22,11 +22,23 @@ __attribute__((weak)) void rt_fallback(CPU *c, uint32_t a) { rt_trap(c, TRAP_NOF
 #define DISP_LO 0x00400000u
 #define DISP_HI 0x01080000u
 static uint32_t *disp;
+// Inline fast path of generated indirect calls (RT_CALLI in rt.h): one GuestFn per 16-byte slot.
+// Filled with relaxed stores, so a racing reader sees either 0 (and takes rt_call) or the pointer.
+GuestFn rt_fast_tab[(RT_FAST_HI - RT_FAST_LO) >> 4];
+_Static_assert(RT_FAST_LO == DISP_LO && RT_FAST_HI == DISP_HI, "fast table covers the dispatch range");
+static int rt_call_hooked(uint32_t a);
 static void disp_build(void) {
     uint32_t *t = calloc(DISP_HI - DISP_LO, sizeof *t);
     for (int i = 0; i < rt_fn_count; i++) {
         uint32_t a = rt_fn_addr[i];
         if (a >= DISP_LO && a < DISP_HI) t[a - DISP_LO] = (uint32_t)i + 1;
+    }
+    // Addresses rt_call intercepts before dispatching stay out of the fast table, so generated
+    // call sites still reach rt_call for them.
+    for (int i = 0; i < rt_fn_count; i++) {
+        uint32_t a = rt_fn_addr[i];
+        if (a >= RT_FAST_LO && a < RT_FAST_HI && !((a - RT_FAST_LO) & 15) && !rt_call_hooked(a))
+            __atomic_store_n(&rt_fast_tab[(a - RT_FAST_LO) >> 4], rt_fn_ptr[i], __ATOMIC_RELAXED);
     }
     if (!__sync_bool_compare_and_swap(&disp, NULL, t)) free(t);
 }
@@ -715,6 +727,19 @@ static void rt_skyrim_default_heap_patch(CPU *c) {
     }
 }
 #endif
+
+// Every address rt_call below handles specially before its table lookup. Keep in step with it.
+static int rt_call_hooked(uint32_t a) {
+#ifdef FNV_GAME_SKYRIM
+    if (a == 0x00a4de80u) return 1;
+#endif
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION)
+    if ((a == 0x7664d0u || a == 0x766430u || a == 0x7664a0u || a == 0x766510u || a == 0x767660u) && rt_trace_voice())
+        return 1;
+#endif
+    (void)a;
+    return 0;
+}
 
 void rt_call(CPU *c, uint32_t a) {
 #ifdef FNV_GAME_SKYRIM

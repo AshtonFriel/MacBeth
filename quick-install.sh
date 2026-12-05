@@ -2249,10 +2249,20 @@ SHORT_SHA="${ACTUAL_SHA:0:12}"
 TRANS_WORK="$CACHE_ROOT/translate-$SHORT_SHA"
 GEN_DIR="$TRANS_WORK/generated"
 mkdir -p "$TRANS_WORK"
+# Generated C depends on the emitter as well as the executable: a cache written by another emitter
+# version is translated again, so emitter changes reach existing installs.
+# MACBETH_EMIT_ARGS passes A/B switches to the emitter (--no-lock-atomics, --no-fast-calls,
+# --no-readonly-loads; see docs/PERFORMANCE-INVESTIGATION.md) and is part of the cache identity.
+read -r -a EMIT_EXTRA_ARGS <<<"${MACBETH_EMIT_ARGS:-}"
+EMITTER_ID="$({ cat "$SCRIPT_DIR/tools/translate/emit.py" "$SCRIPT_DIR/tools/translate/flaglive.py"; printf '%s' "${MACBETH_EMIT_ARGS:-}"; } | shasum -a 256 | awk '{print $1}')"
 
-if [ -f "$GEN_DIR/table.c" ] && [ -f "$GEN_DIR/stubs.c" ] && ls "$GEN_DIR"/tu_*.c >/dev/null 2>&1; then
+if [ -f "$GEN_DIR/table.c" ] && [ -f "$GEN_DIR/stubs.c" ] && ls "$GEN_DIR"/tu_*.c >/dev/null 2>&1 &&
+	[ "$(cat "$GEN_DIR/.emitter-id" 2>/dev/null)" = "$EMITTER_ID" ]; then
 	ok "Using cached translated C sources ($GEN_DIR)"
 else
+	if [ -f "$GEN_DIR/table.c" ]; then
+		ok "Translator changed since the cached C sources were generated; translating again"
+	fi
 	rm -rf "$GEN_DIR"
 	# Isolate Ghidra's user settings/OSGi compiled-bundle cache per translation run so
 	# cached .class files compiled under a different JDK cannot trigger UnsupportedClassVersionError,
@@ -2304,7 +2314,7 @@ else
 
 		run_logged_task "Emitting C translation units (~3 min)" "$TRANS_WORK/emit.log" \
 			python3 "$SCRIPT_DIR/tools/translate/emit.py" "$JSONL" "$GEN_DIR" \
-			--extra "$SYM_DIR/extra_entries.json" \
+			--extra "$SYM_DIR/extra_entries.json" --exe "$EXE_PATH" ${EMIT_EXTRA_ARGS[@]+"${EMIT_EXTRA_ARGS[@]}"} \
 			|| die "C translation failed (see $TRANS_WORK/emit.log)"
 	else
 		if [ -z "${GHIDRA_HEADLESS_MAXMEM:-}" ]; then
@@ -2379,9 +2389,12 @@ PY
 
 		run_logged_task "Emitting C translation units" "$TRANS_WORK/emit.log" \
 			python3 "$SCRIPT_DIR/tools/translate/emit.py" "$JSONL" "$GEN_DIR" \
-			--extra "$PASS_OUT/merged-extra-entries.json" \
+			--extra "$PASS_OUT/merged-extra-entries.json" --exe "$EXE_PATH" ${EMIT_EXTRA_ARGS[@]+"${EMIT_EXTRA_ARGS[@]}"} \
 			|| die "C translation failed (see $TRANS_WORK/emit.log)"
 	fi
+
+	printf '%s\n' "$EMITTER_ID" > "$GEN_DIR/.emitter-id"
+	grep -E '^LOCK:' "$TRANS_WORK/emit.log" 2>/dev/null | sed 's/^/  /' || true
 
 	if [ "$KEEP_GHIDRA" = no ]; then
 		rm -rf "$GHIDRA_PROJ" "$GHIDRA_CONFIG" "$JSONL" "$JSONL.regs.json" "$JSONL.userops.json"

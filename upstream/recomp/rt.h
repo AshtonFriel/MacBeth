@@ -242,6 +242,51 @@ static inline void STM(uint32_t a, V v, int n) {
 static inline U LDMW(uint32_t a, int n) { U v = 0; memcpy(&v, MEM + a, n); __atomic_thread_fence(__ATOMIC_ACQUIRE); return v; }
 static inline void STMW(uint32_t a, U v, int n) { __atomic_thread_fence(__ATOMIC_RELEASE); memcpy(MEM + a, &v, n); }
 void rt_lock(void);
+void rt_unlock(void);
+
+// ---- LOCK-prefixed read-modify-write as a compare-and-swap loop --------------------------------
+// The emitter turns `LOCK op [mem]` (and XCHG with memory) into: load the old value, compute the
+// instruction as usual, then RT_ACAS the result in; if another thread changed the location in
+// between, the inputs are restored and the instruction re-runs. Aligned accesses are real
+// sequentially-consistent atomics, so they are atomic against every other access like on x86, not
+// only against other LOCKed instructions. Misaligned ones (legal on x86, rare) fall back to the
+// global lock; one address always takes the same path.
+static inline V RT_ALD(uint32_t a, int n) { return LDM(a, n); }
+static inline int RT_ACAS(uint32_t a, V *exp, V nv, int n) {
+    uint8_t *p = MEM + a;
+    if (!(a & (uint32_t)(n - 1))) {
+        switch (n) {
+        case 1: { uint8_t e = (uint8_t)*exp; int ok = __atomic_compare_exchange_n(p, &e, (uint8_t)nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); *exp = e; return ok; }
+        case 2: { uint16_t e = (uint16_t)*exp; int ok = __atomic_compare_exchange_n((uint16_t *)(void *)p, &e, (uint16_t)nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); *exp = e; return ok; }
+        case 4: { uint32_t e = (uint32_t)*exp; int ok = __atomic_compare_exchange_n((uint32_t *)(void *)p, &e, (uint32_t)nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); *exp = e; return ok; }
+        case 8: { uint64_t e = *exp; int ok = __atomic_compare_exchange_n((uint64_t *)(void *)p, &e, nv, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST); *exp = e; return ok; }
+        }
+    }
+    rt_lock();
+    V cur = LDV(p, n);
+    int ok = cur == (*exp & MASKV(n));
+    if (ok) STV(p, nv, n); else *exp = cur;
+    rt_unlock();
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    return ok;
+}
+
+// ---- indirect calls: inline fast path -----------------------------------------------------------
+// Function entries on the 16-byte grid of the main code range resolve with one table load; anything
+// else (off-grid entries, import thunks, script calls, hooked addresses, an empty slot before the
+// table is filled) takes rt_call. rt_dispatch.c owns and fills the table.
+#define RT_FAST_LO 0x00400000u
+#define RT_FAST_HI 0x01080000u
+extern GuestFn rt_fast_tab[(RT_FAST_HI - RT_FAST_LO) >> 4];
+static inline __attribute__((always_inline)) void RT_CALLI(CPU *c, uint32_t a) {
+    uint32_t off = a - RT_FAST_LO;
+    if (__builtin_expect(!(off & 15) && off < RT_FAST_HI - RT_FAST_LO, 1)) {
+        GuestFn f = __atomic_load_n(&rt_fast_tab[off >> 4], __ATOMIC_RELAXED);
+        if (__builtin_expect(f != 0, 1)) { f(c); return; }
+    }
+    rt_call(c, a);
+}
+
 // RT_X87CHECK: report calls / returns made with more x87 values live than the ABI allows
 #ifdef RT_X87CHECK
 void rt_x87_violation(uint32_t at, int depth, int allowed);
@@ -249,7 +294,6 @@ void rt_x87_violation(uint32_t at, int depth, int allowed);
 #else
 #define X87CHK(at, allowed) ((void)0)
 #endif
-void rt_unlock(void);
 
 // ---- x87 registers as doubles ----------------------------------------------------------------
 // ST0..ST7 live in the register file as 8-byte doubles (offsets 4352 + 16*i). 80-bit extended

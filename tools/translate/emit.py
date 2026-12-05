@@ -67,6 +67,32 @@ def f80_to_hexfloat(b):
     return f"({float.hex(sign * math.ldexp(float(m), e - 16383 - 63))})"
 
 
+def readonly_ranges(exe_path):
+    """[lo, hi) guest ranges of the PE image's non-writable sections (.text, .rdata, ...).
+
+    Guest code never writes them (the import table in .rdata is bound before any guest code runs),
+    so loads from constant addresses inside them need no x86 memory-ordering fence."""
+    with open(exe_path, "rb") as f:
+        d = f.read()
+    pe = int.from_bytes(d[0x3C:0x40], "little")
+    if d[pe:pe + 4] != b"PE\0\0":
+        raise SystemExit(f"{exe_path}: not a PE image")
+    nsec = int.from_bytes(d[pe + 6:pe + 8], "little")
+    osz = int.from_bytes(d[pe + 20:pe + 22], "little")
+    if int.from_bytes(d[pe + 24:pe + 26], "little") != 0x10B:
+        raise SystemExit(f"{exe_path}: not a 32-bit PE image")
+    base = int.from_bytes(d[pe + 24 + 28:pe + 24 + 32], "little")
+    out = []
+    for i in range(nsec):
+        sh = pe + 24 + osz + 40 * i
+        vs, va, rs = (int.from_bytes(d[sh + k:sh + k + 4], "little") for k in (8, 12, 16))
+        chars = int.from_bytes(d[sh + 36:sh + 40], "little")
+        size = vs or rs
+        if size and not chars & 0x80000000:        # IMAGE_SCN_MEM_WRITE
+            out.append((base + va, base + va + size))
+    return out
+
+
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import flaglive  # noqa: E402
 FLAG_BY_BIT = {b: o for o, b in flaglive.FLAG_BITS.items()}
@@ -79,6 +105,10 @@ class FnEmitter:
     extras = {}         # function entry -> [secondary entry addresses] (FixEntries.java)
     jump_targets = set()  # addresses entered by a jump from another function (pass 1)
     userops = []        # CALLOTHER index -> name (from <in>.userops.json)
+    readonly = []       # [lo, hi) guest ranges of read-only image sections (--exe)
+    lock_atomics = True # LOCKed read-modify-writes as compare-and-swap loops (--no-lock-atomics: global lock)
+    calli = "RT_CALLI"  # indirect calls: inline fast table (--no-fast-calls: rt_call)
+    stats = Counter()   # emission statistics for emit_report.json
 
     def __init__(self, fn):
         self.fn = fn
@@ -92,6 +122,7 @@ class FnEmitter:
         self.frame_ebp = len(ins0) >= 2 and ins0[0]["m"] == "PUSH EBP" and ins0[1]["m"] == "MOV EBP,ESP"
         self.stack_u = set()
         # MMX (8-byte views of the x87 registers) would alias the double representation
+        self.lock_decls = []                     # (C type, name) of LOCK compare-and-swap temporaries
         self.no_st = any(v and v[0] == "register" and 4352 <= v[1] < 4480 and v[2] != 10
                          for i in fn["insns"] for o in i["ops"] for v in ([o[1]] if o[1] else []) + o[2])
 
@@ -127,6 +158,16 @@ class FnEmitter:
                 base += (hi - lo + 7) & ~7
         return ulocal, umap, max(base, 8)
 
+    def is_ro(self, addr, n):
+        return any(lo <= addr and addr + n <= hi for lo, hi in self.readonly)
+
+    def ro_load(self, addr, n):
+        """A load from a constant address in a read-only section: plain, no ordering fence."""
+        self.stats["readonly_loads"] += 1
+        if n == 10:
+            return f"f80_get(GM(0x{hx(addr)}u))"
+        return f"LD(GM(0x{hx(addr)}u),{n})" if n > 8 else f"LDV(GM(0x{hx(addr)}u),{n})"
+
     def uoff(self, off):
         start, base = self.umap[off]
         return base + (off - start)
@@ -159,7 +200,7 @@ class FnEmitter:
                     return self.ulocal[off][0]
                 return f"U2F(LD(UQ+{self.uoff(off)},10))"
             if sp == "ram":
-                return f"LDMF(0x{hx(off)}u)"
+                return self.ro_load(off, n) if self.is_ro(off, n) else f"LDMF(0x{hx(off)}u)"
         wide = n > 8
         if sp == "const":
             return (f"((U)0x{hx(off)}ULL)" if wide else f"((V)0x{hx(off & ((1 << (8 * min(n, 8))) - 1))}ULL)")
@@ -181,6 +222,8 @@ class FnEmitter:
                 return self.ulocal[off][0]
             return f"LD(UQ+{self.uoff(off)},{n})" if wide else f"LDV(UQ+{self.uoff(off)},{n})"
         if sp == "ram":
+            if self.is_ro(off, n):
+                return self.ro_load(off, n)
             return f"LDMW(0x{hx(off)}u,{n})" if wide else f"LDM(0x{hx(off)}u,{n})"
         raise Unsupported(f"space {sp}")
 
@@ -287,6 +330,8 @@ class FnEmitter:
         if opc == "COPY":
             return self.wr(out, self.rdU(ins[0]) if n > 8 else self.rd(ins[0]))
         if opc == "LOAD":
+            if ins[1][0] == "const" and self.is_ro(ins[1][1], n):
+                return self.wr(out, self.ro_load(ins[1][1], n))
             addr = self.rd(ins[1]) if ins[1][2] <= 8 else self.rdU(ins[1])
             if self.is_stack_addr(ins[1]):
                 return self.wr(out, f"LD(GM({addr}),{n})" if n > 8 else f"LDV(GM({addr}),{n})")
@@ -398,7 +443,7 @@ class FnEmitter:
             v = self.rd(ins[0])
             cases = "".join(f"case 0x{hx(t)}u:goto L_{hx(t)};" for t in insn.get("targets", []) if t in self.addrs)
             return (f"RT_BRANCH(0x{hx(a)}u);"
-                    f"switch((uint32_t){v}){{{cases}default:{self.save_all()}rt_call(c,(uint32_t){v});return;}}")
+                    f"switch((uint32_t){v}){{{cases}default:{self.save_all()}{self.calli}(c,(uint32_t){v});return;}}")
         if opc == "RETURN":
             return f"X87CHK(0x{hx(a)}u,1);X87_RET;{self.flag_store(self.producers.get(self.fn['entry'], 0))}{self.save()}return;"
         if opc == "CALL":
@@ -406,7 +451,7 @@ class FnEmitter:
             return (f"X87CHK(0x{hx(a)}u,2);{{X87_PRE;{self.flag_store(self.consumers.get(t, 0))}{self.save()}{self.call_raw(t)}{self.load_stmt()}X87_POST;}}"
                     f"{self.flag_load(self.reload.get((self.fn['entry'], a), 0))}")
         if opc == "CALLIND":
-            return (f"{{uint32_t _t=(uint32_t){self.rd(ins[0])};X87_PRE;{self.save()}rt_call(c,_t);{self.load_stmt()}X87_POST;"
+            return (f"{{uint32_t _t=(uint32_t){self.rd(ins[0])};X87_PRE;{self.save()}{self.calli}(c,_t);{self.load_stmt()}X87_POST;"
                     f"{self.flag_load(self.reload.get((self.fn['entry'], a), 0))}}}")
         if opc == "CALLOTHER":
             return self.callother(insn, out, ins)
@@ -430,6 +475,8 @@ class FnEmitter:
                 return self.wr(out, fg(ins[0]) if ins[0][2] == 10 else f"U2F({self.rdU(ins[0])})")
             return self.wr(out, self.rdU(ins[0]) if n > 8 else f"(V){self.rdU(ins[0])}", from_u=False)
         if opc == "LOAD":
+            if ins[1][0] == "const" and self.is_ro(ins[1][1], n):
+                return self.wr(out, self.ro_load(ins[1][1], n))
             addr = self.rd(ins[1])
             if self.is_stack_addr(ins[1]):
                 return self.wr(out, f"f80_get(GM({addr}))")
@@ -526,6 +573,129 @@ class FnEmitter:
             raise Unsupported(f"callother {name}")
         return self.wr(out, e)
 
+    # ---- LOCK-prefixed read-modify-write -> compare-and-swap loop -----------------------------
+    # Ghidra brackets a LOCKed instruction's p-code with CALLOTHER LOCK / UNLOCK; XCHG with a memory
+    # operand is locked on x86 without the prefix. When the bracketed p-code is one read-modify-write
+    # of one address (any number of LOADs, then exactly one STORE), it becomes:
+    #     save the inputs the body overwrites;  retry: old = atomic load;  ...body...;
+    #     if (!CAS(addr, old, new)) { restore the inputs; goto retry; }
+    # Anything else keeps the global rt_lock()/rt_unlock(), and the reason is counted in the report.
+    def userop_name(self, o):
+        if o[0] != "CALLOTHER" or not o[2] or o[2][0][0] != "const":
+            return None
+        k = o[2][0][1]
+        return self.userops[k] if 0 <= k < len(self.userops) else None
+
+    @staticmethod
+    def vbytes(v):
+        return {(v[0], v[1] + i) for i in range(v[2])} if v and v[0] in ("register", "unique") else set()
+
+    @staticmethod
+    def rel_target(j, tgt):
+        rel, width = tgt[1], (tgt[2] if len(tgt) > 2 and tgt[2] > 0 else 8)
+        if rel >= 1 << (8 * width - 1):
+            rel -= 1 << (8 * width)
+        return j + rel
+
+    def lock_plan(self, insn):
+        ops = insn["ops"]
+        names = [self.userop_name(o) for o in ops]
+        locked = "LOCK" in names or "UNLOCK" in names
+        implicit = insn["m"].split()[0].upper() == "XCHG"
+        if not (locked or implicit) or not self.lock_atomics:
+            return None
+        def fallback(reason):
+            kind = "lock_fallback" if locked else "xchg_unchanged"   # unplanned XCHG keeps its old form
+            self.stats[kind] += 1
+            self.stats[f"{kind}: {reason}"] += 1
+            return None
+        if locked:
+            if names.count("LOCK") != 1 or names.count("UNLOCK") != 1 or names.index("UNLOCK") < names.index("LOCK"):
+                return fallback("unpaired LOCK markers")
+            lo, hi = names.index("LOCK"), names.index("UNLOCK")
+        else:
+            lo, hi = -1, len(ops)
+        mem = [(j, o) for j, o in enumerate(ops) if lo < j < hi and o[0] in ("LOAD", "STORE")]
+        if not mem:
+            return fallback("no memory access") if locked else None
+        if any(o[0] in ("LOAD", "STORE") for j, o in enumerate(ops) if not lo < j < hi):
+            return fallback("memory access outside the locked range")
+        addr = mem[0][1][2][1]
+        if any(o[2][1] != addr for _, o in mem):
+            return fallback("more than one address")
+        if mem[0][1][0] != "LOAD":
+            return fallback("store before load")
+        stores = [j for j, o in mem if o[0] == "STORE"]
+        if len(stores) != 1:
+            return fallback("not exactly one store")
+        L, St = mem[0][0], stores[0]
+        n = mem[0][1][1][2]
+        if n not in (1, 2, 4, 8) or ops[St][2][2][2] != n or any(o[1][2] != n for _, o in mem if o[0] == "LOAD"):
+            return fallback("access size")
+        skips = False
+        for j, (opc, out, ins) in enumerate(ops):
+            if any(v and v[2] == 10 for v in ([out] if out else []) + ins):
+                return fallback("x87 value")
+            if lo < j < hi and opc in ("CALL", "CALLIND", "BRANCHIND", "RETURN", "CALLOTHER"):
+                return fallback(f"{opc} inside")
+            if opc in ("BRANCH", "CBRANCH"):
+                if ins[0][0] != "const":
+                    if lo < j < hi:
+                        return fallback("branch out of the instruction")
+                    continue
+                t = self.rel_target(j, ins[0])
+                if t <= j and (lo < j < hi or lo < t < hi):
+                    return fallback("backward branch")
+                if j < L < t:
+                    return fallback("branch over the load")
+                if L <= j < St < t:
+                    skips = True
+        if skips and any(o[0] == "LOAD" for _, o in mem if _ > St):
+            return fallback("load after a store a branch can skip")
+        if any(o[1] and self.vbytes(o[1]) & self.vbytes(addr) for o in ops[L:St + 1]):
+            return fallback("address changes")
+        written, rbw = set(), []
+        for opc, out, ins in ops[L:St + 1]:
+            reads = ins[1:] if opc in ("LOAD", "STORE") else ins
+            if opc in ("BRANCH", "CBRANCH"):
+                reads = ins[1:]
+            for v in reads:
+                if v and v[0] in ("register", "unique") and not self.vbytes(v) <= written and v not in rbw:
+                    rbw.append(v)
+            if out:
+                written |= self.vbytes(out)
+        clobbered = [v for v in rbw if self.vbytes(v) & written]
+        self.stats["lock_atomic"] += 1
+        return {"lo": lo, "hi": hi, "L": L, "St": St, "n": n, "addr": addr, "skips": skips, "save": clobbered}
+
+    def lock_op(self, insn, j, o, plan):
+        """C for op j of a planned LOCK instruction, or None to translate it normally."""
+        a = insn["a"]
+        opc, out, ins = o
+        lk, nv, lab = f"_lk{hx(a)}", f"_lkn{hx(a)}", f"RTLK_{hx(a)}"
+        if j in (plan["lo"], plan["hi"]):
+            # a path that skips the store has only done an acquire load; LOCKed x86 ops are full barriers
+            return "__atomic_thread_fence(__ATOMIC_SEQ_CST);" if j == plan["hi"] and plan["skips"] else ""
+        if opc not in ("LOAD", "STORE"):
+            return None
+        if out and out[0] == "unique":
+            self.stack_u.discard(out[1])
+        n = plan["n"]
+        addr = f"(uint32_t)({self.rd(plan['addr'])})"
+        if j == plan["L"]:
+            self.lock_decls += [("V", lk), ("V", nv)]
+            saves = ""
+            for i, v in enumerate(plan["save"]):
+                sv = f"_sv{hx(a)}_{i}"
+                self.lock_decls.append(("U" if v[2] > 8 else "V", sv))
+                saves += f"{sv}={self.rdU(v) if v[2] > 8 else self.rd(v)};"
+            return f"{saves}{lab}:;{lk}=RT_ALD({addr},{n});" + self.wr(out, lk)
+        if opc == "LOAD":
+            return self.wr(out, lk if j < plan["St"] else nv)
+        restores = "".join(self.wr(v, f"_sv{hx(a)}_{i}") for i, v in enumerate(plan["save"]))
+        return (f"{nv}=({self.rd(ins[2])})&MASKV({n});"
+                f"if(!RT_ACAS({addr},&{lk},{nv},{n})){{{restores}goto {lab};}}")
+
     def plabel(self, a, k, nops):
         self.ptargets.add(k)
         return f"P_{hx(a)}_{k}"
@@ -572,7 +742,11 @@ class FnEmitter:
                 # __report_gsfailure inlined into __security_check_cookie) are non-returning traps.
                 opl, insn = [f"SAVE_REGS;rt_trap(c,TRAP_INT3,0x{hx(a)}u);"], dict(insn, ops=[["RETURN", None, []]])
             else:
-                opl = [self.op(insn, j, o) for j, o in enumerate(insn["ops"])]
+                plan = self.lock_plan(insn)
+                opl = []
+                for j, o in enumerate(insn["ops"]):
+                    s_ = self.lock_op(insn, j, o, plan) if plan else None
+                    opl.append(self.op(insn, j, o) if s_ is None else s_)
             body.append(f"L_{hx(a)}: /* {insn['m']} */")
             if any(v and v[0] == "register" and v[1] <= FPUSW < v[1] + v[2] for o in insn["ops"] for v in o[2]):
                 body.append("  SYNC_FPUSW(R);")
@@ -623,6 +797,7 @@ class FnEmitter:
         decl = "".join(f"uint32_t {g};" for g in used) + "".join(f"uint8_t {nm}=0;" for _, nm in flags)
         decl += "".join(f"F {nm};" if nm in live else f"F {nm}=0;" for _, nm in sts)
         decl += "".join(f"{'F' if sz == 10 else 'U' if sz > 8 else 'V'} {nm}=0;" for nm, sz in self.ulocal.values())
+        decl += "".join(f"{t} {nm}=0;" for t, nm in self.lock_decls)
         if self.umap:
             decl += f"uint8_t UQ[{self.usize}]={{0}};"
         # The ABI above is what MSVC code follows; the runtime TOP (R[REG_TOP]) catches the code that
@@ -721,11 +896,20 @@ def main():
     ap.add_argument("outdir")
     ap.add_argument("--per-tu", type=int, default=400)
     ap.add_argument("--extra", help="extra_entries.json from FixEntries.java")
+    ap.add_argument("--exe", help="the translated executable: loads from constant addresses in its read-only "
+                                  "sections are emitted without memory-ordering fences")
+    ap.add_argument("--no-readonly-loads", action="store_true", help="ignore --exe: fence every guest load (A/B)")
+    ap.add_argument("--no-lock-atomics", action="store_true", help="keep the global lock for LOCK and leave XCHG plain (A/B)")
+    ap.add_argument("--no-fast-calls", action="store_true", help="indirect calls go through rt_call (A/B)")
     ap.add_argument("--x87-abi", action="store_true", help="carry only ST0/ST1 across calls (experimental, slower)")
     args = ap.parse_args()
     global X87_ABI
     X87_ABI = args.x87_abi
     os.makedirs(args.outdir, exist_ok=True)
+    if args.exe and not args.no_readonly_loads:
+        FnEmitter.readonly = readonly_ranges(args.exe)
+    FnEmitter.lock_atomics = not args.no_lock_atomics
+    FnEmitter.calli = "rt_call" if args.no_fast_calls else "RT_CALLI"
 
     up = args.inp + ".userops.json"
     if os.path.exists(up):
@@ -835,8 +1019,11 @@ def main():
                      + f"const int rt_fn_count = {len(ok)};\n")
     with open(os.path.join(args.outdir, "emit_report.json"), "w") as f:
         json.dump({"emitted": len(ok), "skipped": len(skipped), "reasons": why.most_common(),
-                   "skipped_fns": skipped}, f, indent=1)
+                   "stats": dict(sorted(FnEmitter.stats.items())), "skipped_fns": skipped}, f, indent=1)
     print(f"emitted {len(ok)}, skipped {len(skipped)}: {why.most_common(8)}", file=sys.stderr)
+    st = FnEmitter.stats
+    print(f"LOCK: {st['lock_atomic']} compare-and-swap, {st['lock_fallback']} global lock; "
+          f"read-only loads: {st['readonly_loads']}", file=sys.stderr)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,20 @@ all extended precision, exceptions, empty tags or rounding-status behavior.
 Differential reports retain those limitations; static coverage is not a claim
 of bit-exact x87 emulation.
 
+## Performance translations
+
+- `LOCK`-prefixed read-modify-writes, and `XCHG` with a memory operand (locked on x86 without
+  the prefix), become a compare-and-swap loop on the real address instead of a process-wide
+  lock: the inputs the instruction overwrites are saved, the old value is loaded atomically and
+  the result is stored with a sequentially consistent compare-and-swap; a lost race restores the
+  inputs and re-runs the instruction. An instruction whose p-code is not one read-modify-write
+  of one address keeps the global lock; `emit_report.json` (`stats`) counts both and the reason.
+- With `--exe`, loads from constant addresses in the image's non-writable sections are plain
+  loads without the x86 ordering fence.
+- Indirect calls use `RT_CALLI` (rt.h): entries on the 16-byte grid resolve with one table load.
+- `--no-lock-atomics`, `--no-readonly-loads` and `--no-fast-calls` restore the previous output
+  for A/B comparisons. `tests/emit_lock_atomics_test.py` checks the atomics under contention.
+
 ## Regeneration and acceptance
 
 Keep the original executable, Ghidra projects, P-code, generated C, snapshots and
@@ -31,7 +45,7 @@ Work on a separate analysis project so earlier evidence remains available.
 3. Generate with this maintained emitter, recording its identity:
 
    ```sh
-   python3 tools/translate/emit.py /private/all.jsonl /private/generated --extra /private/merged-extra-entries.json
+   python3 tools/translate/emit.py /private/all.jsonl /private/generated --extra /private/merged-extra-entries.json --exe /private/FalloutNV.exe
    python3 tools/game_inputs.py pack --generated /private/generated --exe /private/FalloutNV.exe --generator tools/translate/emit.py --out /private/fnv-game-inputs.zip
    ```
 

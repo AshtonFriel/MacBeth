@@ -14,6 +14,8 @@ jobs:
       - run: python3 tests/guest_diagnostics_test.py
       - run: python3 tests/file_shims_case_test.py
       - run: python3 tests/tickfix_discover_test.py
+      - run: python3 tests/emit_msvc_traps_test.py
+      - run: python3 tests/emit_lock_atomics_test.py
       - run: python3 tools/build.py host-check --cache build/host-objects
       - run: python3 tools/build.py host-check --cache build/host-objects
       # macOS 26 runners can run the native engines; older ones skip (exit 77).

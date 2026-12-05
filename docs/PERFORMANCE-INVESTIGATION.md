@@ -61,3 +61,26 @@ The environment variables are read by `tools/build.py`, so they also apply to
 first build after a change recompiles every translation unit, and `-O2` takes
 longer than `-O1`. Compare `main_cpu_ms` over the same benchmark window, at the
 same thermal state, across the four combinations before keeping the defaults.
+
+## Translator candidates: LOCK atomics, fast indirect calls, read-only loads
+
+These change the generated C, so `quick-install.sh` translates the executable again the first time
+it runs with a new emitter (the cache in `translate-<sha>/generated` records the emitter identity in
+`.emitter-id`). The install log prints one line such as
+`LOCK: N compare-and-swap, M global lock; read-only loads: K`; the full counts and the reasons for
+any fallback are in `emit_report.json` under `stats`.
+
+| Change | Turn it off for an A/B run |
+| --- | --- |
+| `LOCK` read-modify-writes and memory `XCHG` as compare-and-swap loops | `MACBETH_EMIT_ARGS=--no-lock-atomics` |
+| Inline indirect-call table (16-byte grid) | `MACBETH_EMIT_ARGS=--no-fast-calls` |
+| Plain loads from constant addresses in read-only sections | `MACBETH_EMIT_ARGS=--no-readonly-loads` |
+
+Switches combine (`MACBETH_EMIT_ARGS="--no-lock-atomics --no-fast-calls"`); with all three the
+generated sources are byte-identical to the previous emitter. `MACBETH_EMIT_ARGS` is part of the
+cache identity, so changing it translates again.
+
+The compare-and-swap form is also a correctness change. The global lock only excluded other LOCKed
+instructions, so a plain store from another thread between its load and store was lost; and XCHG
+with a memory operand, which x86 always locks, was a plain load and store unless Ghidra marked it.
+If a game misbehaves only with the new translation, check `--no-lock-atomics` first.
