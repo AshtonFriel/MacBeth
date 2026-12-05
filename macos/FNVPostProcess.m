@@ -757,7 +757,11 @@ int fnv_mtld3d_present_hook(
         int want_rec = (rec_env && rec_env[0] != '\0');
         NSUInteger outW = drawable.texture.width;
         NSUInteger outH = drawable.texture.height;
-        int want_mfx = (upscaler == 1 && (src.width != outW || src.height != outH));
+        // MetalFX Spatial only when the scene is really smaller than the drawable (Render Scale
+        // below 100%). At 100% the back buffer can differ from the drawable by a pixel or two of
+        // rounding (3456x2170 vs 3456x2168 measured on an M3 Pro); a full-resolution MetalFX pass
+        // there costs GPU time every frame and changes nothing, so the plain blit handles it.
+        int want_mfx = (upscaler == 1 && (src.width * 100 < outW * 98 || src.height * 100 < outH * 98));
 
         // Per-device state first, so a device change resets the depth capture before it is synced.
         pp_reset_device(dev);
