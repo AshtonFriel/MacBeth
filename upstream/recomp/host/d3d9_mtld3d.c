@@ -14,6 +14,10 @@
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <time.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #include "d3d9_mtld3d.h"
 #include "d3d9_backend.h"
 #include "FNVDisplay.h"
@@ -869,6 +873,88 @@ static void M_Dev_Reset_common(CPU *c, int is_ex) {
 static void M_Dev_Reset(CPU *c)   { M_Dev_Reset_common(c, 0); }
 static void M_Dev_ResetEx(CPU *c) { M_Dev_Reset_common(c, 1); }
 
+// ---- frame timing -------------------------------------------------------------------------------
+// One "[metal] frame" + "[perf]" pair every ~2 s, in the d3d9_metal.m backend's format so
+// tools/bench reads both. mtld3d does its GPU work inside the dylib, so gpu_ms is -1 (unknown;
+// the Metal HUD shows GPU time). main_cpu_ms is the CPU time of the thread that presents, which
+// on Fallout 3 / New Vegas is the game's main thread: if it is close to interval_ms the frame is
+// CPU-bound and a lower render scale will not raise the frame rate.
+// MACBETH_PERF_D3D=1 also times every forwarded D3D9 call (d3d_ms, a few hundred us per frame of
+// overhead), which splits main_cpu_ms into D3D9/mtld3d work and the game's own code.
+extern int fnv_perf_process_state(int *low_power) __attribute__((weak));
+static struct {
+    uint64_t last_wall, last_cpu, window_start, wall_ns, max_ns, cpu_ns, present_ns;
+    uint64_t intervals, cpu_intervals, cpu_rejected, presents;
+    pthread_t last_thread;
+} g_perf;
+static uint64_t g_perf_draws, g_perf_calls, g_perf_d3d_ns;   // relaxed atomics: any thread may call D3D9
+static int g_perf_d3d = -1;
+static inline uint64_t perf_now_ns(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+static inline uint64_t perf_thread_cpu_ns(void) {
+    struct timespec t;
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t)) return 0;
+    return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec;
+}
+static inline int perf_d3d_timing(void) {
+    if (__builtin_expect(g_perf_d3d < 0, 0)) {
+        const char *e = getenv("MACBETH_PERF_D3D");
+        g_perf_d3d = e && e[0] && e[0] != '0';
+    }
+    return g_perf_d3d;
+}
+static void perf_report(uint64_t now) {
+    uint64_t draws = __atomic_exchange_n(&g_perf_draws, 0, __ATOMIC_RELAXED);
+    uint64_t calls = __atomic_exchange_n(&g_perf_calls, 0, __ATOMIC_RELAXED);
+    uint64_t d3d_ns = __atomic_exchange_n(&g_perf_d3d_ns, 0, __ATOMIC_RELAXED);
+    double frames = g_perf.presents ? (double)g_perf.presents : 1;
+    double footprint = -1;
+#ifdef __APPLE__
+    task_vm_info_data_t vm = {0};
+    mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vm, &n) == KERN_SUCCESS) footprint = vm.phys_footprint / 1048576.0;
+#endif
+    int low_power = 0, thermal = fnv_perf_process_state ? fnv_perf_process_state(&low_power) : 0;
+    double interval = g_perf.intervals ? g_perf.wall_ns / (1e6 * g_perf.intervals) : -1;
+    fprintf(stderr, "[metal] frame %llu: %.1f fps, %llu draws/frame\n", (unsigned long long)g_present_frames,
+            interval > 0 ? 1000.0 / interval : 0.0, (unsigned long long)(draws / frames));
+    fprintf(stderr, "[perf] intervals=%llu interval_ms=%.2f max_interval_ms=%.2f main_cpu_ms=%.2f cpu_intervals=%llu "
+                    "cpu_rejected=%llu present_ms=%.2f drawable_wait_ms=-1 inflight_wait_ms=-1 gpu_ms=-1 gpu_completed=0 "
+                    "gpu_unknown=%llu compile_ms_total=-1 upload_peak_kib=0 footprint_mib=%.1f thermal=%d low_power=%d "
+                    "backend=mtld3d d3d_calls=%.0f d3d_ms=%.2f\n",
+            (unsigned long long)g_perf.intervals, interval, g_perf.max_ns / 1e6,
+            g_perf.cpu_intervals ? g_perf.cpu_ns / (1e6 * g_perf.cpu_intervals) : -1,
+            (unsigned long long)g_perf.cpu_intervals, (unsigned long long)g_perf.cpu_rejected,
+            g_perf.present_ns / (1e6 * frames), (unsigned long long)g_perf.presents, footprint, thermal, low_power,
+            calls / frames, perf_d3d_timing() ? d3d_ns / (1e6 * frames) : -1.0);
+    uint64_t wall = g_perf.last_wall, cpu = g_perf.last_cpu;
+    pthread_t thread = g_perf.last_thread;
+    memset(&g_perf, 0, sizeof g_perf);
+    g_perf.last_wall = wall; g_perf.last_cpu = cpu; g_perf.last_thread = thread; g_perf.window_start = now;
+}
+// Called right after the host Present returns; t0 is when it was entered.
+static void perf_present(uint64_t t0) {
+    uint64_t now = perf_now_ns(), cpu = perf_thread_cpu_ns();
+    pthread_t self = pthread_self();
+    g_perf.present_ns += now - t0;
+    g_perf.presents++;
+    if (g_perf.last_wall && now >= g_perf.last_wall) {
+        uint64_t interval = now - g_perf.last_wall;
+        g_perf.wall_ns += interval; g_perf.intervals++;
+        if (interval > g_perf.max_ns) g_perf.max_ns = interval;
+        if (g_perf.last_cpu && cpu && pthread_equal(self, g_perf.last_thread) && cpu >= g_perf.last_cpu &&
+            cpu - g_perf.last_cpu <= interval + 100000) {
+            g_perf.cpu_ns += cpu - g_perf.last_cpu; g_perf.cpu_intervals++;
+        } else g_perf.cpu_rejected++;
+    }
+    g_perf.last_wall = now; g_perf.last_cpu = cpu; g_perf.last_thread = self;
+    if (!g_perf.window_start) g_perf.window_start = now;
+    else if (now - g_perf.window_start >= 2000000000ull) perf_report(now);
+}
+
 static void after_present_hooks(void) {
     g_present_frames++;
     if (g_present_frames == 1 || g_present_frames == 60 || (g_present_frames % 300) == 0) {
@@ -893,7 +979,9 @@ static void M_Dev_Present(CPU *c) {
     uint32_t sr = ARG(c, 1), dr = ARG(c, 2);
     macbeth_scene_camera_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *);
+    uint64_t t0 = perf_now_ns();
     int32_t hr = ((Fn)host_vtbl(host)[17])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL);
+    perf_present(t0);
     after_present_hooks();
     RET(c, (uint32_t)hr, 5);
 }
@@ -904,7 +992,9 @@ static void M_Dev_PresentEx(CPU *c) {
     uint32_t sr = ARG(c, 1), dr = ARG(c, 2), flags = ARG(c, 5);
     macbeth_scene_camera_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *, uint32_t);
+    uint64_t t0 = perf_now_ns();
     int32_t hr = ((Fn)host_vtbl(host)[121])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL, flags);
+    perf_present(t0);
     after_present_hooks();
     RET(c, (uint32_t)hr, 6);
 }
@@ -915,7 +1005,9 @@ static void M_Swap_Present(CPU *c) {
     uint32_t sr = ARG(c, 1), dr = ARG(c, 2), flags = ARG(c, 5);
     macbeth_scene_camera_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *, uint32_t);
+    uint64_t t0 = perf_now_ns();
     int32_t hr = ((Fn)host_vtbl(host)[3])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL, flags);
+    perf_present(t0);
     after_present_hooks();
     RET(c, (uint32_t)hr, 6);
 }
@@ -1297,6 +1389,10 @@ static void dispatch_generic(CPU *c, int desc_idx) {
 
     void *fn = host_vtbl(host)[d->slot];
     uint32_t r = 0;
+    // Draw*Primitive are device slots 81..84; no other interface has that many slots.
+    if (d->slot >= 81 && d->slot <= 84) __atomic_fetch_add(&g_perf_draws, 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&g_perf_calls, 1, __ATOMIC_RELAXED);
+    uint64_t perf_t0 = perf_d3d_timing() ? perf_now_ns() : 0;
     switch (ai) {
     case 0: r = ((uint32_t(*)(void*))fn)(host); break;
     case 1: r = ((uint32_t(*)(void*,uintptr_t))fn)(host,a[0]); break;
@@ -1310,6 +1406,7 @@ static void dispatch_generic(CPU *c, int desc_idx) {
     case 9: r = ((uint32_t(*)(void*,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t,uintptr_t))fn)(host,a[0],a[1],a[2],a[3],a[4],a[5],a[6],a[7],a[8]); break;
     default: r = D3DERR_INVALIDCALL; break;
     }
+    if (perf_t0) __atomic_fetch_add(&g_perf_d3d_ns, perf_now_ns() - perf_t0, __ATOMIC_RELAXED);
 
     for (int i = 0; i < nout; i++) {
         if ((int32_t)r >= 0 && out_ptrs[i]) P32(out_guest[i], wrap_host(out_ptrs[i], out_cls[i]));

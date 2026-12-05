@@ -84,3 +84,23 @@ The compare-and-swap form is also a correctness change. The global lock only exc
 instructions, so a plain store from another thread between its load and store was lost; and XCHG
 with a memory operand, which x86 always locks, was a plain load and store unless Ghidra marked it.
 If a game misbehaves only with the new translation, check `--no-lock-atomics` first.
+
+## mtld3d: is a scene CPU-bound, GPU-bound or held by pacing?
+
+The default renderer (mtld3d) prints the same `[metal] frame` / `[perf]` pair every ~2 s, in
+`~/Library/Logs/Fallout3/fallout3.log`, `~/Library/Logs/FalloutNV/fnv.log` and so on.
+mtld3d encodes GPU work inside its own library, so `gpu_ms` is `-1` there; the Metal HUD (F7)
+shows GPU time. Extra fields: `backend=mtld3d`, `d3d_calls` (forwarded D3D9 calls per frame) and,
+with `MACBETH_PERF_D3D=1`, `d3d_ms` (time per frame inside those calls, mtld3d's CPU-side work).
+
+Read one stable outdoor window:
+
+| Observation | Meaning | What helps |
+| --- | --- | --- |
+| `main_cpu_ms` close to `interval_ms` | The game's main thread is busy the whole frame: CPU-bound | Translator/runtime work; a lower render scale does not |
+| `main_cpu_ms` well below `interval_ms`, `present_ms` large, HUD GPU time close to the frame time | GPU-bound | Render scale, MetalFX, fewer post effects |
+| `main_cpu_ms` well below `interval_ms`, GPU time also low, fps sits on 120/3 = 40 or 60/2 = 30 | The frame is held to a display refresh | Frame-rate limit / VSync settings |
+| `d3d_ms` a large share of `main_cpu_ms` | Time goes to D3D9 → Metal translation, not the game's code | The bridge and mtld3d, not the emitter |
+
+Two settings-only checks: drop the render scale to 50 % (unchanged fps means not GPU-bound), and
+run with VSync off and the limit Unlocked (a jump above 40 fps means pacing was holding frames).

@@ -380,6 +380,12 @@ typedef struct {
     uint64_t presents, present_ns, drawable_ns, inflight_ns, upload_peak;
 } FramePerf;
 static FramePerf frame_perf;
+// Thermal state (0 nominal .. 3 critical) and Low Power Mode, for the mtld3d bridge's [perf] line.
+int fnv_perf_process_state(int *low_power) {
+    NSProcessInfo *process = NSProcessInfo.processInfo;
+    if (low_power) *low_power = (int)process.lowPowerModeEnabled;
+    return (int)process.thermalState;
+}
 static uint64_t perf_gpu_ns, perf_gpu_count, perf_gpu_unavailable, perf_last_stall;
 static pthread_mutex_t perf_gpu_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t perf_thread_cpu_ns(void) {
