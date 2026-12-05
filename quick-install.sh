@@ -62,7 +62,7 @@ HOMEBREW_INSTALL_URL="https://raw.githubusercontent.com/Homebrew/install/HEAD/in
 HOMEBREW_UNINSTALL_URL="https://raw.githubusercontent.com/Homebrew/install/HEAD/uninstall.sh"
 APP_NAME="Fallout New Vegas"
 VOLNAME="$APP_NAME"
-DEST_DIR="$HOME/Applications"
+DEST_DIR="${MACBETH_DEST_DIR:-$HOME/Applications}"
 CACHE_ROOT="$HOME/Library/Caches/MacBeth"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
@@ -70,7 +70,9 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Presentation & Styling
 # ---------------------------------------------------------------------------
 FANCY=no
-[ -t 1 ] && [ "${TERM:-dumb}" != "dumb" ] && FANCY=yes || true
+if [ "${MACBETH_GUI:-0}" != "1" ]; then
+	[ -t 1 ] && [ "${TERM:-dumb}" != "dumb" ] && FANCY=yes || true
+fi
 
 if [ "$FANCY" = yes ] && [ "$(tput colors 2>/dev/null || echo 0)" -ge 256 ]; then
 	G1=$'\033[38;5;214m'  G2=$'\033[38;5;220m'  G3=$'\033[38;5;221m'
@@ -101,11 +103,17 @@ STEPS_TOTAL=7
 STEP=0
 step() {
 	STEP=$((STEP + 1))
+	if [ "${MACBETH_GUI:-0}" = "1" ]; then
+		printf '@@STEP %d/%d %s\n' "$STEP" "$STEPS_TOTAL" "$1"
+	fi
 	printf '\n%s◆%s %s[%d/%d]%s %s\n' "$GOLD" "$RESET" "$BOLD" "$STEP" "$STEPS_TOTAL" "$RESET" "$1"
 }
 ok()   { printf '  %s✔%s %s\n' "$GREEN" "$RESET" "$1"; }
 warn() { printf '  %s⚠%s %s\n' "$GOLD" "$RESET" "$1"; }
 die() {
+	if [ "${MACBETH_GUI:-0}" = "1" ]; then
+		printf '@@ERROR %s\n' "$1"
+	fi
 	printf '  %s✘ error:%s %s\n' "$RED" "$RESET" "$1" >&2
 	shift
 	local line
@@ -499,7 +507,9 @@ if [ "$STEAM_CLOUD" = yes ] && [ "$GAME_ID" = fallout3 ]; then
 	warn_fallout3_no_steam_cloud
 fi
 if [ -n "$DOWNLOAD_MODE" ] && [ ! -t 0 ]; then
-	die "--download requires an interactive terminal (Steam/GOG login requires interactive prompts)."
+	if ! { [ "$DOWNLOAD_MODE" = gog ] && [ -n "${MACBETH_GOG_AUTH_URL:-}" ]; }; then
+		die "--download requires an interactive terminal (Steam/GOG login requires interactive prompts)."
+	fi
 fi
 if [ "$LANG_EXPLICIT" = yes ] && [ -z "$DOWNLOAD_MODE" ]; then
 	warn "--lang $LANG_CODE ($LANG_NAME) only applies when downloading via --download / --download-steam / --download-gog (local files keep their existing language)."
@@ -871,6 +881,11 @@ select_steam_download_target() {
 	local choice subchoice
 	STEAM_DL_GAME=""
 	STEAM_DL_APPID=""
+	if [ -n "${MACBETH_STEAM_APPID:-}" ] && [ -n "$GAME_ID" ]; then
+		STEAM_DL_GAME="$GAME_ID"
+		STEAM_DL_APPID="$MACBETH_STEAM_APPID"
+		return 0
+	fi
 	if [ "$GAME_ID" = fnv ]; then
 		while true; do
 			printf '\n%sSelect Fallout: New Vegas Steam edition:%s\n' "$BOLD" "$RESET"
@@ -975,16 +990,20 @@ download_game_via_steamcmd() {
 	printf '      or Mobile Authenticator approval — this script never reads your password.\n\n'
 
 	local steam_user=""
-	while true; do
-		printf '  %s?%s Steam account username (or q to quit): ' "$CYAN" "$RESET"
-		read -r steam_user || die "Aborted."
-		case "$steam_user" in
-			[qQ]|[qQ][uU][iI][tT]) die "Steam download aborted." ;;
-			"") warn "Steam username cannot be empty." ;;
-			*[[:space:]]*) warn "Steam account login names do not contain spaces." ;;
-			*) break ;;
-		esac
-	done
+	if [ -n "${MACBETH_STEAM_USER:-}" ] && [[ "${MACBETH_STEAM_USER}" != *[[:space:]]* ]]; then
+		steam_user="$MACBETH_STEAM_USER"
+	else
+		while true; do
+			printf '  %s?%s Steam account username (or q to quit): ' "$CYAN" "$RESET"
+			read -r steam_user || die "Aborted."
+			case "$steam_user" in
+				[qQ]|[qQ][uU][iI][tT]) die "Steam download aborted." ;;
+				"") warn "Steam username cannot be empty." ;;
+				*[[:space:]]*) warn "Steam account login names do not contain spaces." ;;
+				*) break ;;
+			esac
+		done
+	fi
 
 	local download_dir steam_rc files_ok retry_choice new_user
 	while true; do
@@ -999,15 +1018,17 @@ download_game_via_steamcmd() {
 		fi
 		rm -f "$download_dir/.steamcmd-complete"
 
-		printf '\n'
 		steam_rc=0
-		steamcmd \
+		python3 "$SCRIPT_DIR/tools/download_progress.py" \
+			--mode steam \
+			--label "Downloading $(game_display_name "$STEAM_DL_GAME")" \
+			--log "$TMP/steamcmd.log" \
+			-- steamcmd \
 			+@sSteamCmdForcePlatformType windows \
 			+force_install_dir "$download_dir" \
 			+login "$steam_user" \
 			+app_update "$STEAM_DL_APPID" -language "$STEAM_LANG" validate \
 			+quit || steam_rc=$?
-		printf '\n'
 
 		files_ok=no
 		if [ "$STEAM_DL_GAME" = fnv ] && [ -f "$download_dir/FalloutNV.exe" ] && [ -f "$download_dir/Data/FalloutNV.esm" ]; then
@@ -1032,6 +1053,9 @@ download_game_via_steamcmd() {
 		else
 			warn "SteamCMD finished (exit $steam_rc) without the expected game files in $download_dir."
 			printf '    Common causes: wrong username/password, Steam Guard timeout, or wrong edition/AppID.\n'
+		fi
+		if [ "${MACBETH_GUI:-0}" = "1" ]; then
+			die "SteamCMD failed (exit $steam_rc) for AppID $STEAM_DL_APPID. Check your Steam username, password, Steam Guard code, or edition."
 		fi
 
 		while true; do
@@ -1092,30 +1116,36 @@ download_lossless_via_steamcmd() {
 	printf '      or Mobile Authenticator approval — this script never reads your password.\n\n'
 
 	local steam_user=""
-	while true; do
-		printf '  %s?%s Steam account username (or q to quit): ' "$CYAN" "$RESET"
-		read -r steam_user || die "Aborted."
-		case "$steam_user" in
-			[qQ]|[qQ][uU][iI][tT]) die "Lossless Scaling download aborted." ;;
-			"") warn "Steam username cannot be empty." ;;
-			*[[:space:]]*) warn "Steam account login names do not contain spaces." ;;
-			*) break ;;
-		esac
-	done
+	if [ -n "${MACBETH_STEAM_USER:-}" ] && [[ "${MACBETH_STEAM_USER}" != *[[:space:]]* ]]; then
+		steam_user="$MACBETH_STEAM_USER"
+	else
+		while true; do
+			printf '  %s?%s Steam account username (or q to quit): ' "$CYAN" "$RESET"
+			read -r steam_user || die "Aborted."
+			case "$steam_user" in
+				[qQ]|[qQ][uU][iI][tT]) die "Lossless Scaling download aborted." ;;
+				"") warn "Steam username cannot be empty." ;;
+				*[[:space:]]*) warn "Steam account login names do not contain spaces." ;;
+				*) break ;;
+			esac
+		done
+	fi
 
 	local download_dir="$CACHE_ROOT/steam-download/993090"
 	local steam_rc found_dll retry_choice new_user
 	while true; do
 		mkdir -p "$download_dir"
-		printf '\n'
 		steam_rc=0
-		steamcmd \
+		python3 "$SCRIPT_DIR/tools/download_progress.py" \
+			--mode steam \
+			--label "Downloading Lossless Scaling" \
+			--log "$TMP/steamcmd-lossless.log" \
+			-- steamcmd \
 			+@sSteamCmdForcePlatformType windows \
 			+force_install_dir "$download_dir" \
 			+login "$steam_user" \
 			+app_update 993090 validate \
 			+quit || steam_rc=$?
-		printf '\n'
 
 		found_dll=""
 		if [ -f "$download_dir/Lossless.dll" ]; then
@@ -1130,11 +1160,17 @@ download_lossless_via_steamcmd() {
 			rm -rf "$download_dir"
 			ok "Installed Lossless.dll to $ls_dest_dll"
 			printf '  %sNote:%s Launchers automatically detect this file for LSFG 3.1 frame generation.\n' "$DIM" "$RESET"
+			if [ "${MACBETH_GUI:-0}" = "1" ]; then
+				printf '@@DONE_LOSSLESS %s\n' "$ls_dest_dll"
+			fi
 			return 0
 		fi
 
 		warn "SteamCMD finished (exit $steam_rc) without finding Lossless.dll in $download_dir."
 		printf '    Common causes: wrong username/password, Steam Guard timeout, or Lossless Scaling not owned on this account.\n'
+		if [ "${MACBETH_GUI:-0}" = "1" ]; then
+			die "SteamCMD failed (exit $steam_rc) to download Lossless Scaling (AppID 993090)."
+		fi
 		while true; do
 			printf '  %s?%s [r] Retry  [q] Quit [r]: ' "$CYAN" "$RESET"
 			read -r retry_choice || die "Aborted."
@@ -1181,6 +1217,11 @@ select_gog_download_target() {
 		GOG_DL_ID="$GOG_FO3_ID"
 		return 0
 	elif [ "$GAME_ID" = oblivion ]; then
+		if [ "${MACBETH_GOG_EDITION:-}" = "deluxe" ]; then
+			GOG_DL_GAME="oblivion"; GOG_DL_ID="$GOG_OBLIVION_DELUXE_ID"; return 0
+		elif [ "${MACBETH_GOG_EDITION:-}" = "goty" ]; then
+			GOG_DL_GAME="oblivion"; GOG_DL_ID="$GOG_OBLIVION_GOTY_ID"; return 0
+		fi
 		while true; do
 			printf '\n%sWhich Oblivion GOG edition do you own?%s\n' "$BOLD" "$RESET"
 			printf '  %s1)%s GOTY Edition Deluxe (GOG ID %s — English, all DLC) [default]\n' "$GOLD" "$RESET" "$GOG_OBLIVION_DELUXE_ID"
@@ -1271,6 +1312,42 @@ PY
 
 authenticate_gog_isolated() {
 	mkdir -p "$GOG_CFG_DIR"
+	if [ -n "${MACBETH_GOG_AUTH_URL:-}" ]; then
+		local gui_code="" gui_auth_ok="no" auth_out="$TMP/gog-auth-out.json" auth_log="$TMP/gog-auth.log"
+		gui_code="$(extract_gog_auth_code "$MACBETH_GOG_AUTH_URL")"
+		[ -n "$gui_code" ] || die "Could not find an authorization code in the GOG login URL. Copy the full on_login_success URL from your browser."
+		rm -f "$GOG_AUTH_FILE" "$auth_out" "$auth_log"
+		GOGDL_CONFIG_PATH="$GOG_CFG_DIR" "$GOGDL_BIN" \
+			--auth-config-path "$GOG_AUTH_FILE" \
+			auth --code "$gui_code" >"$auth_out" 2>"$auth_log" || true
+		gui_auth_ok="$(python3 - "$auth_out" "$GOG_AUTH_FILE" <<'PY'
+import json, sys
+out_path, cfg_path = sys.argv[1], sys.argv[2]
+try:
+    out = json.load(open(out_path))
+    if isinstance(out, dict) and out.get("error"):
+        print("no")
+        sys.exit(0)
+except Exception:
+    pass
+try:
+    cfg = json.load(open(cfg_path))
+    tok = (cfg.get("46899977096215655") or {}).get("access_token")
+    print("yes" if isinstance(tok, str) and len(tok) > 0 else "no")
+except Exception:
+    print("no")
+PY
+)"
+		rm -f "$auth_out"
+		chmod 600 "$GOG_AUTH_FILE" 2>/dev/null || true
+		if [ "$gui_auth_ok" = yes ]; then
+			rm -f "$auth_log"
+			ok "Authenticated GOG session in isolated temp storage"
+			return 0
+		fi
+		[ -s "$auth_log" ] && sed 's/^/    /' "$auth_log" >&2 || true
+		die "GOG login failed (invalid or expired authorization URL). Open GOG Login in Browser and paste a fresh on_login_success URL."
+	fi
 	printf '\n  %sGOG Authentication (isolated temporary session)%s\n' "$BOLD" "$RESET"
 	printf '    • Opens GOG'\''s official login page in your browser — this script never asks for\n'
 	printf '      your GOG password in Terminal and never reads Heroic or other app sessions.\n'
@@ -1402,14 +1479,17 @@ download_game_via_gogdl() {
 		printf '    • Files download into temporary cache and are moved into the app bundle.\n\n'
 
 		gog_rc=0
-		GOGDL_CONFIG_PATH="$GOG_CFG_DIR" "$GOGDL_BIN" \
+		GOGDL_CONFIG_PATH="$GOG_CFG_DIR" python3 "$SCRIPT_DIR/tools/download_progress.py" \
+			--mode gog \
+			--label "Downloading $(game_display_name "$GOG_DL_GAME")" \
+			--log "$TMP/gogdl.log" \
+			-- "$GOGDL_BIN" \
 			--auth-config-path "$GOG_AUTH_FILE" \
 			download "$GOG_DL_ID" \
 			--platform windows \
 			--lang "$GOG_LANG" \
 			--with-dlcs \
 			--path "$download_dir" || gog_rc=$?
-		printf '\n'
 
 		found_dir="$(find_gogdl_game_dir "$GOG_DL_GAME" "$download_dir" || true)"
 		if [ "$gog_rc" -eq 0 ] && [ -n "$found_dir" ]; then
@@ -1424,6 +1504,9 @@ download_game_via_gogdl() {
 		else
 			warn "gogdl finished (exit $gog_rc) without the expected game files in $download_dir."
 			printf '    Common causes: your GOG account does not own this title, expired auth session, disk space, or network error.\n'
+		fi
+		if [ "${MACBETH_GUI:-0}" = "1" ]; then
+			die "gogdl failed (exit $gog_rc) to download $(game_display_name "$GOG_DL_GAME"). Verify your GOG account owns this game and try a fresh login URL."
 		fi
 
 		while true; do
@@ -2827,7 +2910,11 @@ if [ "$WANT_DMG" = no ]; then
 	printf '  Saves & INIs live in ~/Library/Application Support/%s/\n' "$GAME_SUPPORT_DIR"
 	print_steam_cloud_notes
 	print_post_install_notes
-	open -R "$DEST_DIR/$APP_NAME.app" 2>/dev/null || true
+	if [ "${MACBETH_GUI:-0}" = "1" ]; then
+		printf '@@DONE %s\n' "$DEST_DIR/$APP_NAME.app"
+	else
+		open -R "$DEST_DIR/$APP_NAME.app" 2>/dev/null || true
+	fi
 	exit 0
 fi
 
@@ -2851,7 +2938,11 @@ if [ "$STEAM_CLOUD" = yes ] && [ "$STEAM_ELIGIBLE" = yes ] && [ -n "${STEAM_APPI
 	printf '    python3 "%s/tools/steam_play.py" add %s --appid %s --create-manifest\n' "$SCRIPT_DIR" "$GAME_ID" "$STEAM_APPID"
 fi
 print_post_install_notes
-open -R "$DEST_DIR/$APP_NAME.dmg" 2>/dev/null || true
+if [ "${MACBETH_GUI:-0}" = "1" ]; then
+	printf '@@DONE %s\n' "$DEST_DIR/$APP_NAME.dmg"
+else
+	open -R "$DEST_DIR/$APP_NAME.dmg" 2>/dev/null || true
+fi
 }
 
 main "$@"

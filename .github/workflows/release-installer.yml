@@ -1,0 +1,103 @@
+name: Release MacBeth Installer (macOS arm64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'GitHub Release tag for MacBeth-Installer.dmg'
+        required: false
+        default: 'installer-latest'
+  push:
+    branches: [main]
+    paths:
+      - 'installer/**'
+      - 'macos/Assets/AppIcon-Installer.png'
+      - '.github/workflows/release-installer.yml'
+
+permissions:
+  contents: write
+
+env:
+  DEFAULT_RELEASE_TAG: installer-latest
+  MACOSX_DEPLOYMENT_TARGET: '14.0'
+
+jobs:
+  build-installer:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Build MacBeth Installer.app
+        run: |
+          chmod +x installer/build_installer.sh
+          ./installer/build_installer.sh build
+          BIN="build/MacBeth Installer.app/Contents/MacOS/MacBethInstaller"
+          ICON="build/MacBeth Installer.app/Contents/Resources/AppIcon.icns"
+          test -x "${BIN}"
+          test -s "${ICON}"
+          file "${BIN}" | grep -q "arm64"
+          vtool -show-build "${BIN}" | grep -q "minos 14.0"
+
+      - name: Package DMG and SHA-256 checksum
+        run: |
+          mkdir -p dist
+          STAGE="$(mktemp -d "${RUNNER_TEMP}/macbeth-dmg.XXXXXX")"
+          cp -R "build/MacBeth Installer.app" "${STAGE}/"
+          ln -s /Applications "${STAGE}/Applications"
+          hdiutil create \
+            -volname "MacBeth Installer" \
+            -srcfolder "${STAGE}" \
+            -ov -format UDZO \
+            dist/MacBeth-Installer.dmg
+          rm -rf "${STAGE}"
+          (cd dist && shasum -a 256 MacBeth-Installer.dmg > MacBeth-Installer.dmg.sha256)
+          cat dist/MacBeth-Installer.dmg.sha256
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: MacBeth-Installer-macos-arm64
+          path: |
+            dist/MacBeth-Installer.dmg
+            dist/MacBeth-Installer.dmg.sha256
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.release_tag || env.DEFAULT_RELEASE_TAG }}
+          SHORT_SHA: ${{ github.sha }}
+        run: |
+          SHA7="${SHORT_SHA:0:7}"
+          NOTES="Native Apple Silicon (macOS 14+) GUI installer for MacBeth (Fallout 3, Fallout: New Vegas, Skyrim 32-bit LE, and Oblivion), built from \`pedroh77/MacBeth@${SHA7}\`.
+
+          ### Always up to date
+          Every time you click **Install**, MacBeth Installer automatically fetches the latest \`main\` commit of MacBeth from GitHub into \`~/Library/Caches/MacBeth/repo\` (falling back to the bundled payload only if offline). You do not need to re-download the installer for game/engine updates — only when the GUI itself changes.
+
+          ### First launch (ad-hoc signed)
+          Because this app is ad-hoc signed without an Apple Developer ID certificate, macOS Gatekeeper may block it on first launch. After dragging **MacBeth Installer.app** to \`/Applications\`, run:
+          \`\`\`bash
+          xattr -cr \"/Applications/MacBeth Installer.app\"
+          \`\`\`
+          (or allow it in **System Settings → Privacy & Security → Open Anyway**).
+
+          ### SHA-256
+          \`\`\`
+          $(cat dist/MacBeth-Installer.dmg.sha256)
+          \`\`\`"
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" \
+              dist/MacBeth-Installer.dmg \
+              dist/MacBeth-Installer.dmg.sha256 \
+              --clobber
+            gh release edit "${TAG}" \
+              --title "MacBeth Installer (macOS Apple Silicon)" \
+              --notes "${NOTES}"
+          else
+            gh release create "${TAG}" \
+              dist/MacBeth-Installer.dmg \
+              dist/MacBeth-Installer.dmg.sha256 \
+              --title "MacBeth Installer (macOS Apple Silicon)" \
+              --notes "${NOTES}"
+          fi

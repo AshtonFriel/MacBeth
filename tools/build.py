@@ -44,7 +44,9 @@ class _CompileProgress:
     def __init__(self, total, label='Compiling'):
         self.total = total
         self.label = label
-        self.fancy = sys.stdout.isatty() and os.environ.get('TERM', 'dumb') != 'dumb'
+        self.gui = os.environ.get('MACBETH_GUI') == '1'
+        self._last_gui_pct = -1
+        self.fancy = (not self.gui) and sys.stdout.isatty() and os.environ.get('TERM', 'dumb') != 'dumb'
         self.spin_idx = 0
         self._active = False
         if self.fancy:
@@ -102,11 +104,19 @@ class _CompileProgress:
             self._active = True
             sys.stdout.write('\033[?25l')
             self._draw(f'{self.cyan}{self.SPIN[0]}{self.reset}', 0, 0, 0)
+        elif self.gui:
+            self._last_gui_pct = 0
+            print('@@PROGRESS 0', flush=True)
 
     def tick(self, done, reused, compiled):
         if self.fancy:
             self.spin_idx = (self.spin_idx + 1) % len(self.SPIN)
             self._draw(f'{self.cyan}{self.SPIN[self.spin_idx]}{self.reset}', done, reused, compiled)
+        elif self.gui:
+            pct = min(100, (done * 100) // self.total) if self.total > 0 else 100
+            if pct != self._last_gui_pct:
+                self._last_gui_pct = pct
+                print(f'@@PROGRESS {pct}', flush=True)
 
     def finish(self, done, reused, compiled):
         if self.fancy:
@@ -115,6 +125,9 @@ class _CompileProgress:
             sys.stdout.flush()
             self._active = False
         else:
+            if self.gui and self._last_gui_pct != 100:
+                self._last_gui_pct = 100
+                print('@@PROGRESS 100', flush=True)
             print(f'macOS objects: {reused} reused, {compiled} compiled', flush=True)
 
     def fail(self):
