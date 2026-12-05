@@ -3,9 +3,10 @@
 Date: 2026-12-05 · Repository: `AshtonFriel/MacBeth` (fork of `pedroh77/MacBeth`) · Branch: `claude/pensive-wright-27wzpr` · Base: `c8760eb`
 
 Status:
-- **Seven commits pushed, none compiled or run on macOS.** The work was done in a Linux container without the macOS SDK. Python and C parts were tested there; every Objective-C change was only read through.
+- **The branch builds and runs on macOS as of `5835f83`** (user's M3 Pro, `quick-install.sh`, Fallout 3). The work itself was done in a Linux container without the macOS SDK, so the commit after that (GPU timing through a `-commit` wrapper) is again only read through until the next build.
 - **Measurements so far are three Metal HUD screenshots** from the user's M3 Pro (3456x2234 panel, macOS 27.2, Fallout 3 outdoors). They show the game is GPU-bound at the settings used, and that Apple Frame Gen 2x (Quality · GPU) costs more than it gives on that machine.
-- **Next action is a benchmark run on the Mac** (section 5). Its table decides which of the next steps in section 6 comes first.
+- **First benchmark run** (native, Frame Gen off): 57.7 fps under the 60 limit, main-thread CPU 10.4 ms. Its `gpu_ms` of 1.35 ms showed the present-hook buffer does not hold the scene; fixed in the following commit. The scene was not confirmed as outdoors and the series was interrupted in the cooldown.
+- **Next action is the full benchmark run on the Mac** (section 5). Its table decides which of the next steps in section 6 comes first.
 
 This document is self-contained for another agent or for the person with the Mac.
 
@@ -19,7 +20,8 @@ This document is self-contained for another agent or for the person with the Mac
 | `0764598` | Post-process | At 100% render scale the back buffer and drawable differed by two rows (2170 vs 2168), which ran a full-resolution MetalFX Spatial pass every frame. It now takes the plain copy. |
 | `fc51804` | Launchers, post-process | First run on a panel 2560 px wide or more defaults to 75% + MetalFX Temporal (Fallout, Oblivion). Choosing Apple Frame Gen 2x (Quality · GPU) switches the upscaler to Temporal and a 100% scale to 75% (all three launchers). CAS sharpening, when it is the last step, renders into the drawable directly. |
 | `47dddb5` | mtld3d bridge, post-process, Frame Gen | `gpu_ms` in the `[perf]` line is now real (GPU time of the command buffer handed to the present hook), and `fg_gpu_ms` reports Frame Gen's own GPU time per presented frame. |
-| this commit | Benchmark, docs | `tools/bench/run_bench.py`: `--game`, a Frame Gen field in configs, `--manual` scenes, `fg_gpu_ms` in the table. `tests/bench_parse_test.py`. This handoff. |
+| `5835f83` | Benchmark, docs | `tools/bench/run_bench.py`: `--game`, a Frame Gen field in configs, `--manual` scenes, `fg_gpu_ms` in the table. `tests/bench_parse_test.py`. This handoff. |
+| following commit | GPU timing, benchmark | `gpu_ms` now merges the GPU intervals of every command buffer (wrapper on `-commit`, off with `MACBETH_PERF_GPU=0`). `run_bench.py` announces cooldowns, keeps finished runs on Ctrl-C, prints draws and flags menu scenes. |
 
 ## 2. Files changed
 
@@ -42,9 +44,12 @@ Run (Linux container):
 - With `--no-lock-atomics --no-fast-calls --no-readonly-loads`, emitter output is byte-identical to the emitter before `56b648c`.
 - `tests/emit_msvc_traps_test.py`, `tests/tickfix_discover_test.py` (the latter with a `mach_time.h` shim), `tests/bench_parse_test.py` pass.
 
+On the Mac:
+- `quick-install.sh` completed on `5835f83` and Fallout 3 ran a 90 s benchmark run from that build. That covers compiling all Objective-C changes up to that commit and running the translator changes on real game code for one session. No crash was reported; nothing more than that was checked.
+
 Not run:
-- **No macOS compile of any commit.** `macos/*.m` and `d3d9_mtld3d.c` changes are unverified beyond reading. First build may need small fixes.
-- **No in-game test of any commit**, including the translator changes on real game code.
+- The `-commit` wrapper commit has not been compiled on macOS.
+- No A/B of any single change (translator switches, fixed base, optimization level) on real hardware.
 - `tests/script_ext_test.py` fails to link on Linux (`host_path`), and `sync_shims`, `tls_slots`, `virtual_alloc` need `xcrun` or a git commit; all four were failing before this branch.
 - The user's three screenshots came from builds whose commit is not known. The third still showed MetalFX Spatial with Frame Gen, so it either predates `fc51804` or Frame Gen was not re-selected in the launcher.
 
@@ -80,15 +85,18 @@ python3 tools/bench/run_bench.py --game fallout3 \
 
 Each run opens the game for 90 s: load the same outdoor save and stand still; the last 30 s are measured. Send back the printed table or `/tmp/fo3-bench/summary.csv`.
 
-Things to confirm in the first run's `run.log`:
-- `gpu_ms` is a number, not `-1`, and `fg_gpu_ms` is above 0 only with Frame Gen on.
-- `gpu_ms` is in the region of the Metal HUD's GPU figure. If it is far lower, mtld3d renders the scene in command buffers the hook never sees, and the tracking has to move into mtld3d (`patches/mtld3d/`).
+Things to confirm:
+- `run.log` has a `[mtld3d-pp] GPU timing on every <class> commit` line.
+- `gpu` is in the region of the Metal HUD's GPU figure (10-28 ms outdoors) and `fg_gpu` is above 0 only with Frame Gen on.
+- `draws` is around 1,700-2,600 in every run; a run flagged as a menu has to be repeated.
+
+`fps` in the table is the game's own frame rate. Frame Gen shows twice as many frames.
 
 ## 6. Next steps, by what the table shows
 
 | Result | Next change |
 |---|---|
-| `temporal75-fgq` fps is not clearly above `temporal75` | Frame Gen safety fallback: when `gpu_ms + fg_gpu_ms` exceeds the frame time without Frame Gen, drop from Quality · GPU to the Neural Engine mode, or off, and log it. In `fnv_mtld3d_present_hook` / `fnv_apple_fg_present_with_scene`. |
+| `temporal75-fgq` fps is well below `temporal75` (near half) | Frame Gen safety fallback: when the game's frame rate with Frame Gen falls well below what it reaches without it, drop from Quality · GPU to the Neural Engine mode, or off, and log it. In `fnv_mtld3d_present_hook` / `fnv_apple_fg_present_with_scene`. |
 | `spatial75-fgq` `fg_gpu` is far above `temporal75-fgq` | Stop interpolating at output size with Spatial: capture ring, scene colour and depth at render size and upscale after interpolation. |
 | `worst` far above `max_int` while `gpu_ms` is low | Hitches on the game thread. Use `MACBETH_PERF_D3D=1` to see whether they sit inside D3D9 calls (shader or texture creation in mtld3d) or in game code (streaming). |
 | `cpu_ms` close to `1000 / fps` without Frame Gen | CPU-bound. A/B the translator: `MACBETH_OPT_LEVEL=O3`, `MACBETH_NO_FIXED_MEM=1`, `MACBETH_EMIT_ARGS="--no-lock-atomics"` and so on, same scene. Then SSE as NEON vector types, profile-guided optimization, a slimmer guest calling convention. |
@@ -96,5 +104,4 @@ Things to confirm in the first run's `run.log`:
 
 Also open:
 - No scripted outdoor Fallout scene exists, so the manual scene is the only option and is less repeatable. A `load <save>` or `coc <cell>` input-script command would fix that.
-- Phase-1 present command buffers (the real frame after a generated one) are not in `gpu_ms`.
 - Skyrim's first-run upscaler default was left at Spatial; only its render scale already defaulted to 75%.

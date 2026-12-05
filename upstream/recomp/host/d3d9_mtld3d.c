@@ -875,10 +875,10 @@ static void M_Dev_ResetEx(CPU *c) { M_Dev_Reset_common(c, 1); }
 
 // ---- frame timing -------------------------------------------------------------------------------
 // One "[metal] frame" + "[perf]" pair every ~2 s, in the d3d9_metal.m backend's format so
-// tools/bench reads both. gpu_ms is the GPU execution time of the command buffer mtld3d hands to
-// the present hook (Metal timestamps; -1 without the hook) and fg_gpu_ms is Frame Gen's own GPU
-// time per presented frame; work mtld3d submits in other command buffers is not included, so the
-// Metal HUD's GPU figure can be higher. main_cpu_ms is the CPU time of the thread that presents, which
+// tools/bench reads both. gpu_ms is the GPU busy time per presented frame, merged over every
+// command buffer the process commits (FNVPostProcess.m; -1 without the present hook or with
+// MACBETH_PERF_GPU=0), and fg_gpu_ms is the part Frame Gen's own buffers cost. With Frame Gen
+// on, presented frames include generated ones. main_cpu_ms is the CPU time of the thread that presents, which
 // on Fallout 3 / New Vegas is the game's main thread: if it is close to interval_ms the frame is
 // CPU-bound and a lower render scale will not raise the frame rate.
 // MACBETH_PERF_D3D=1 also times every forwarded D3D9 call (d3d_ms, a few hundred us per frame of
@@ -933,7 +933,7 @@ static void perf_report(uint64_t now) {
             (unsigned long long)g_perf.intervals, interval, g_perf.max_ns / 1e6,
             g_perf.cpu_intervals ? g_perf.cpu_ns / (1e6 * g_perf.cpu_intervals) : -1,
             (unsigned long long)g_perf.cpu_intervals, (unsigned long long)g_perf.cpu_rejected,
-            g_perf.present_ns / (1e6 * frames), gpu_n[0] ? gpu_ns[0] / (1e6 * gpu_n[0]) : -1.0,
+            g_perf.present_ns / (1e6 * frames), gpu_n[0] ? gpu_ns[0] / (1e6 * frames) : -1.0,
             (unsigned long long)gpu_n[0], (unsigned long long)g_perf.presents, footprint, thermal, low_power,
             calls / frames, perf_d3d_timing() ? d3d_ns / (1e6 * frames) : -1.0,
             gpu_n[1] ? gpu_ns[1] / (1e6 * frames) : 0.0);

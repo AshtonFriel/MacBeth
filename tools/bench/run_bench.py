@@ -290,9 +290,44 @@ def run_one(cfg: dict, repeat: int, args, out_dir: Path) -> dict:
     else:
         print(f"[bench] {tag}: {agg['n_windows']} windows, "
               f"fps={agg['fps_mean']:.1f}, gpu={agg['gpu_ms_mean']:.2f} ms, "
-              f"fg_gpu={agg['fg_gpu_ms_mean']:.2f} ms, "
+              f"fg_gpu={agg['fg_gpu_ms_mean']:.2f} ms, draws={agg['draws_mean']:.0f}, "
               f"cpu={agg['cpu_ms_mean']:.2f} ms, thermal={agg['thermal_max']}", flush=True)
+        note = scene_warning(agg, bool(args.manual))
+        if note:
+            print(f"[bench] {tag}: WARNING {note}", flush=True)
     return result
+
+
+LOW_DRAWS = 300
+
+
+def scene_warning(agg: dict, manual: bool) -> str | None:
+    """Why a finished run probably did not measure gameplay, or None."""
+    if manual and agg.get('n_windows', 0) and agg['draws_mean'] < LOW_DRAWS:
+        return (f"only {agg['draws_mean']:.0f} draws per frame: that looks like a menu or loading "
+                f"screen, not gameplay. Load the save sooner or raise --manual.")
+    return None
+
+
+def run_jobs(jobs: list, cooldown: float, run, sleep=time.sleep) -> tuple[list[dict], bool]:
+    """Run every (config, repeat) job with a cooldown between them.
+
+    Ctrl-C during a cooldown or a run stops the loop and keeps the finished results.
+    Returns (results, interrupted).
+    """
+    results = []
+    try:
+        for i, (cfg, repeat) in enumerate(jobs):
+            if i and cooldown > 0:
+                print(f"[bench] cooling down {cooldown:.0f} s before {cfg['name']} "
+                      f"({i}/{len(jobs)} done; Ctrl-C stops and keeps finished runs)", flush=True)
+                sleep(cooldown)
+            results.append(run(cfg, repeat))
+    except KeyboardInterrupt:
+        print(f"\n[bench] interrupted after {len(results)}/{len(jobs)} runs; writing what finished",
+              flush=True)
+        return results, True
+    return results, False
 
 
 def summarize(results: list[dict]) -> list[dict]:
@@ -316,8 +351,9 @@ def summarize(results: list[dict]) -> list[dict]:
 
 
 def print_summary(rows: list[dict]) -> None:
-    # nan = the backend did not report that value. With Frame Gen on, fps counts presented
-    # frames (real + generated) and fg_gpu is the GPU time Frame Gen adds per presented frame.
+    # nan = the backend did not report that value. fps is the game's own frame rate (D3D
+    # Presents); Frame Gen shows twice as many frames (four times for 4x). gpu_ms and fg_gpu
+    # are per game frame, fg_gpu being the part Frame Gen's own command buffers cost.
     print('\nconfig            scale upscaler  fg runs   fps    gpu_ms  fg_gpu  cpu_ms  present  max_int  worst  draws  thermal')
     for r in rows:
         print(f"{r['config']:<17} {r['scale']:>4}% {r['upscaler']:<9} {r['fg']:>2} {r['runs']:>4} "
@@ -369,7 +405,7 @@ def main() -> int:
             args.user = args.user or DEFAULT_USER
     if args.app is None:
         p.error('--app is required for this game, e.g. '
-                '"~/Applications/Fallout 3.app/Contents/MacOS/Fallout3"')
+                '"$HOME/Applications/Fallout 3.app/Contents/MacOS/Fallout3"')
     args.app = args.app.resolve()
     args.root = args.root.resolve() if args.root else None
     args.user = args.user.resolve() if args.user else None
@@ -392,11 +428,13 @@ def main() -> int:
     if not args.keep_order:
         random.Random(args.seed).shuffle(jobs)
 
-    results = []
-    for i, (cfg, repeat) in enumerate(jobs):
-        if i:
-            time.sleep(args.cooldown)
-        results.append(run_one(cfg, repeat, args, args.out))
+    if args.manual:
+        print(f"[bench] {len(jobs)} manual runs of {args.manual:.0f} s each. Every run opens the game: "
+              f"load the same save, go to the same spot and stand still.\n"
+              f"[bench] Do not close the game, it quits by itself; the next run starts after the "
+              f"cooldown.", flush=True)
+    results, interrupted = run_jobs(jobs, args.cooldown,
+                                    lambda cfg, repeat: run_one(cfg, repeat, args, args.out))
 
     (args.out / 'results.json').write_text(json.dumps(results, indent=2))
     rows = summarize(results)
@@ -407,7 +445,7 @@ def main() -> int:
             w.writerows(rows)
     print_summary(rows)
     failures = [r for r in results if r.get('n_windows', 0) == 0]
-    return 1 if failures else 0
+    return 1 if failures or interrupted else 0
 
 
 if __name__ == '__main__':

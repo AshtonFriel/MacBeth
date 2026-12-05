@@ -208,9 +208,15 @@ Interpretation:
   spot and stand still. The last `--manual-measure` seconds (default 30) are measured, without
   the final window. Use this for Frame Gen and frame pacing, which do not show headless, and for
   scenes that have no input script yet (there is no scripted outdoor Fallout scene).
-- The `[perf]` line of the default renderer adds `fg_gpu_ms`: the GPU time Frame Gen's own
-  command buffers cost per presented frame. The table prints it as `fg_gpu`; `nan` means the
-  backend did not report it. `worst` is the longest single frame of any measured window.
+- On the default renderer `gpu_ms` is the GPU busy time per game frame, merged over every
+  command buffer the process commits, and `fg_gpu_ms` is the part Frame Gen's own command
+  buffers cost. The table prints the latter as `fg_gpu`; `nan` means the backend did not report
+  it. `worst` is the longest single frame of any measured window.
+- `fps` is the game's own frame rate (D3D Presents). Frame Gen shows twice as many frames, or
+  four times for 4x; they are not counted here.
+- Each run opens the game. Do not close it: it quits by itself, the script says it is cooling
+  down, and the next run starts. Ctrl-C stops the series and still writes the finished runs. A
+  run that averages under 300 draws per frame is flagged as a menu, not gameplay.
 
 The matrix for "what should a high-resolution Mac run outdoors" (about 12 minutes; stand in the
 same place each time, and keep the same save):
@@ -229,9 +235,10 @@ python3 tools/bench/run_bench.py --game fallout3 \
 
 Reading it:
 
-- With Frame Gen on, `fps` counts presented frames, real and generated. Frame Gen pays off only
-  if that is clearly above the `fps` of the same scale and upscaler without it. If `gpu_ms` +
-  `fg_gpu` is above the frame time of the run without Frame Gen, it is costing real frames.
+- Frame Gen pays off only if the game's `fps` with it stays close to the `fps` of the same
+  scale and upscaler without it; what the screen shows is then about twice that. If it drops to
+  around half, the screen shows the same number of frames as before, with added latency.
+  `fg_gpu` is what Frame Gen takes from each game frame's GPU time.
 - `temporal75-fgq` against `spatial75-fgq` shows what coupling the interpolator to MetalFX
   Temporal saves (`fg_gpu`).
 - `cpu_ms` close to `1000 / fps` in a run without Frame Gen means the scene is CPU-bound there

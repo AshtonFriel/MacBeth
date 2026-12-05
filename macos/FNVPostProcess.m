@@ -146,27 +146,77 @@ static id<MTLTexture> pp_make_rt(id<MTLDevice> dev, MTLPixelFormat pf, NSUIntege
 }
 
 // ---- GPU timing for the [perf] line ------------------------------------------------------------
-// kind 0: the frame's present command buffer (mtld3d hands it to the hook before committing it);
-// kind 1: Frame Gen's own command buffers. Sums are taken every ~2 s by d3d9_mtld3d.c.
+// mtld3d draws the scene in command buffers of its own; the one it hands to the present hook
+// holds only the final copy (1.35 ms measured where the Metal HUD showed 12-28 ms). So every
+// command buffer of the device's concrete class is timed: its -commit is wrapped once to add a
+// completion handler first. The handlers merge the [GPUStartTime, GPUEndTime] intervals, so
+// buffers that overlap on the GPU are not counted twice. Frame Gen's own buffers are also
+// summed separately (fnv_perf_track_gpu). MACBETH_PERF_GPU=0 leaves -commit untouched.
+#include <objc/runtime.h>
+#include <os/lock.h>
 #include <stdatomic.h>
-static _Atomic uint64_t pp_gpu_ns[2], pp_gpu_n[2];
+static os_unfair_lock pp_gpu_lock = OS_UNFAIR_LOCK_INIT;
+static double pp_gpu_covered_until;          // end of the merged GPU interval so far (seconds)
+static uint64_t pp_gpu_busy_ns, pp_gpu_busy_n;
+static _Atomic uint64_t pp_fg_gpu_ns, pp_fg_gpu_n;
+static _Atomic(IMP) pp_commit_orig;
+static int pp_gpu_hook_state;                // 0 not tried, 1 installed, -1 off or failed
+
+static void pp_commit_timed(id self, SEL _cmd) {
+    [(id<MTLCommandBuffer>)self addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        if (b.status != MTLCommandBufferStatusCompleted) return;
+        double start = b.GPUStartTime, end = b.GPUEndTime;
+        if (!(end > start) || end - start > 1.0) return;
+        os_unfair_lock_lock(&pp_gpu_lock);
+        if (start < pp_gpu_covered_until) start = pp_gpu_covered_until;
+        if (end > start) {
+            pp_gpu_busy_ns += (uint64_t)((end - start) * 1e9);
+            pp_gpu_covered_until = end;
+        }
+        pp_gpu_busy_n++;
+        os_unfair_lock_unlock(&pp_gpu_lock);
+    }];
+    IMP orig = atomic_load(&pp_commit_orig);
+    ((void (*)(id, SEL))orig)(self, _cmd);
+}
+
+// Called from the present hook (one thread) with a live command buffer of the device's class.
+static void pp_gpu_timing_install(id<MTLCommandBuffer> cb) {
+    if (pp_gpu_hook_state) return;
+    pp_gpu_hook_state = -1;
+    const char *e = getenv("MACBETH_PERF_GPU");
+    if (e && e[0] == '0') return;
+    Method m = class_getInstanceMethod(object_getClass(cb), @selector(commit));
+    if (!m) return;
+    IMP orig = method_getImplementation(m);
+    if (!orig || orig == (IMP)pp_commit_timed) return;
+    atomic_store(&pp_commit_orig, orig);      // before the swap: another thread may commit meanwhile
+    method_setImplementation(m, (IMP)pp_commit_timed);
+    pp_gpu_hook_state = 1;
+    fprintf(stderr, "[mtld3d-pp] GPU timing on every %s commit\n", class_getName(object_getClass(cb)));
+}
+
+// Frame Gen's own command buffers (kind 1); other kinds are covered by the commit wrapper.
 void fnv_perf_track_gpu(void *cb_p, int kind) {
-    if (!cb_p || kind < 0 || kind > 1) return;
+    if (!cb_p || kind != 1) return;
     id<MTLCommandBuffer> cb = (__bridge id<MTLCommandBuffer>)cb_p;
     [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
         if (b.status != MTLCommandBufferStatusCompleted) return;
         double dt = b.GPUEndTime - b.GPUStartTime;
         if (dt > 0.0 && dt < 1.0) {
-            atomic_fetch_add_explicit(&pp_gpu_ns[kind], (uint64_t)(dt * 1e9), memory_order_relaxed);
-            atomic_fetch_add_explicit(&pp_gpu_n[kind], 1, memory_order_relaxed);
+            atomic_fetch_add_explicit(&pp_fg_gpu_ns, (uint64_t)(dt * 1e9), memory_order_relaxed);
+            atomic_fetch_add_explicit(&pp_fg_gpu_n, 1, memory_order_relaxed);
         }
     }];
 }
+// [0]: merged GPU busy time of all command buffers and their count; [1]: Frame Gen's.
 void fnv_perf_take_gpu(uint64_t ns[2], uint64_t n[2]) {
-    for (int i = 0; i < 2; i++) {
-        ns[i] = atomic_exchange_explicit(&pp_gpu_ns[i], 0, memory_order_relaxed);
-        n[i] = atomic_exchange_explicit(&pp_gpu_n[i], 0, memory_order_relaxed);
-    }
+    os_unfair_lock_lock(&pp_gpu_lock);
+    ns[0] = pp_gpu_busy_ns; n[0] = pp_gpu_busy_n;
+    pp_gpu_busy_ns = 0; pp_gpu_busy_n = 0;
+    os_unfair_lock_unlock(&pp_gpu_lock);
+    ns[1] = atomic_exchange_explicit(&pp_fg_gpu_ns, 0, memory_order_relaxed);
+    n[1] = atomic_exchange_explicit(&pp_fg_gpu_n, 0, memory_order_relaxed);
 }
 
 static int pp_ensure_common(id<MTLDevice> dev, MTLPixelFormat dstFmt) {
@@ -789,7 +839,7 @@ int fnv_mtld3d_present_hook(
         CAMetalLayer *layer = layer_p ? (__bridge CAMetalLayer *)layer_p : nil;
         id<CAMetalDrawable> drawable = (__bridge id<CAMetalDrawable>)drawable_p;
         id<MTLTexture> src = (__bridge id<MTLTexture>)source_p;
-        fnv_perf_track_gpu(cb_p, 0);
+        pp_gpu_timing_install(cb);
 
         int upscaler = fnv_graphics_upscaler();
         int temporal_on = (upscaler == 2 && (!fnv_display_scale_percent || fnv_display_scale_percent() < 100u));

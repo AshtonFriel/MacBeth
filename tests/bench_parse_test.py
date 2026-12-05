@@ -96,5 +96,26 @@ assert len(picked) == 15 and picked[-1]["frame"] == 3800 and picked[0]["frame"] 
     [x["frame"] for x in picked]
 assert rb.manual_windows(w[:1], 30.0) == []
 
+# A manual run that never left the menu is flagged; scripted runs and real scenes are not.
+menu = rb.aggregate(parse(LEGACY.format(f=600).replace("1200 draws", "18 draws")))
+assert "menu" in rb.scene_warning(menu, True) and rb.scene_warning(menu, False) is None
+assert rb.scene_warning(rb.aggregate(parse(LEGACY.format(f=600))), True) is None
+
+# Ctrl-C during a cooldown keeps the runs that finished.
+jobs = [({"name": n}, 1) for n in ("a", "b", "c")]
+naps = []
+
+
+def nap(seconds):
+    naps.append(seconds)
+    if len(naps) == 2:
+        raise KeyboardInterrupt
+
+
+done, interrupted = rb.run_jobs(jobs, 30.0, lambda cfg, repeat: {"config": cfg["name"]}, sleep=nap)
+assert interrupted and [r["config"] for r in done] == ["a", "b"] and naps == [30.0, 30.0], (done, naps)
+done, interrupted = rb.run_jobs(jobs, 0.0, lambda cfg, repeat: {"config": cfg["name"]}, sleep=nap)
+assert not interrupted and len(done) == 3
+
 print("PASS: bench parser reads legacy and mtld3d [perf] lines, unknown GPU time stays unknown, "
       "Frame Gen configs and manual scenes select the right environment and windows", flush=True)

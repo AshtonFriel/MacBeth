@@ -89,11 +89,12 @@ If a game misbehaves only with the new translation, check `--no-lock-atomics` fi
 
 The default renderer (mtld3d) prints the same `[metal] frame` / `[perf]` pair every ~2 s, in
 `~/Library/Logs/Fallout3/fallout3.log`, `~/Library/Logs/FalloutNV/fnv.log` and so on.
-`gpu_ms` there is the GPU execution time of the command buffer mtld3d hands to the present hook
-(`fnv_perf_track_gpu` in `macos/FNVPostProcess.m`). Work mtld3d submits in other command buffers
-is not included, so the Metal HUD (F7) can read higher; `gpu_ms=-1` means no sample.
+`gpu_ms` there is the GPU busy time per game frame, merged over every command buffer the
+process commits (`pp_commit_timed` in `macos/FNVPostProcess.m` wraps `-commit` once). The buffer
+mtld3d hands to the present hook alone measured 1.35 ms where the HUD showed 12-28 ms, because
+the scene is drawn in other buffers. `gpu_ms=-1` means no sample or `MACBETH_PERF_GPU=0`.
 Extra fields: `backend=mtld3d`, `fg_gpu_ms` (GPU time of Frame Gen's own command buffers per
-presented frame; 0 with Frame Gen off), `d3d_calls` (forwarded D3D9 calls per frame) and, with
+game frame; 0 with Frame Gen off), `d3d_calls` (forwarded D3D9 calls per frame) and, with
 `MACBETH_PERF_D3D=1`, `d3d_ms` (time per frame inside those calls, mtld3d's CPU-side work).
 
 Read one stable outdoor window:
