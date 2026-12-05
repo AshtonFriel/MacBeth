@@ -9,6 +9,10 @@ one row per run and one summary row per configuration.
 The measured window is the cart ride, i.e. real guest + Metal work rather than a
 menu or a movie.  Frames that compile shaders are excluded.  The mouse
 acceleration setting is pinned so it cannot confound the render comparison.
+
+--game selects Fallout 3 / New Vegas / Oblivion (FNV_* variables), a config may carry a Frame
+Gen mode (name:scale:upscaler:aa[:fg]) and --manual measures a scene the person walks to in a
+real window.  See "Fallout / Oblivion and Frame Gen" in tools/bench/README.md.
 """
 from __future__ import annotations
 
@@ -63,18 +67,38 @@ PERF_RES = {
     'thermal': r'thermal=(\d+)',
     'low_power': r'low_power=(\d+)',
 }
+# Fields only some backends print; missing means -1 (unknown).
+PERF_OPTIONAL = {
+    'fg_gpu_ms': r'fg_gpu_ms=([\d.-]+)',   # Frame Gen GPU time per presented frame (mtld3d)
+    'd3d_ms': r'd3d_ms=([\d.-]+)',
+}
+BACKEND_RE = re.compile(r'backend=(\w+)')
+FG_MODES = {'off': 0, '0': 0, 'perf': 3, 'performance': 3, 'ane': 3, '3': 3, '4x': 4, '4': 4,
+            'quality': 5, 'gpu': 5, '5': 5, 'lsfg-perf': 1, '1': 1, 'lsfg-quality': 2, '2': 2}
+UPSCALERS = ('bilinear', 'metalfx', 'temporal')
+# Per-game environment variables. Skyrim has its own prefix; the others share FNV_*.
+GAME_ENV = {
+    'skyrim': {'scale': 'SKYRIM_RENDER_SCALE', 'upscaler': 'SKYRIM_UPSCALER', 'aa': 'SKYRIM_AA',
+               'skip': 'SKYRIM_SKIP_LAUNCHER', 'root': 'SKYRIM_ROOT', 'user': 'SKYRIM_USER_DIR'},
+    'fnv': {'scale': 'FNV_RENDER_SCALE', 'upscaler': 'FNV_UPSCALER', 'aa': 'FNV_AA',
+            'skip': 'FNV_SKIP_LAUNCHER', 'root': 'FNV_ROOT', 'user': 'FNV_USER_DIR'},
+}
+GAME_ENV['fallout3'] = GAME_ENV['oblivion'] = GAME_ENV['fnv']
 WAITSTEADY_RE = re.compile(r'\[input\] waitsteady \d+ frames at \d+ draws, frame (\d+)')
 DUMP_RE = re.compile(r'\[metal\] dumped (.+frame_\d+\.png) \((\d+)x(\d+)\)')
 
 
 def parse_config(spec: str) -> dict:
     parts = spec.split(':')
-    if len(parts) != 4:
-        raise argparse.ArgumentTypeError(f'config must be name:scale:upscaler:aa, got {spec!r}')
-    name, scale, upscaler, aa = parts
-    if upscaler not in ('bilinear', 'metalfx'):
-        raise argparse.ArgumentTypeError(f'upscaler must be bilinear|metalfx, got {upscaler!r}')
-    return {'name': name, 'scale': int(scale), 'upscaler': upscaler, 'aa': int(aa)}
+    if len(parts) not in (4, 5):
+        raise argparse.ArgumentTypeError(f'config must be name:scale:upscaler:aa[:fg], got {spec!r}')
+    name, scale, upscaler, aa = parts[:4]
+    if upscaler not in UPSCALERS:
+        raise argparse.ArgumentTypeError(f'upscaler must be {"|".join(UPSCALERS)}, got {upscaler!r}')
+    fg = parts[4].lower() if len(parts) == 5 else 'off'
+    if fg not in FG_MODES:
+        raise argparse.ArgumentTypeError(f'fg must be off|perf|quality|4x (or an FNV_LSFG number), got {fg!r}')
+    return {'name': name, 'scale': int(scale), 'upscaler': upscaler, 'aa': int(aa), 'fg': FG_MODES[fg]}
 
 
 def parse_log(path: Path, sync_script_frame: int) -> dict:
@@ -104,6 +128,11 @@ def parse_log(path: Path, sync_script_frame: int) -> dict:
                 break
             row[key] = float(m.group(1))
         if ok:
+            for key, pattern in PERF_OPTIONAL.items():
+                m = re.search(pattern, line)
+                row[key] = float(m.group(1)) if m else -1.0
+            m = BACKEND_RE.search(line)
+            row['backend'] = m.group(1) if m else 'legacy'
             windows.append(row)
 
     out = {'sync_frames': syncs, 'windows': windows, 'dumps': dumps,
@@ -140,6 +169,8 @@ def aggregate(windows: list[dict]) -> dict:
         'fps_median': statistics.median(fps) if fps else float('nan'),
         'gpu_ms_mean': mean('gpu_ms'),
         'gpu_ms_median': median('gpu_ms'),
+        'fg_gpu_ms_mean': mean('fg_gpu_ms'),
+        'backend': usable[0].get('backend', 'legacy'),
         'cpu_ms_mean': mean('main_cpu_ms'),
         'cpu_ms_median': median('main_cpu_ms'),
         'present_ms_mean': mean('present_ms'),
@@ -164,31 +195,66 @@ def select_windows(parsed: dict) -> list[dict]:
     return [w for w in parsed['windows'] if lo <= w['frame'] <= hi]
 
 
+def manual_windows(windows: list[dict], measure_s: float) -> list[dict]:
+    """The [perf] windows covering the last measure_s seconds of a manual run.
+
+    Each window is about 2 s (interval_ms * intervals). The final window is dropped: the
+    quit can land inside it.
+    """
+    picked, total = [], 0.0
+    for w in reversed(windows[:-1]):
+        picked.append(w)
+        total += w['interval_ms'] * w['intervals'] / 1000.0
+        if total >= measure_s:
+            break
+    return picked[::-1]
+
+
+def build_env(cfg: dict, args, run_dir: Path) -> dict:
+    """Environment overrides for one run (everything else is inherited)."""
+    names = GAME_ENV[args.game]
+    env = {
+        'FNV_STDERR': '1',
+        names['skip']: '1',
+        names['scale']: str(cfg['scale']),
+        names['upscaler']: cfg['upscaler'],
+        names['aa']: str(cfg['aa']),
+        'FNV_LSFG': str(cfg.get('fg', 0)),
+    }
+    if args.root:
+        env[names['root']] = str(args.root)
+    if args.user:
+        env[names['user']] = str(args.user)
+    if args.game == 'skyrim':
+        env['SKYRIM_MOUSE_ACCEL'] = '0'
+    if args.manual:
+        # A real window: Frame Gen and frame pacing do not show headless. No input script.
+        env['FNV_QUIT_AFTER'] = str(args.manual)
+    else:
+        env.update({
+            'FNV_HEADLESS': '1',
+            'FNV_INPUT_SCRIPT': str(args.script),
+            'FNV_DUMP_DIR': str(run_dir),
+            'FNV_QUIT_AFTER': str(args.quit_after),
+        })
+    if args.novsync:
+        env['FNV_NOVSYNC'] = '1'
+    return env
+
+
 def run_one(cfg: dict, repeat: int, args, out_dir: Path) -> dict:
     tag = f"{cfg['name']}_r{repeat}"
     run_dir = out_dir / tag
     run_dir.mkdir(parents=True, exist_ok=True)
     log_path = run_dir / 'run.log'
     env = dict(os.environ)
-    env.update({
-        'FNV_HEADLESS': '1',
-        'FNV_STDERR': '1',
-        'SKYRIM_SKIP_LAUNCHER': '1',
-        'SKYRIM_ROOT': str(args.root),
-        'SKYRIM_USER_DIR': str(args.user),
-        'SKYRIM_RENDER_SCALE': str(cfg['scale']),
-        'SKYRIM_UPSCALER': cfg['upscaler'],
-        'SKYRIM_AA': str(cfg['aa']),
-        'SKYRIM_MOUSE_ACCEL': '0',
-        'FNV_INPUT_SCRIPT': str(args.script),
-        'FNV_DUMP_DIR': str(run_dir),
-        'FNV_QUIT_AFTER': str(args.quit_after),
-    })
-    if args.novsync:
-        env['FNV_NOVSYNC'] = '1'
+    env.update(build_env(cfg, args, run_dir))
     cmd = [str(args.app)]
     print(f"[bench] {tag}: scale={cfg['scale']} upscaler={cfg['upscaler']} aa={cfg['aa']}"
-          f" novsync={bool(args.novsync)}", flush=True)
+          f" fg={cfg.get('fg', 0)} novsync={bool(args.novsync)}", flush=True)
+    if args.manual:
+        print(f"[bench] {tag}: manual run, {args.manual:.0f} s. Load the save, stand still at the "
+              f"same spot; the last {args.manual_measure:.0f} s are measured.", flush=True)
     t0 = time.time()
     with log_path.open('w') as log:
         try:
@@ -199,17 +265,22 @@ def run_one(cfg: dict, repeat: int, args, out_dir: Path) -> dict:
     wall = time.time() - t0
 
     parsed = parse_log(log_path, SYNC_SCRIPT_FRAME)
-    if parsed.get('sync_frame') is not None:
-        sync = parsed['sync_frame']
-        lo = sync + (args.window_start - SYNC_SCRIPT_FRAME)
-        hi = sync + (args.window_end - SYNC_SCRIPT_FRAME)
+    if args.manual:
+        window = manual_windows(parsed['windows'], args.manual_measure)
+        lo = window[0]['frame'] if window else None
+        hi = window[-1]['frame'] if window else None
     else:
-        lo = hi = None
-    window = [w for w in parsed['windows'] if lo is not None and lo <= w['frame'] <= hi]
+        if parsed.get('sync_frame') is not None:
+            sync = parsed['sync_frame']
+            lo = sync + (args.window_start - SYNC_SCRIPT_FRAME)
+            hi = sync + (args.window_end - SYNC_SCRIPT_FRAME)
+        else:
+            lo = hi = None
+        window = [w for w in parsed['windows'] if lo is not None and lo <= w['frame'] <= hi]
     agg = aggregate(window)
     result = {
         'config': cfg['name'], 'scale': cfg['scale'], 'upscaler': cfg['upscaler'],
-        'aa': cfg['aa'], 'repeat': repeat, 'rc': rc, 'wall_s': round(wall, 1),
+        'aa': cfg['aa'], 'fg': cfg.get('fg', 0), 'repeat': repeat, 'rc': rc, 'wall_s': round(wall, 1),
         'sync_frames': parsed['sync_frames'], 'measure_start': lo,
         'measure_end': hi, 'dumps': parsed['dumps'],
         **agg,
@@ -219,6 +290,7 @@ def run_one(cfg: dict, repeat: int, args, out_dir: Path) -> dict:
     else:
         print(f"[bench] {tag}: {agg['n_windows']} windows, "
               f"fps={agg['fps_mean']:.1f}, gpu={agg['gpu_ms_mean']:.2f} ms, "
+              f"fg_gpu={agg['fg_gpu_ms_mean']:.2f} ms, "
               f"cpu={agg['cpu_ms_mean']:.2f} ms, thermal={agg['thermal_max']}", flush=True)
     return result
 
@@ -232,35 +304,51 @@ def summarize(results: list[dict]) -> list[dict]:
     for name, runs in groups.items():
         cfg = runs[0]
         row = {'config': name, 'scale': cfg['scale'], 'upscaler': cfg['upscaler'],
-               'aa': cfg['aa'], 'runs': len(runs)}
-        for key in ('fps_mean', 'gpu_ms_mean', 'cpu_ms_mean', 'present_ms_mean',
-                    'max_interval_ms_mean', 'draws_mean', 'thermal_max'):
+               'aa': cfg['aa'], 'fg': cfg.get('fg', 0), 'runs': len(runs)}
+        for key in ('fps_mean', 'gpu_ms_mean', 'fg_gpu_ms_mean', 'cpu_ms_mean', 'present_ms_mean',
+                    'max_interval_ms_mean', 'max_interval_ms_max', 'draws_mean', 'thermal_max'):
             vals = [r[key] for r in runs if isinstance(r.get(key), (int, float))]
             row[key] = statistics.fmean(vals) if vals else float('nan')
             row[key + '_stdev'] = statistics.stdev(vals) if len(vals) > 1 else 0.0
         rows.append(row)
-    rows.sort(key=lambda r: (r['scale'], r['upscaler'], r['config']))
+    rows.sort(key=lambda r: (r['scale'], r['upscaler'], r['fg'], r['config']))
     return rows
 
 
 def print_summary(rows: list[dict]) -> None:
-    print('\nconfig            scale upscaler  runs   fps    gpu_ms  cpu_ms  present  max_int  thermal')
+    # nan = the backend did not report that value. With Frame Gen on, fps counts presented
+    # frames (real + generated) and fg_gpu is the GPU time Frame Gen adds per presented frame.
+    print('\nconfig            scale upscaler  fg runs   fps    gpu_ms  fg_gpu  cpu_ms  present  max_int  worst  draws  thermal')
     for r in rows:
-        print(f"{r['config']:<17} {r['scale']:>4}% {r['upscaler']:<9} {r['runs']:>4} "
-              f"{r['fps_mean']:>6.1f} {r['gpu_ms_mean']:>8.2f} {r['cpu_ms_mean']:>6.2f} "
-              f"{r['present_ms_mean']:>7.2f} {r['max_interval_ms_mean']:>7.2f} {r['thermal_max']:>7.0f}")
+        print(f"{r['config']:<17} {r['scale']:>4}% {r['upscaler']:<9} {r['fg']:>2} {r['runs']:>4} "
+              f"{r['fps_mean']:>6.1f} {r['gpu_ms_mean']:>8.2f} {r['fg_gpu_ms_mean']:>7.2f} {r['cpu_ms_mean']:>6.2f} "
+              f"{r['present_ms_mean']:>7.2f} {r['max_interval_ms_mean']:>7.2f} {r['max_interval_ms_max']:>6.1f} "
+              f"{r['draws_mean']:>6.0f} {r['thermal_max']:>7.0f}")
 
 
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--app', type=Path, default=DEFAULT_APP)
-    p.add_argument('--root', type=Path, default=DEFAULT_ROOT)
-    p.add_argument('--user', type=Path, default=DEFAULT_USER)
+    p.add_argument('--game', choices=sorted(GAME_ENV), default='skyrim',
+                   help='which game the app is (selects the environment variable names)')
+    p.add_argument('--app', type=Path, default=None,
+                   help='app executable (default for skyrim: the /tmp bench build)')
+    p.add_argument('--root', type=Path, default=None,
+                   help='game data root (default: skyrim Steam path; other games: the app\'s own)')
+    p.add_argument('--user', type=Path, default=None,
+                   help='user/saves directory (default: a scratch one for scripted skyrim runs; '
+                        'otherwise the app\'s own, so manual runs see your saves)')
+    p.add_argument('--manual', type=float, default=0.0, metavar='SECONDS',
+                   help='manual scene: open a real window for SECONDS with no input script; '
+                        'you load a save and stand still')
+    p.add_argument('--manual-measure', type=float, default=30.0, metavar='SECONDS',
+                   help='with --manual, measure the last SECONDS of the run (default 30)')
     p.add_argument('--script', type=Path, default=DEFAULT_SCRIPT)
     p.add_argument('--out', type=Path, default=Path('/tmp/skyrim-bench'))
     p.add_argument('--config', action='append', dest='configs', type=parse_config,
-                   default=None, help='name:scale:upscaler:aa (repeatable)')
+                   default=None,
+                   help='name:scale:upscaler:aa[:fg] (repeatable); upscaler bilinear|metalfx|temporal, '
+                        'fg off|perf|quality|4x')
     p.add_argument('--repeats', type=int, default=1)
     p.add_argument('--cooldown', type=float, default=20.0, help='seconds between runs')
     p.add_argument('--novsync', action='store_true', help='allow uncapped frames (GPU cost only)')
@@ -274,17 +362,30 @@ def main() -> int:
     p.add_argument('--keep-order', action='store_true')
     args = p.parse_args()
 
+    if args.game == 'skyrim':
+        args.app = args.app or DEFAULT_APP
+        args.root = args.root or DEFAULT_ROOT
+        if not args.manual:
+            args.user = args.user or DEFAULT_USER
+    if args.app is None:
+        p.error('--app is required for this game, e.g. '
+                '"~/Applications/Fallout 3.app/Contents/MacOS/Fallout3"')
     args.app = args.app.resolve()
-    args.root = args.root.resolve()
-    args.user = args.user.resolve()
+    args.root = args.root.resolve() if args.root else None
+    args.user = args.user.resolve() if args.user else None
     args.script = args.script.resolve()
     args.out = args.out.resolve()
     if not args.app.is_file():
         p.error(f'app executable not found: {args.app}')
-    if not args.script.is_file():
+    if not args.manual and not args.script.is_file():
         p.error(f'input script not found: {args.script}')
+    if args.manual and args.manual < args.manual_measure + 20:
+        p.error('--manual must leave at least 20 s before the measured part to load the save')
+    if args.manual and args.timeout < args.manual + 60:
+        args.timeout = args.manual + 60
     args.out.mkdir(parents=True, exist_ok=True)
-    args.user.mkdir(parents=True, exist_ok=True)
+    if args.user:
+        args.user.mkdir(parents=True, exist_ok=True)
 
     configs = args.configs or [parse_config(s) for s in DEFAULT_CONFIGS]
     jobs = [(c, r) for r in range(1, args.repeats + 1) for c in configs]

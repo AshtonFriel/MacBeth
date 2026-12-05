@@ -192,3 +192,52 @@ Interpretation:
 - These are single-run pilot numbers with scene/thermal caveats.  Use the full
   sweep (`--repeats 2 --cooldown 90`) and the draw-matched
   `analyze_windows.py` before making a buying decision.
+
+## Fallout / Oblivion and Frame Gen (manual scene)
+
+`run_bench.py` also drives the other games and Frame Gen:
+
+- `--game fallout3|fnv|oblivion` uses the `FNV_RENDER_SCALE`, `FNV_UPSCALER`, `FNV_AA` and
+  `FNV_SKIP_LAUNCHER` variables instead of the `SKYRIM_*` ones. `--app` is then required.
+- A config may carry a fifth field, `name:scale:upscaler:aa[:fg]`. `upscaler` is
+  `bilinear`, `metalfx` (Spatial) or `temporal`; `fg` is `off`, `perf` (Apple Frame Gen 2x on
+  the Neural Engine), `quality` (Apple Frame Gen 2x on the GPU) or `4x`. It is passed as
+  `FNV_LSFG`, which every run now sets, so a Frame Gen choice saved in the launcher cannot leak
+  into a run.
+- `--manual SECONDS` opens a real window with no input script. Load a save, walk to the test
+  spot and stand still. The last `--manual-measure` seconds (default 30) are measured, without
+  the final window. Use this for Frame Gen and frame pacing, which do not show headless, and for
+  scenes that have no input script yet (there is no scripted outdoor Fallout scene).
+- The `[perf]` line of the default renderer adds `fg_gpu_ms`: the GPU time Frame Gen's own
+  command buffers cost per presented frame. The table prints it as `fg_gpu`; `nan` means the
+  backend did not report it. `worst` is the longest single frame of any measured window.
+
+The matrix for "what should a high-resolution Mac run outdoors" (about 12 minutes; stand in the
+same place each time, and keep the same save):
+
+```sh
+python3 tools/bench/run_bench.py --game fallout3 \
+  --app "$HOME/Applications/Fallout 3.app/Contents/MacOS/Fallout3" \
+  --manual 90 --cooldown 30 --keep-order --out /tmp/fo3-bench \
+  --config native:100:bilinear:0 \
+  --config spatial75:75:metalfx:0 \
+  --config temporal75:75:temporal:0 \
+  --config temporal75-fgq:75:temporal:0:quality \
+  --config spatial75-fgq:75:metalfx:0:quality \
+  --config temporal75-fgp:75:temporal:0:perf
+```
+
+Reading it:
+
+- With Frame Gen on, `fps` counts presented frames, real and generated. Frame Gen pays off only
+  if that is clearly above the `fps` of the same scale and upscaler without it. If `gpu_ms` +
+  `fg_gpu` is above the frame time of the run without Frame Gen, it is costing real frames.
+- `temporal75-fgq` against `spatial75-fgq` shows what coupling the interpolator to MetalFX
+  Temporal saves (`fg_gpu`).
+- `cpu_ms` close to `1000 / fps` in a run without Frame Gen means the scene is CPU-bound there
+  and the translator switches (`MACBETH_OPT_LEVEL`, `MACBETH_EMIT_ARGS`) are the next test.
+- `worst` far above `max_int` with a low `gpu_ms` is a hitch on the game thread, not GPU load.
+
+A manual scene is less repeatable than the scripted ones: the camera is wherever it was left.
+Check `draws` matches between runs (the table prints it) and repeat a pair before trusting a
+small difference.

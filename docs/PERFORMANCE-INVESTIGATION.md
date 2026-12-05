@@ -89,9 +89,12 @@ If a game misbehaves only with the new translation, check `--no-lock-atomics` fi
 
 The default renderer (mtld3d) prints the same `[metal] frame` / `[perf]` pair every ~2 s, in
 `~/Library/Logs/Fallout3/fallout3.log`, `~/Library/Logs/FalloutNV/fnv.log` and so on.
-mtld3d encodes GPU work inside its own library, so `gpu_ms` is `-1` there; the Metal HUD (F7)
-shows GPU time. Extra fields: `backend=mtld3d`, `d3d_calls` (forwarded D3D9 calls per frame) and,
-with `MACBETH_PERF_D3D=1`, `d3d_ms` (time per frame inside those calls, mtld3d's CPU-side work).
+`gpu_ms` there is the GPU execution time of the command buffer mtld3d hands to the present hook
+(`fnv_perf_track_gpu` in `macos/FNVPostProcess.m`). Work mtld3d submits in other command buffers
+is not included, so the Metal HUD (F7) can read higher; `gpu_ms=-1` means no sample.
+Extra fields: `backend=mtld3d`, `fg_gpu_ms` (GPU time of Frame Gen's own command buffers per
+presented frame; 0 with Frame Gen off), `d3d_calls` (forwarded D3D9 calls per frame) and, with
+`MACBETH_PERF_D3D=1`, `d3d_ms` (time per frame inside those calls, mtld3d's CPU-side work).
 
 Read one stable outdoor window:
 
@@ -127,3 +130,7 @@ The scenes differ, so treat the gap as approximate. The causes found in code:
   are not changed until the user picks Frame Gen again.
 - When CAS sharpening is the last post-process step, it writes into the drawable directly instead
   of to an intermediate texture that is then copied.
+
+To measure these instead of reading the HUD, use the Fallout / Frame Gen matrix in
+`tools/bench/README.md` (`run_bench.py --game fallout3 --manual 90`). The open work and its
+decision rules are in `docs/HANDOFF-PERFORMANCE-2026-12-05.md`.
